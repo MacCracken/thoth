@@ -208,6 +208,25 @@ Its config is `[server]` with a free port and `health_check_interval_secs = 0`, 
 
 Done at 0.54.4, on daimon 2.5.5. `daimon serve PORT --data-dir DIR`, register a tool with `POST /v1/mcp/tools`, and run `thoth -p` once so it pins. Re-register the same name with a new description, then run with the store deleted, and again with garbage in it. Read the verdict off the wire: `scripts/live/stubhoosh.py` prints a `TOOL name | description` line for every tool a request advertises. The swapped description must not appear, the other tools must, and a refused store must be left as it was. `daimon --version` starts a server: its verb is `daimon version`.
 
+## V-10 — An editor's client
+
+`scripts/live/acp-drive.py` plays a hostile editor against a real `thoth acp`, launched from a directory that is not the session's. It covers the
+handshake, permissions and every refusal, cancels at each wait, garbage lines, a client that vanishes, and a reader that closes its pipe. Every line
+on stdout has to be one strict JSON-RPC object in its ACP shape.
+
+```bash
+THOTH_ACP_SCHEMA=/path/to/schema.json THOTH_ACP_DAIMON=/path/to/daimon python3 -I scripts/live/acp-drive.py "$PWD/build/thoth"
+```
+
+`THOTH_ACP_SCHEMA` is ACP's published `schema.json`, for example from the `@agentclientprotocol/sdk` package under `schema/v1/`. The driver reads it as
+data, with its own checker, so nothing from the package runs. `THOTH_ACP_DAIMON` adds a tool from a real daimon. On AGNOS:
+
+```bash
+THOTH_HOSTILE_ONLY=acp ./scripts/agnos-run.sh --hostile
+```
+
+That is a ring-3 client in `tests/agnos/hostile.cyr`, the `A` row, which keeps stdin open across the conversation: the end of a client's stream ends a turn.
+
 ## The ring-3 smoke
 
 This is not a table row, because every release runs it. `--private` builds the selftest kernel in a throwaway copy of the agnos tree, so the operator's own `build/agnos` is

@@ -1549,6 +1549,7 @@ fn _agent_run_calls_par(tcs, nc) {
             var nmout = 0;
             if (load8(_par_has_name + k) == 1) { nmout = _par_name + k * PAR_NAME_CAP; }
             var bytes = 0; if (res != 0) { bytes = strlen(res); }   # 0.19.1
+            events_tool_text(res);                              # 0.56.0: what a surface that shows results is shown
             events_tool_result(session_turns(), nmout, rl_ok, bytes);   # 0.43.1
             # 0.43.1: post_tool cannot block. 0.52.8 (audit E3): it gets the FULL name and arguments phase 1 gated, as the
             # serial executor's does — the slot copies are cut at 255 / 16383 bytes, so a refused 300-byte name reached
@@ -1859,6 +1860,7 @@ fn _agent_run_calls_serial(tcs, nc) {
         var ms = clock_now_ms() - t0;           # 0.19.1: invoke wall-time
         spin_label_clear();
         var bytes = 0; if (res != 0) { bytes = strlen(res); }   # 0.19.1: result byte count
+        events_tool_text(res);                  # 0.56.0: what a surface that shows results is shown
         events_tool_result(session_turns(), nm, rl_ok, bytes);  # 0.42.0 (T3)
         if (nm != 0) { hooks_post_tool(nm, gp); }                # 0.41.0 (T2-4): after the work; cannot block
         _agent_call_telem(rl_kind, rl_ok, ms, bytes);           # 0.19.1: faint telemetry sub-line
@@ -2008,12 +2010,12 @@ fn _agent_sse_cb(ctx, ev) {
     var rc = bayan_json_v_obj_get_by_cstr(delta, "reasoning_content");   # 0.35.2: chain-of-thought stream -> reasoning fold (empty when no reasoning text arrives — see _reason_acc)
     if (rc != 0) {
         var rs = _hoosh_clean_text_after(rc, _reason_acc, _reason_acc_len);   # 0.45.0: cleaned where it enters; 0.52.8 (F3): after the text it continues
-        if (rs != 0) { var rn = str_len(rs); if (rn > 0) { _reason_acc_append(str_data(rs), rn); } }
+        if (rs != 0) { var rn = str_len(rs); if (rn > 0) { _reason_acc_append(str_data(rs), rn); _reason_chunk(str_data(rs), rn); } }
     }
     var content = bayan_json_v_obj_get_by_cstr(delta, "content");
     if (content != 0) {
         var s = _hoosh_clean_text_after(content, _hoosh_acc, _hoosh_acc_len);   # 0.45.0: cleaned BEFORE mdhl_feed and the accumulator both see it; 0.52.8 (F3): after the text it continues
-        if (s != 0) { var n = str_len(s); if (n > 0) { mdhl_feed(str_data(s), n); _hoosh_acc_append(str_data(s), n); } }   # 0.15.1: fenced-code highlighter
+        if (s != 0) { var n = str_len(s); if (n > 0) { _reply_observe(str_data(s), n); mdhl_feed(str_data(s), n); _hoosh_acc_append(str_data(s), n); } }   # 0.15.1: fenced-code highlighter
     }
     var tcs = bayan_json_v_obj_get_by_cstr(delta, "tool_calls");
     if (tcs != 0) {

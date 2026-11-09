@@ -1,0 +1,795 @@
+# tests/cases/acp.cyr — `thoth acp` (0.56.0): the wire, the routing, what a turn shows, and what a permission answer can do.
+#
+# The frames land in a tap and every one is read back with the same strict reader the module uses on model text, so a frame the module
+# got wrong fails even where the assertion that looks at it only wanted a substring. `_acp_in` is /dev/null: running out of scripted lines
+# is an end of file, never a hang.
+
+var _at_tap = 0;
+var _at_null = 0;
+var _at_script = 0;
+var _at_text = 0;
+var _at_rc = 0;
+var _at_reply_len = 5;
+
+fn _at_reset() {
+    if (_at_tap == 0) { _at_tap = alloc(8388608); }
+    if (_at_text == 0) { _at_text = alloc(65536); }
+    if (_at_null == 0) { _at_null = sys_open("/dev/null", 0, 0); }
+    acp_test_reset(_at_tap);
+    _acp_in = _at_null;
+    _acp_turn_fn = &_at_turn;
+    _acp_id_kind = ACP_ID_NONE;
+    _at_script = 0;
+    _at_rc = 0;
+    _at_reply_len = 5;
+    store8(_at_text, 0);
+    agent_stop_why_clear();
+    intr_reset();
+    return 0;
+}
+fn _at_clear() { _acp_tapn = 0; store8(_acp_tap, 0); return 0; }
+fn _at_has(s) { return _ui_contains(_acp_tap, s); }
+# _at_pos: where `s` first shows in the tap, or -1.
+fn _at_pos(s) {
+    var n = strlen(s);
+    var i = 0;
+    while ((i + n) <= _acp_tapn) {
+        if (memeq(_acp_tap + i, s, n) == 1) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+fn _at_ready() {
+    _at_reset();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+    _at_clear();
+    return 0;
+}
+# _at_session: a ready client with one session in /tmp, called S. The id is `thoth-...-1`.
+fn _at_session() {
+    _at_ready();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    _at_clear();
+    return 0;
+}
+fn _at_sid() { return load64(&_acp_sess_id); }
+# _at_prompt: session/prompt with id 7 and the blocks given as raw JSON, in the first session.
+fn _at_prompt(blocks) {
+    var b = alloc(65536);
+    var o = _append_cstr_cap(b, 0, 65536, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"");
+    o = _append_cstr_cap(b, o, 65536, _at_sid());
+    o = _append_cstr_cap(b, o, 65536, "\",\"prompt\":");
+    o = _append_cstr_cap(b, o, 65536, blocks);
+    o = _append_cstr_cap(b, o, 65536, "}}");
+    store8(b + o, 0);
+    acp_test_line(b);
+    return 0;
+}
+fn _at_say(t) {
+    var b = alloc(4096);
+    var o = _append_cstr_cap(b, 0, 4096, "[{\"type\":\"text\",\"text\":\"");
+    o = _append_cstr_cap(b, o, 4096, t);
+    o = _append_cstr_cap(b, o, 4096, "\"}]");
+    store8(b + o, 0);
+    return _at_prompt(b);
+}
+fn _at_cancel_line() {
+    var b = alloc(512);
+    var o = _append_cstr_cap(b, 0, 512, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"");
+    o = _append_cstr_cap(b, o, 512, _at_sid());
+    o = _append_cstr_cap(b, o, 512, "\"}}");
+    store8(b + o, 0);
+    return b;
+}
+# _at_frames: how many frames the tap holds, or -1 when any line is not one strict JSON object.
+fn _at_frames() {
+    var n = 0;
+    var from = 0;
+    var i = 0;
+    while (i < _acp_tapn) {
+        if (load8(_acp_tap + i) == 10) {
+            if (_acp_json_is_object(_acp_tap + from, i - from) == 0) { return 0 - 1; }
+            n = n + 1;
+            from = i + 1;
+        }
+        i = i + 1;
+    }
+    if (from != _acp_tapn) { return 0 - 1; }
+    return n;
+}
+fn _at_feed(s) {
+    var n = strlen(s);
+    memcpy(_acp_rbuf + _acp_rlen, s, n);
+    _acp_rlen = _acp_rlen + n;
+    store8(_acp_rbuf + _acp_rlen, 10);
+    _acp_rlen = _acp_rlen + 1;
+    return 0;
+}
+fn _at_answer(body) {
+    # the reply to the permission request that is about to be asked: the module numbers them from _acp_req_seq.
+    var b = alloc(1024);
+    var o = _append_cstr_cap(b, 0, 1024, "{\"jsonrpc\":\"2.0\",\"id\":");
+    o = _append_int(b, o, _acp_req_seq + 1);
+    o = _append_cstr_cap(b, o, 1024, ",");
+    o = _append_cstr_cap(b, o, 1024, body);
+    o = _append_cstr_cap(b, o, 1024, "}");
+    store8(b + o, 0);
+    _at_feed(b);
+    return 0;
+}
+
+# The turn's stand-in. Scripts say what a real turn would have done through the same callbacks.
+fn _at_turn(text) {
+    var n = strlen(text);
+    if (n > 65000) { n = 65000; }
+    memcpy(_at_text, text, n);
+    store8(_at_text + n, 0);
+    agent_stop_why_clear();
+    intr_reset();
+    _hoosh_acc_len = _at_reply_len;
+    _hoosh_finish = HOOSH_FIN_NONE;
+    if (_at_script == 1) {
+        _acp_on_reason("mull", 4);
+        _acp_on_reply("hi", 2);
+    }
+    if (_at_script == 2) {
+        _acp_on_tool_call("read_file", "{\"path\":\"a.txt\"}");
+        _acp_on_tool_result(1, "the text");
+        _acp_on_tool_call("shell", "{\"cmd\":\"ls\"}");
+        _acp_on_tool_result(0, "no such file");
+    }
+    if (_at_script == 3) { acp_test_line(_at_cancel_line()); }
+    if (_at_script == 4) {
+        acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+        acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":\"str\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+    }
+    if (_at_script == 5) { agent_stop_set("budget", "the budget ran out"); }
+    if (_at_script == 6) { agent_stop_set("iterations", "the iteration cap"); }
+    if (_at_script == 7) { agent_stop_set("work_set", "the work set was exhausted"); }
+    if (_at_script == 9) { _hoosh_finish = HOOSH_FIN_LENGTH; }
+    if (_at_script == 10) { _hoosh_finish = HOOSH_FIN_FILTER; }
+    if (_at_script == 8) {
+        acp_test_line("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"not-this-one\"}}");
+    }
+    return _at_rc;
+}
+
+fn test_acp_scan() {
+    test_group("acp: the strict reader that decides what may be spliced");
+    assert_eq(_acp_json_is_object("{}", 2), 1, "an empty object");
+    assert_eq(_acp_json_is_object(" \n{\"a\" : 1 }\t", strlen(" \n{\"a\" : 1 }\t")), 1, "whitespace around and between tokens");
+    var p2 = "{\"a\":-0.5e+3,\"b\":[1,true,null,{\"c\":\"d\"}],\"e\":\"\\u00e9\\n\\\"\"}";
+    assert_eq(_acp_json_is_object(p2, strlen(p2)), 1, "every value kind, with escapes");
+    var p3 = "{\"k\":\"caf\xC3\xA9\"}";
+    assert_eq(_acp_json_is_object(p3, strlen(p3)), 1, "well-formed UTF-8 in a string");
+    assert_eq(_acp_json_is_object("{\"a\":1}x", 8), 0, "trailing text is not the object");
+    assert_eq(_acp_json_is_object("{\"a\":1}}", 8), 0, "a stray close brace");
+    assert_eq(_acp_json_is_object("{\"a\":1}{\"b\":2}", 14), 0, "two objects");
+    assert_eq(_acp_json_is_object("[1]", 3), 0, "an array is not an object");
+    assert_eq(_acp_json_is_object("{\"a\":01}", 8), 0, "a leading zero");
+    assert_eq(_acp_json_is_object("{\"a\":1,}", 8), 0, "a trailing comma");
+    assert_eq(_acp_json_is_object("{\"a\":\"\\x\"}", 10), 0, "an unknown escape");
+    assert_eq(_acp_json_is_object("{\"a\":\"\\u12\"}", 12), 0, "a short \\u");
+    var nl = "{\"a\":\"x\ny\"}";
+    assert_eq(_acp_json_is_object(nl, strlen(nl)), 0, "a raw newline inside a string");
+    var bad = "{\"a\":\"\xFF\"}";
+    assert_eq(_acp_json_is_object(bad, strlen(bad)), 0, "invalid UTF-8 inside a string");
+    assert_eq(_acp_json_is_object("{\"a\":tru}", 9), 0, "a misspelt literal");
+    assert_eq(_acp_json_is_object("{\"a\":1", 6), 0, "an unterminated object");
+    assert_eq(_acp_json_is_object("{\"a\"", 4), 0, "a key with no value");
+    assert_eq(_acp_json_is_object("{", 1), 0, "one brace");
+    assert_eq(_acp_json_is_object("", 0), 0, "nothing");
+    var deep = alloc(4096);
+    var o = _append_cstr_cap(deep, 0, 4096, "{\"a\":");
+    var i = 0;
+    while (i < 500) { store8(deep + o, 91); o = o + 1; i = i + 1; }
+    assert_eq(_acp_json_is_object(deep, o), 0, "500 open brackets are not an object");
+    i = 0;
+    while (i < 100) { store8(deep + o - 400 + i, 93); i = i + 1; }
+    store8(deep + o - 300, 125);
+    assert_eq(_acp_json_is_object(deep, o - 299), 0, "100 balanced brackets stop at the depth limit");
+    i = 0;
+    while (i < 30) { store8(deep + 5 + i, 91); store8(deep + 5 + 30 + i, 93); i = i + 1; }
+    store8(deep + 65, 125);
+    assert_eq(_acp_json_is_object(deep, 66), 1, "...and 30 are fine");
+    return 0;
+}
+
+fn test_acp_routing() {
+    test_group("acp: requests and their refusals");
+    _at_reset();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("-32600"), 1, "initialize comes first");
+    assert_eq(_at_has("\"id\":2"), 1, "...and the refusal names the request");
+    _at_clear();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+    assert_eq(_at_has("-32602"), 1, "initialize without a protocolVersion is invalid params");
+    _at_clear();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":99}}");
+    assert_eq(_at_has("\"protocolVersion\":1,"), 1, "an unsupported version is answered with the latest");
+    assert_eq(_at_has("\"loadSession\":false"), 1, "session/load is not advertised");
+    assert_eq(_at_has("\"image\":false"), 1, "nor images");
+    assert_eq(_at_has("\"authMethods\":[]"), 1, "no auth is asked for");
+    assert_eq(_at_has("\"name\":\"thoth\""), 1, "agentInfo names thoth");
+    assert_eq(_at_frames(), 1, "one whole frame");
+    _at_clear();
+    acp_test_line("{not json");
+    assert_eq(_at_has("-32700"), 1, "bad JSON is a parse error");
+    assert_eq(_at_has("\"id\":null"), 1, "...with a null id");
+    _at_clear();
+    acp_test_line("[1,2]");
+    assert_eq(_at_has("-32600"), 1, "an array is not a message");
+    _at_clear();
+    acp_test_line("7");
+    assert_eq(_at_has("-32600"), 1, "nor is a number");
+    _at_clear();
+    acp_test_line("{}");
+    assert_eq(_at_has("-32600"), 1, "an empty object is not a message");
+    _at_clear();
+    acp_test_line("{\"id\":3,\"method\":5}");
+    assert_eq(_at_has("-32600"), 1, "a method must be a string");
+    assert_eq(_at_has("\"id\":3"), 1, "...and its id is echoed");
+    _at_clear();
+    acp_test_line("{\"id\":{\"x\":1},\"method\":\"initialize\"}");
+    assert_eq(_at_has("-32600"), 1, "an object is no id");
+    assert_eq(_at_has("\"id\":null"), 1, "...and is not echoed");
+    _at_clear();
+    acp_test_line("{\"id\":1.5,\"method\":\"initialize\"}");
+    assert_eq(_at_has("-32600"), 1, "a fractional id is refused");
+    _at_clear();
+    acp_test_line("{\"id\":4,\"method\":\"session/load\",\"params\":{}}");
+    assert_eq(_at_has("-32601"), 1, "a method that is not offered is not found");
+    _at_clear();
+    acp_test_line("{\"id\":4,\"method\":\"authenticate\",\"params\":{\"methodId\":\"x\"}}");
+    assert_eq(_at_has("-32602"), 1, "no auth method is advertised, so none can be named");
+    _at_clear();
+    acp_test_line("{\"method\":\"some/notification\",\"params\":{}}");
+    assert_eq(_acp_tapn, 0, "an unknown notification is ignored, silently");
+    acp_test_line("");
+    assert_eq(_acp_tapn, 0, "an empty line is nothing");
+    acp_test_line("\r");
+    assert_eq(_acp_tapn, 0, "a bare CR is an empty line too");
+    acp_test_line("{\"id\":-9,\"method\":\"nope\"}\r");
+    assert_eq(_at_has("\"id\":-9,"), 1, "a CRLF line is one message, and a negative id echoes");
+    _at_clear();
+    acp_test_line("{\"id\":-9223372036854775808,\"method\":\"nope\"}");
+    assert_eq(_at_frames(), 1, "the smallest integer id still makes a frame");
+    assert_eq(_at_has("\"id\":-9223372036854775808"), 1, "...and echoes whole");
+    _at_clear();
+    acp_test_line("{\"id\":\"a\\\"b\\nc\",\"method\":\"nope\"}");
+    assert_eq(_at_frames(), 1, "a string id with a quote and a newline stays one frame");
+    assert_eq(_at_has("\"id\":\"a\\\"b\\nc\""), 1, "...and comes back as it was");
+    _at_clear();
+    # A line past the cap: it is dropped, and only an error shows for it.
+    _acp_line_reset();
+    var i = 0;
+    while (i < (ACP_LINE_CAP + 10)) { _acp_line_put(120); i = i + 1; }
+    _acp_line_done();
+    assert_eq(_at_has("-32700"), 1, "a message past 4 MiB is refused");
+    assert_eq(_at_frames(), 1, "...once");
+    _at_clear();
+    # A well-formed message padded past the cap is still past the cap: it must not be acted on from its first 4 MiB.
+    _acp_line_reset();
+    var pad = "{\"id\":5,\"method\":\"nope\"}";
+    i = 0;
+    while (i < strlen(pad)) { _acp_line_put(load8(pad + i)); i = i + 1; }
+    i = 0;
+    while (i < (ACP_LINE_CAP + 10)) { _acp_line_put(32); i = i + 1; }
+    _acp_line_done();
+    assert_eq(_at_has("-32700"), 1, "a good message padded past the cap is refused");
+    assert_eq(_at_has("-32601"), 0, "...and not dispatched");
+    _at_clear();
+    acp_test_line("{\"id\":5,\"method\":\"nope\"}");
+    assert_eq(_at_has("-32601"), 1, "and the next message is read as usual");
+    return 0;
+}
+
+fn test_acp_sessions() {
+    test_group("acp: session/new");
+    _at_ready();
+    acp_test_line("{\"id\":2,\"method\":\"session/new\"}");
+    assert_eq(_at_has("-32602"), 1, "no params");
+    _at_clear();
+    acp_test_line("{\"id\":2,\"method\":\"session/new\",\"params\":{\"mcpServers\":[]}}");
+    assert_eq(_at_has("-32602"), 1, "no cwd");
+    _at_clear();
+    acp_test_line("{\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"tmp\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("-32602"), 1, "a relative cwd");
+    _at_clear();
+    acp_test_line("{\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/no/such/dir\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("-32602"), 1, "a cwd that is not there");
+    _at_clear();
+    acp_test_line("{\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\\u0000/x\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("-32602"), 1, "a NUL in a cwd");
+    _at_clear();
+    acp_test_line("{\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\"}}");
+    assert_eq(_at_has("-32602"), 1, "no mcpServers");
+    _at_clear();
+    acp_test_line("{\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("-32602"), 1, "the disk root is no project");
+    _at_clear();
+    acp_test_line("{\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp/../tmp\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("-32602"), 1, "a .. in the cwd");
+    assert_eq(_acp_sess_n, 0, "...and none of those made a session");
+    _at_clear();
+    acp_test_line("{\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp/\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("\"sessionId\":\"thoth-"), 1, "a good one answers a sessionId");
+    assert_eq(_acp_sess_n, 1, "...and makes one session");
+    assert_streq(_acp_cwd_now, "/tmp", "...and the trailing slash is gone");
+    var first = _at_sid();
+    _at_clear();
+    acp_test_line("{\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[{\"name\":\"x\"}]}}");
+    assert_eq(_acp_sess_n, 2, "a second session");
+    assert_eq(streq(first, load64(&_acp_sess_id + 8)), 0, "...with its own id");
+    assert_neq(load64(&_acp_sess_conv), load64(&_acp_sess_conv + 8), "...and its own conversation");
+    assert_eq(_acp_mcp_unused, 1, "an offered MCP server is counted, to be announced");
+    # The cap, and a request past it.
+    while (_acp_sess_n < ACP_SESS_MAX) {
+        acp_test_line("{\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    }
+    _at_clear();
+    acp_test_line("{\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("-32603"), 1, "the session table has an end");
+    assert_eq(_acp_sess_n, ACP_SESS_MAX, "...and is not overrun");
+    return 0;
+}
+
+fn test_acp_prompt() {
+    test_group("acp: session/prompt and the blocks it takes");
+    _at_session();
+    acp_test_line("{\"id\":7,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"nope\",\"prompt\":[]}}");
+    assert_eq(_at_has("-32002"), 1, "an unknown session");
+    assert_eq(_at_has("\"sessionId\":\"nope\""), 1, "...is named in data");
+    _at_clear();
+    var pfx = alloc(128);
+    memcpy(pfx, _at_sid(), strlen(_at_sid()) - 1);
+    store8(pfx + strlen(_at_sid()) - 1, 0);
+    var lq = alloc(512);
+    var lo = _append_cstr_cap(lq, 0, 512, "{\"id\":7,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"");
+    lo = _append_cstr_cap(lq, lo, 512, pfx);
+    lo = _append_cstr_cap(lq, lo, 512, "\",\"prompt\":[{\"type\":\"text\",\"text\":\"x\"}]}}");
+    store8(lq + lo, 0);
+    acp_test_line(lq);
+    assert_eq(_at_has("-32002"), 1, "the start of a session id is not that session");
+    _at_clear();
+    acp_test_line("{\"id\":7,\"method\":\"session/prompt\",\"params\":{\"prompt\":[]}}");
+    assert_eq(_at_has("-32002"), 1, "no sessionId at all");
+    _at_clear();
+    _at_say("hello there");
+    assert_streq(_at_text, "hello there", "the text is the task");
+    assert_eq(_at_has("\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}"), 1, "the answer is end_turn, with the prompt's id");
+    _at_clear();
+    _at_prompt("[{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"text\",\"text\":\"two\"}]");
+    assert_streq(_at_text, "one\ntwo", "blocks are joined with a newline");
+    _at_clear();
+    _at_prompt("[{\"type\":\"text\",\"text\":\"a\\u0000b\"}]");
+    assert_streq(_at_text, "a b", "a NUL becomes a space, not the end of the task");
+    _at_clear();
+    _at_prompt("[{\"type\":\"image\",\"data\":\"x\",\"mimeType\":\"image/png\"}]");
+    assert_eq(_at_has("-32602"), 1, "an image was not advertised");
+    assert_eq(_acp_busy, 0, "...and no turn started");
+    _at_clear();
+    store8(_at_text, 0);
+    _at_prompt("[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"audio\",\"data\":\"x\",\"mimeType\":\"audio/wav\"}]");
+    assert_eq(_at_has("-32602"), 1, "an unadvertised block beside text refuses the whole prompt");
+    assert_eq(load8(_at_text), 0, "...and no turn ran without it");
+    _at_clear();
+    _at_prompt("[{\"type\":\"resource\",\"resource\":{\"uri\":\"x\",\"text\":\"y\"}}]");
+    assert_eq(_at_has("-32602"), 1, "nor an embedded resource");
+    _at_clear();
+    _at_prompt("[{\"text\":\"untyped\"}]");
+    assert_eq(_at_has("-32602"), 1, "a block needs a type");
+    _at_clear();
+    _at_prompt("[{\"type\":\"text\"}]");
+    assert_eq(_at_has("-32602"), 1, "a text block needs text");
+    _at_clear();
+    _at_prompt("[{\"type\":\"resource_link\",\"name\":\"n\"}]");
+    assert_eq(_at_has("-32602"), 1, "a link needs a uri");
+    _at_clear();
+    _at_prompt("[]");
+    assert_eq(_at_has("-32602"), 1, "an empty prompt");
+    _at_clear();
+    _at_prompt("\"text\"");
+    assert_eq(_at_has("-32602"), 1, "the prompt must be an array");
+    _at_clear();
+
+    _at_prompt("[{\"type\":\"resource_link\",\"uri\":\"file:///tmp/sub/a.txt\",\"name\":\"a\"}]");
+    assert_streq(_at_text, "@sub/a.txt", "a file in the session's directory is an @mention");
+    _at_prompt("[{\"type\":\"text\",\"text\":\"see\"},{\"type\":\"resource_link\",\"uri\":\"file:///tmp/a.txt\",\"name\":\"a\"}]");
+    assert_streq(_at_text, "see\n@a.txt", "...beside the text");
+    _at_prompt("[{\"type\":\"resource_link\",\"uri\":\"file:///etc/passwd\",\"name\":\"a\"}]");
+    assert_streq(_at_text, "[linked resource, not read: file:///etc/passwd]", "a file outside it is named and not read");
+    _at_prompt("[{\"type\":\"resource_link\",\"uri\":\"file:///tmpfoo/x\",\"name\":\"a\"}]");
+    assert_eq(_ui_contains(_at_text, "@"), 0, "a sibling that shares the prefix is outside");
+    _at_prompt("[{\"type\":\"resource_link\",\"uri\":\"https://example.com/x\",\"name\":\"a\"}]");
+    assert_streq(_at_text, "[linked resource, not read: https://example.com/x]", "a URL is named and not fetched");
+    _at_prompt("[{\"type\":\"resource_link\",\"uri\":\"file:///tmp/my%20file.txt\",\"name\":\"a\"}]");
+    assert_streq(_at_text, "[linked file in this project: my file.txt]", "a path an @mention cannot hold is named");
+    _at_prompt("[{\"type\":\"resource_link\",\"uri\":\"file:///tmp/a%2Fb.txt\",\"name\":\"a\"}]");
+    assert_streq(_at_text, "@a/b.txt", "%XX is undone before the check");
+    _at_prompt("[{\"type\":\"resource_link\",\"uri\":\"file:///tmp/%2e%2e/etc/passwd\",\"name\":\"a\"}]");
+    assert_eq(load8(_at_text), 64, "an encoded .. is an @mention, which the jail then refuses as a typed one");
+    assert_eq(_ui_contains(_at_text, "../etc/passwd"), 1, "...and is not hidden from it");
+    _at_prompt("[{\"type\":\"resource_link\",\"uri\":\"file:///tmp/a%00b\",\"name\":\"a\"}]");
+    assert_streq(_at_text, "[linked resource, not read: file:///tmp/a%00b]", "a %00 is no file");
+    _at_clear();
+
+    _acp_mcp_unused = 2;
+    _at_say("x");
+    assert_eq(_at_has("The 2 MCP server(s)"), 1, "unused MCP servers are said at the first prompt");
+    assert_eq(_acp_mcp_unused, 0, "...once");
+    return 0;
+}
+
+fn test_acp_turn() {
+    test_group("acp: what a turn shows");
+    _at_session();
+    _at_script = 1;
+    _at_say("x");
+    assert_eq(_at_frames(), 3, "reasoning, reply, answer");
+    assert_eq(_at_has("\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"mull\"}"), 1, "reasoning is a thought chunk");
+    assert_eq(_at_has("\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}"), 1, "the reply is a message chunk");
+    var sid_at = _ui_contains(_acp_tap, _at_sid());
+    assert_eq(sid_at, 1, "updates carry the session");
+    assert_gt(_at_pos("stopReason"), _at_pos("agent_message_chunk"), "the answer comes after the last update");
+    _at_clear();
+    _sub_depth = 1;
+    _at_say("x");
+    assert_eq(_at_has("agent_message_chunk"), 0, "a delegated child's words are not the agent's");
+    assert_eq(_at_has("agent_thought_chunk"), 0, "...nor its reasoning");
+    _sub_depth = 0;
+    _at_clear();
+    _at_script = 2;
+    _at_say("x");
+    assert_eq(_at_frames(), 5, "two calls, two results, the answer");
+    assert_eq(_at_has("\"toolCallId\":\"call-1\",\"title\":\"read_file\",\"name\":\"read_file\",\"kind\":\"read\",\"status\":\"in_progress\""), 1, "a call says what it is");
+    assert_eq(_at_has("\"locations\":[{\"path\":\"/tmp/a.txt\"}]"), 1, "a file call says where, absolutely");
+    assert_eq(_at_has("\"rawInput\":{\"path\":\"a.txt\"}"), 1, "arguments go as an object");
+    assert_eq(_at_has("\"toolCallId\":\"call-1\",\"status\":\"completed\""), 1, "the result pairs with its call");
+    assert_eq(_at_has("\"text\":\"the text\""), 1, "...and shows the text");
+    assert_eq(_at_has("\"kind\":\"execute\""), 1, "shell is an execute");
+    assert_eq(_at_has("\"toolCallId\":\"call-2\",\"status\":\"failed\""), 1, "a failed result says failed, in order");
+    _at_clear();
+    _at_script = 3;
+    _at_say("x");
+    assert_eq(_at_has("\"id\":7,\"result\":{\"stopReason\":\"cancelled\"}"), 1, "session/cancel ends the prompt with cancelled, never an error");
+    assert_eq(_at_has("-32"), 0, "...no error frame");
+    _at_clear();
+    _at_script = 8;
+    _at_say("x");
+    assert_eq(intr_pending(), 0, "a cancel for another session is not this turn's");
+    assert_eq(_at_has("\"stopReason\":\"end_turn\""), 1, "...which ends as usual");
+    _at_clear();
+    _at_script = 4;
+    _at_say("x");
+    assert_eq(_at_has("\"id\":77,\"error\""), 1, "another request during a turn is refused under its own id");
+    assert_eq(_at_has("\"id\":\"str\",\"error\""), 1, "...string ids too, initialize included");
+    assert_eq(_at_has("\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}"), 1, "...and the running prompt keeps its id");
+    assert_eq(_at_frames(), 3, "...three frames, all whole");
+    _at_clear();
+    _at_script = 5;
+    _at_say("x");
+    assert_eq(_at_has("\"stopReason\":\"max_tokens\""), 1, "a spent budget is max_tokens");
+    assert_eq(_at_has("the budget ran out"), 1, "...and the reason is said");
+    _at_clear();
+    _at_script = 6;
+    _at_say("x");
+    assert_eq(_at_has("\"stopReason\":\"max_turn_requests\""), 1, "the iteration cap is max_turn_requests");
+    _at_clear();
+    _at_script = 7;
+    _at_say("x");
+    assert_eq(_at_has("\"stopReason\":\"max_turn_requests\""), 1, "and so is the work-set cap");
+    _at_clear();
+    _at_script = 9;
+    _at_say("x");
+    assert_eq(_at_has("\"stopReason\":\"max_tokens\""), 1, "an output ceiling is max_tokens");
+    _at_clear();
+    _at_script = 10;
+    _at_say("x");
+    assert_eq(_at_has("\"stopReason\":\"refusal\""), 1, "a provider's refusal is a refusal");
+    _at_clear();
+    _at_script = 0;
+    _at_rc = 0 - 1;
+    _at_say("x");
+    assert_eq(_at_has("\"id\":7,\"error\":{\"code\":-32603"), 1, "a failed turn is an error, not a stop reason");
+    assert_eq(_at_has("stopReason"), 0, "...and claims none");
+    assert_eq(_acp_busy, 0, "...and the session is free again");
+    _at_clear();
+    _at_rc = 0;
+    _at_reply_len = 0;
+    _at_say("x");
+    assert_eq(_at_has("\"id\":7,\"error\""), 1, "a turn with no reply at all is an error, not end_turn");
+    _at_clear();
+    _at_reply_len = 5;
+    # Hostile strings. Each goes through the real callbacks and has to come out as one strict frame per update.
+    _acp_busy = 1;
+    _acp_sess_cur = 0;
+    var evil = "a\"b\\c\nd\re\tf\x1b[31m\x01";
+    _acp_on_reply(evil, strlen(evil));
+    assert_eq(_at_frames(), 1, "a reply full of control bytes is one frame");
+    assert_eq(_at_has("\\u001b[31m"), 1, "...with its escape escaped");
+    _at_clear();
+    var inv = "ok\xFF\xC0\xE2\x82";
+    _acp_on_reply(inv, strlen(inv));
+    assert_eq(_at_frames(), 1, "invalid UTF-8 is still one strict frame");
+    assert_eq(_ui_contains(_acp_tap, "\xFF"), 0, "...and the bad byte is not on the wire");
+    _at_clear();
+    _acp_on_tool_call("x\"y\nz", "{\"a\":1}}},\"forged\":{\"b\":{");
+    assert_eq(_at_frames(), 1, "a name and arguments built to escape stay inside one frame");
+    assert_eq(_at_has("\"rawInput\":\"{"), 1, "...and arguments with text after them go as a string");
+    assert_eq(_at_has("\"forged\":"), 0, "...so nothing is written outside rawInput");
+    _acp_on_tool_result(1, 0);
+    _at_clear();
+    _acp_on_tool_call("t", "{\"a\":1}\n{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}");
+    assert_eq(_at_frames(), 1, "a second message hidden in arguments cannot become a frame");
+    _acp_on_tool_result(1, 0);
+    _at_clear();
+    _acp_on_tool_call("t", "{\n\"a\":\r\n1}");
+    assert_eq(_at_frames(), 1, "line breaks between tokens do not split the frame");
+    assert_eq(_at_has("\"rawInput\":{ \"a\":  1}"), 1, "...and the object survives");
+    _acp_on_tool_result(1, 0);
+    _at_clear();
+    _acp_on_tool_call("t", "not json");
+    assert_eq(_at_has("\"rawInput\":\"not json\""), 1, "arguments that are not JSON go as a string");
+    assert_eq(_at_has("locations"), 0, "...and name no location");
+    _acp_on_tool_result(1, 0);
+    _at_clear();
+    _acp_on_tool_call("read_file", "{\"path\":\"/abs/x\"}");
+    assert_eq(_at_has("\"locations\":[{\"path\":\"/abs/x\"}]"), 1, "an absolute path is left alone");
+    _acp_on_tool_result(1, 0);
+    _at_clear();
+    _acp_on_tool_call("read_file", "{\"path\":5}");
+    assert_eq(_at_has("locations"), 0, "a path that is not a string is no location");
+    _acp_on_tool_result(1, 0);
+    _at_clear();
+    _acp_on_tool_call("t", 0);
+    assert_eq(_at_has("rawInput"), 0, "no arguments, no rawInput");
+    assert_eq(_at_frames(), 1, "...still a frame");
+    _acp_on_tool_result(1, 0);
+    _at_clear();
+    _acp_on_tool_call(0, 0);
+    assert_eq(_at_has("\"title\":\"(unnamed)\""), 1, "an unnamed call is still titled");
+    _acp_on_tool_result(1, 0);
+    _at_clear();
+    var big = alloc(ACP_RESULT_CAP + 100);
+    memset(big, 97, ACP_RESULT_CAP + 99);
+    store8(big + ACP_RESULT_CAP + 99, 0);
+    _acp_on_tool_call("t", 0);
+    _at_clear();
+    _acp_on_tool_result(1, big);
+    assert_eq(_at_frames(), 1, "a big result is one frame");
+    assert_eq(_at_has("the model received all of it"), 1, "...and says it was cut for this view");
+    assert_lt(_acp_tapn, ACP_RESULT_CAP + 400, "...and is cut");
+    _at_clear();
+    _acp_on_tool_result(1, "no call open");
+    assert_eq(_acp_tapn, 0, "a result with no call open says nothing");
+    # The parallel path announces its calls first, then reports the results in that order.
+    _acp_tc_seq = 40;
+    _acp_on_tool_call("a", 0);
+    _acp_on_tool_call("b", 0);
+    _at_clear();
+    _acp_on_tool_result(1, "first");
+    assert_eq(_at_has("\"toolCallId\":\"call-41\",\"status\":\"completed\""), 1, "the first result pairs with the first call");
+    _at_clear();
+    _acp_on_tool_result(0, "second");
+    assert_eq(_at_has("\"toolCallId\":\"call-42\",\"status\":\"failed\""), 1, "the second with the second");
+    _at_clear();
+    # The queue has an end: past it, calls are still shown, and nothing overruns.
+    var q = 0;
+    while (q < (ACP_TC_MAX + 8)) { _acp_on_tool_call("t", 0); q = q + 1; }
+    assert_eq(_acp_tc_n, ACP_TC_MAX, "the call queue holds its limit");
+    _acp_busy = 0;
+    _acp_tc_n = 0;
+    _at_clear();
+    _acp_on_reply("after", 5);
+    assert_eq(_acp_tapn, 0, "nothing is shown outside a turn");
+    return 0;
+}
+
+var _at_surface_rc = 0;
+var _at_surface_calls = 0;
+fn _at_surface(v, o) {
+    _at_surface_calls = _at_surface_calls + 1;
+    assert_eq(_ui_contains(o, "\x1b"), 0, "the surface gets the sanitised label");
+    return _at_surface_rc;
+}
+fn test_acp_permission() {
+    test_group("acp: a permission answer, and what it can allow");
+    _at_session();
+    _acp_busy = 1;
+    _acp_sess_cur = 0;
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}");
+    assert_eq(_acp_confirm("run", "ls -la"), 1, "`once` allows once");
+    assert_eq(_at_has("\"method\":\"session/request_permission\""), 1, "the question is a request");
+    assert_eq(_at_has("\"title\":\"run ls -la\""), 1, "...naming the action");
+    assert_eq(_at_has("\"kind\":\"allow_once\""), 1, "...with its options");
+    assert_eq(_at_has("\"kind\":\"allow_always\""), 1, "...and a session one");
+    assert_eq(_at_has("\"kind\":\"reject_once\""), 1, "...and a reject");
+    assert_eq(_at_frames(), 1, "...in one whole frame");
+    _at_clear();
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"session\"}}");
+    assert_eq(_acp_confirm("run", "ls"), 2, "`session` grants the session");
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject\"}}");
+    assert_eq(_acp_confirm("run", "ls"), 0, "`reject` denies");
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}");
+    assert_eq(_acp_confirm("run", "ls"), 0, "`cancelled` denies");
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow\"}}");
+    assert_eq(_acp_confirm("run", "ls"), 0, "an option we never offered denies");
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"selected\"}}");
+    assert_eq(_acp_confirm("run", "ls"), 0, "no optionId denies");
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"approved\",\"optionId\":\"once\"}}");
+    assert_eq(_acp_confirm("run", "ls"), 0, "an unknown outcome denies, whatever else it says");
+    _at_answer("\"result\":{\"outcome\":\"selected\"}");
+    assert_eq(_acp_confirm("run", "ls"), 0, "an outcome of the wrong shape denies");
+    _at_answer("\"result\":{}");
+    assert_eq(_acp_confirm("run", "ls"), 0, "no outcome denies");
+    _at_answer("\"result\":null");
+    assert_eq(_acp_confirm("run", "ls"), 0, "a null result denies");
+    _at_answer("\"error\":{\"code\":-32603,\"message\":\"no\"}");
+    assert_eq(_acp_confirm("run", "ls"), 0, "an error answer denies");
+
+    _at_clear();
+    _at_feed("{\"jsonrpc\":\"2.0\",\"id\":99999,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}}");
+    assert_eq(_acp_confirm("run", "ls"), 0, "an answer to some other request allows nothing, and the end of the stream denies");
+    assert_eq(_acp_eof, 1, "...and the end of the stream is noted");
+    _acp_eof = 0;
+
+    _at_clear();
+    _at_feed("{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}}");
+    assert_eq(_acp_confirm("run", "ls"), 0, "a string id is not our integer id");
+    _acp_eof = 0;
+
+    _at_clear();
+    _at_feed(_at_cancel_line());
+    assert_eq(_acp_confirm("run", "ls"), 0, "a cancel ends the wait with a deny");
+    assert_eq(intr_pending(), 1, "...and raises the stop flag");
+    intr_reset();
+
+    _at_clear();
+    _at_feed(_at_cancel_line());
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}");
+    assert_eq(_acp_confirm("run", "ls"), 0, "a cancel read in the same batch as an allow still denies");
+    intr_reset();
+    _at_clear();
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}");
+    _at_feed("{\"id\":50,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    assert_eq(_acp_confirm("run", "ls"), 1, "the wait is not disturbed by what else arrives");
+    _at_clear();
+    _at_feed("{\"id\":50,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}");
+    assert_eq(_acp_confirm("run", "ls"), 1, "...in either order");
+    assert_eq(_at_has("\"id\":50,\"error\""), 1, "...and the other request is refused meanwhile");
+    assert_eq(_at_frames(), 2, "...in whole frames");
+
+    _at_clear();
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}");
+    _acp_eof = 1;
+    assert_eq(_acp_confirm("run", "ls"), 0, "with the client gone nothing is asked or allowed");
+    assert_eq(_acp_tapn, 0, "...and nothing is written");
+    _acp_eof = 0;
+    _acp_rlen = 0;
+    _acp_rpos = 0;
+    _at_clear();
+
+    var evil = "a\"b\nc";
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}");
+    _acp_confirm(evil, evil);
+    assert_eq(_at_frames(), 1, "a label cannot break the frame");
+    _at_clear();
+
+    # A wait outside a turn must not start another message.
+    _acp_busy = 0;
+    _acp_rlen = 0;
+    _acp_rpos = 0;
+    _at_feed("{\"id\":51,\"method\":\"nope\"}");
+    _acp_poll();
+    assert_eq(_acp_tapn, 0, "a wait outside a turn reads nothing");
+    assert_eq(_acp_rpos, 0, "...and leaves the line where it is");
+    _acp_rlen = 0;
+    _acp_rpos = 0;
+    _acp_busy = 1;
+    # A late answer finds nothing waiting.
+    _acp_want_id = 0;
+    acp_test_line("{\"id\":1,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}}");
+    assert_eq(_acp_tapn, 0, "a late answer finds nothing waiting, and draws no reply");
+    _acp_busy = 0;
+
+    # The gate's seam.
+    var sv_log = _log_enabled;
+    _log_enabled = 0;
+    grants_clear();
+    confirm_surface_set(&_at_surface);
+    _at_surface_calls = 0;
+    _at_surface_rc = 0;
+    assert_eq(confirm("run", "rm -rf \x1b[31mx"), 0, "the surface's 0 denies");
+    assert_eq(_at_surface_calls, 1, "...and it was asked");
+    assert_eq(grant_count(), 0, "...and nothing is granted");
+    _at_surface_rc = 1;
+    assert_eq(confirm("run", "rm -rf x"), 1, "1 allows");
+    assert_eq(grant_count(), 0, "...without a grant");
+    _at_surface_rc = 2;
+    assert_eq(confirm("run", "rm -rf x"), 1, "2 allows");
+    assert_eq(grant_count(), 1, "...and grants that exact action");
+    _at_surface_calls = 0;
+    _at_surface_rc = 0;
+    assert_eq(confirm("run", "rm -rf x"), 1, "the granted action is not asked again");
+    assert_eq(_at_surface_calls, 0, "...the surface stays quiet");
+    assert_eq(confirm("run", "rm -rf y"), 0, "and a different one is asked");
+    assert_eq(_at_surface_calls, 1, "...and answered");
+    confirm_surface_set(0);
+    grants_clear();
+    _log_enabled = sv_log;
+    return 0;
+}
+
+var _at_obs_name = 0;
+var _at_obs_ok = 0;
+var _at_obs_text = 0;
+fn _at_obs_c(n, a) { _at_obs_name = n; return 0; }
+fn _at_obs_r(ok, t) { _at_obs_ok = ok; _at_obs_text = t; return 0; }
+fn _at_reason(p, n) { _at_obs_ok = n; return 0; }
+fn test_acp_seams() {
+    test_group("acp: the seams the surface hangs on");
+    events_observer_set(&_at_obs_c, &_at_obs_r);
+    events_tool_call(1, "mytool", "{}");
+    assert_streq(_at_obs_name, "mytool", "the observer sees a call with --events off");
+    events_tool_text("result text");
+    events_tool_result(1, "mytool", 1, 11);
+    assert_eq(_at_obs_ok, 1, "...and the result");
+    assert_streq(_at_obs_text, "result text", "...and its text");
+    events_tool_result(1, "mytool", 0, 0);
+    assert_eq(_at_obs_text, 0, "the text is for one result only");
+    events_observer_set(0, 0);
+    reason_sink_set(&_at_reason);
+    _reason_chunk("abc", 3);
+    assert_eq(_at_obs_ok, 3, "the reasoning sink is called");
+    reason_sink_set(0);
+    _reason_chunk("abc", 3);
+    assert_eq(_at_obs_ok, 3, "...and is silent with none set");
+    reply_observer_set(&_at_reason);
+    _reply_observe("abcd", 4);
+    assert_eq(_at_obs_ok, 4, "the reply observer is called");
+    reply_observer_set(0);
+    _reply_observe("abcdefg", 7);
+    assert_eq(_at_obs_ok, 4, "...and is silent with none set");
+    assert_eq(_acp_tool_kind("read_file"), _acp_tool_kind("list_dir"), "reading is reading");
+    assert_streq(_acp_tool_kind("search"), "search", "search");
+    assert_streq(_acp_tool_kind("edit"), "edit", "edit");
+    assert_streq(_acp_tool_kind("create_file"), "edit", "a new file is an edit");
+    assert_streq(_acp_tool_kind("shell"), "execute", "shell");
+    assert_streq(_acp_tool_kind("web_fetch"), "fetch", "web_fetch");
+    assert_streq(_acp_tool_kind("daimon_thing"), "other", "anything else");
+    assert_streq(_acp_tool_kind(0), "other", "a nameless call");
+    project_root_moved("/first/place");
+    assert_eq(_ui_contains(project_prompt_clause(), "/first/place"), 1, "the system prompt names the root");
+    project_root_moved("/some/where");
+    assert_streq(project_root_display(), "/some/where", "project_root_moved moves the label the model is told");
+    assert_eq(_ui_contains(project_prompt_clause(), "/some/where"), 1, "...and the clause is rebuilt for it");
+    assert_eq(_ui_contains(project_prompt_clause(), "/first/place"), 0, "...with nothing of the last one left");
+    persona_sys_invalidate();
+    assert_eq(_ui_contains(persona_system_prompt(), "/some/where"), 1, "...and so is the system prompt that carries it");
+    _proj_clause = 0;
+    persona_sys_invalidate();
+    _proj_root_disp = 0;
+    _proj_dir_name = 0;
+    _proj_dir_name_done = 0;
+    var av[32];
+    store64(&av, "thoth");
+    store64(&av + 8, "acp");
+    assert_eq(_oneshot_parse(&av, 2), ONESHOT_ACP, "`thoth acp` selects the surface");
+    store64(&av + 16, "fix the bug");
+    assert_neq(_oneshot_parse(&av, 3), ONESHOT_ACP, "`thoth acp <words>` is a task like any other");
+    return 0;
+}
+
+fn test_acp() {
+    test_acp_scan();
+    test_acp_routing();
+    test_acp_sessions();
+    test_acp_prompt();
+    test_acp_turn();
+    test_acp_permission();
+    test_acp_seams();
+    _acp_turn_fn = 0;
+    return 0;
+}

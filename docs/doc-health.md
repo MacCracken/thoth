@@ -6,6 +6,8 @@ type: state
 
 # Documentation Health — thoth
 
+> **F13's first cut (0.56.0)** (2026-11-08): new `adr/0024` and `guides/acp.md`; the roadmap's arcs renumbered with F13 at 0.56.x, its waiting table re-read against hoosh 2.10.3 and puka 0.7.3, and gate 2's stale number fixed; `gap-review.md` and its HTML twin (gap 6); `verification-pass.md` (V-10); `getting-started.md` (`src/acp.cyr`); `architecture/006` (puka); README; CONTRIBUTING's status; `state.md`; CHANGELOG.
+>
 > **Repair batch 19 (0.55.3)** (2026-11-06): the roadmap's waiting table, its `/git` degradation and F8's versions, `architecture/005` on sit's root, `verification-pass.md`'s hostile lane, `state.md`, and the README and CONTRIBUTING stamps.
 >
 > **Rung 3 (0.55.2)** (2026-11-06): new `architecture/006`, the roadmap's path to v1.0 with its gates renumbered, the 0.55.x arc out, F8's re-read, the waiting table and degradations, `verification-pass.md`'s ring-3 section, the module guide's term row, `state.md`, and the README and CONTRIBUTING stamps.
@@ -226,10 +228,11 @@ The ones that mattered most, recorded so the next sweep knows where to look:
 
 | File | Status | Notes |
 |---|---|---|
+| `guides/acp.md` | ✅ Fresh (new) | Driving thoth from an editor. Its commands were run on 2026-11-08. The Zed setting is from Zed's documentation; no real editor has been run against it. |
 | `guides/verification-pass.md` | ✅ Fresh (new) | How to rerun each proof of the not-verified pass. Every section was run on 2026-11-05, and the guide corrected where running it disagreed. The 2026-11-06 additions were checked against `ecb`, `lib/` and the shell, but the toolchain shipping steps were not re-run. |
 | `guides/toolchain-refresh.md` | ✅ Fresh (new) | The pin bump as a procedure. Its commands were run on 2026-11-06 against 6.7.9 and 6.7.18. |
 | `guides/writing-tests.md` | ✅ Fresh (new) | Suite layout, vendor pins, test traps, break tests. Named identifiers checked against the tree. |
-| `guides/getting-started.md` | ✅ Fresh (stale → fixed) | A scripted comm confirms **all 66 modules** (53 `src/` + 13 `src/gui/`) have a row and every documented command exists. **Fixed at 0.51.1** (16 items): three → five test suites (twice); `/grants` described as read roots (it is authorization grants); `/allow` arg optional; the `reasonlog.cyr` row; the `toolpin.cyr` row (the durable store, ADR-0022); the `config.cyr` row contradicting the two-layer intro; `/write` diff-after-verdict; ⌃T cycles; Ctrl-D not bound in the TUI; `search` as the third default-on tool + the map; "Adding a command" names `_dispatch_d` + the palette; `diff.cyr` shares with `/git`; the vendor list gained anuenue + agnosai-guard (eleven); a `/help` catch-all line. Remaining omissions (`/help` covers them) noted, not wrong. |
+| `guides/getting-started.md` | ✅ Fresh (stale → fixed) | A scripted comm confirms **all 67 modules** (54 `src/` + 13 `src/gui/`) have a row and every documented command exists. **Fixed at 0.51.1** (16 items): three → five test suites (twice); `/grants` described as read roots (it is authorization grants); `/allow` arg optional; the `reasonlog.cyr` row; the `toolpin.cyr` row (the durable store, ADR-0022); the `config.cyr` row contradicting the two-layer intro; `/write` diff-after-verdict; ⌃T cycles; Ctrl-D not bound in the TUI; `search` as the third default-on tool + the map; "Adding a command" names `_dispatch_d` + the palette; `diff.cyr` shares with `/git`; the vendor list gained anuenue + agnosai-guard (eleven); a `/help` catch-all line. Remaining omissions (`/help` covers them) noted, not wrong. |
 | `examples/README.md` | ✅ Fresh (stale → fixed) | Cheat-sheet, re-verified. **Fixed**: the "then `~/.thoth`" fallback wording → two merged layers (ADR-0019); `/quit` keys; the sample log line (`map_bytes`, `max_iters` 24, the sakshi prefix note). 🟠 still not runnable programs. |
 | `examples/.gitkeep` | 🔵 Durable → removal pinned | Redundant; also one of sit's two false-positive classes on `/git`. Removal is roadmap batch 4 item 6. |
 

@@ -29,6 +29,7 @@ trait-derived **role** axis (`/role`).
   diffs + fenced code, structural markdown incl. **tables**, a soft-wrapping feed, a word-wrapping composer, a
   file-tree pane (Ctrl-B), feed search (Ctrl-F), themes (`/theme dark|light|rainbow`), a reasoning-effort control
   + persistent per-turn thinking fold, and a live repo/branch + spine-health + token/cost status bar under the input.
+- **Editor integration** (`thoth acp`) — an [Agent Client Protocol](https://agentclientprotocol.com) agent over stdio, so an editor drives the same turn, gate and budget the TUI does. See [the guide](docs/guides/acp.md).
 - **Native desktop GUI** (`thoth gui`) — thoth's OWN sovereign Cyrius Wayland window (draw-command IR → kashi CPU
   rasterizer → wl_shm → a puka-forked present shell; live-confirmed on a real compositor): the same status strip,
   structural-markdown replies, per-turn tool-call + colored diff cards, and a conversation sidebar (Ctrl+K, or a

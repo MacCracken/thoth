@@ -57,6 +57,13 @@ var _ev_cur = 0;                # buffer the in-flight line is being built into
 var _ev_cur_cap = 0;            # its capacity — every helper bounds against THIS, not a fixed constant
 var _ev_n = 0;                  # events emitted this process (for tests)
 
+# A surface that shows tool calls as they happen (0.56.0, ACP). The observer sees every call and result, whether or not --events is on.
+var _ev_obs_call = 0;           # fn(name, args)
+var _ev_obs_result = 0;         # fn(ok, text)
+var _ev_tool_text = 0;          # the text of the result about to be reported
+fn events_observer_set(cf, rf) { _ev_obs_call = cf; _ev_obs_result = rf; return 0; }
+fn events_tool_text(text) { _ev_tool_text = text; return 0; }
+
 fn events_enabled() { return _ev_on; }
 fn events_enable() { _ev_on = 1; return 0; }
 fn events_disable() { _ev_on = 0; return 0; }   # 0.51.2: for a test that captures fd 1 around an enabled section
@@ -146,6 +153,7 @@ fn events_turn_start(turn, model) {
 }
 
 fn events_tool_call(turn, name, args) {
+    if (_ev_obs_call != 0) { fncall2(_ev_obs_call, name, args); }
     if (_ev_on == 0) { return 0; }
     var off = _ev_begin("tool_call", turn);
     off = _ev_str_field(off, "name", name, 256);
@@ -194,6 +202,8 @@ fn events_tool_withheld(name, from_store, pinned_at) {
 }
 
 fn events_tool_result(turn, name, ok, bytes) {
+    if (_ev_obs_result != 0) { fncall2(_ev_obs_result, ok, _ev_tool_text); }
+    _ev_tool_text = 0;
     if (_ev_on == 0) { return 0; }
     var off = _ev_begin("tool_result", turn);
     off = _ev_str_field(off, "name", name, 256);

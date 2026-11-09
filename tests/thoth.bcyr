@@ -79,6 +79,7 @@ include "src/gui/gwindow.cyr"
 include "src/commands.cyr"
 include "src/gui/gpresent.cyr"
 include "src/repl.cyr"
+include "src/acp.cyr"
 include "src/oneshot.cyr"
 include "src/tui.cyr"
 
@@ -235,6 +236,32 @@ fn bench_term() {
     return 0;
 }
 
+# bench_acp: what one tool call and one reply fragment cost on the wire (0.56.0).
+fn bench_acp() {
+    var tap = alloc(1048576);
+    acp_test_reset(tap);
+    _acp_busy = 1;
+    var args = alloc(5000);
+    var n = _append_cstr_cap(args, 0, 5000, "{\"path\":\"src/main.cyr\",\"new\":\"");
+    memset(args + n, 120, 4000);
+    n = n + 4000;
+    n = _append_cstr_cap(args, n, 5000, "\"}");
+    store8(args + n, 0);
+    var b = bench_new("acp_scan_args_4k");
+    bench_batch_start(b);
+    var i = 0;
+    while (i < 20000) { _acp_json_is_object(args, n); i = i + 1; }
+    _bn_report(b, 20000);
+    var chunk = "a stream delta of the usual size, sixty-four bytes more or less.";
+    var cn = strlen(chunk);
+    b = bench_new("acp_reply_chunk");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 200000) { _acp_tapn = 0; _acp_on_reply(chunk, cn); i = i + 1; }
+    _bn_report(b, 200000);
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     _bn_lines = _bn_fill_lines(60000);
@@ -247,6 +274,7 @@ fn main(): i64 {
     bench_window();
     bench_session();
     bench_term();
+    bench_acp();
     return 0;
 }
 

@@ -4,6 +4,45 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.56.0] - 2026-11-08
+
+**F13, first cut: `thoth acp`.** An editor can now drive thoth over the Agent Client Protocol (v1), on stdin and stdout. It is a surface over the existing turn, not a second loop, so the t-ron gate, the tool pins, the budget and the stop reasons are the ones the TUI has ([ADR-0024](docs/adr/0024-acp-is-a-surface-not-a-second-loop.md), [guide](docs/guides/acp.md)). The arc's turn came early: F8's gate is still shut, and F9, F11 and F12 wait on rulings, so under the roadmap's rule the next open arc took the number. Dependencies are at their latest tags.
+
+**What changes for you:**
+
+- Point an editor's custom-agent setting at `thoth acp`. Replies and reasoning stream, tool calls appear with their kind, location, arguments and result, and a gated action asks through the editor.
+- Each session works in the directory the editor names, with that directory's `AGENTS.md`, memory and project config. A project's config may only tighten, as anywhere else.
+- Stop ends the turn as `cancelled`, including a running command and a pending permission.
+- What is not offered is not advertised: `session/load`, images, audio, the editor's `fs/*` and `terminal/*`, and slash commands. An editor's `mcpServers` are not connected, and the session says so once. thoth's tools come from daimon. The roadmap lists the cuts still to come.
+
+### Added
+
+- **`thoth acp`** (`src/acp.cyr`): `initialize`, `session/new`, `session/prompt`, `session/cancel`, `session/update` and `session/request_permission`. Windows has no `dup2` in this floor, so there it says so and exits 1.
+- **Protocol stdout is claimed.** The real stdin and stdout move to private close-on-exec descriptors, fd 1 becomes stderr and fd 0 becomes `/dev/null`, so neither a writer that ignores the output mode nor a child can reach the protocol stream.
+- **`_acp_json_is_object`:** a strict JSON reader that decides whether a tool call's arguments may go out as an object. The parser is forgiving about what follows a value and about control bytes in a string, and either would let a model write outside `rawInput`.
+- **Seams for a surface that takes a turn as data:** `reply_observer_set`, `reason_sink_set`, `events_observer_set` and `events_tool_text`, and `confirm_surface_set` in the gate. Nothing else binds them, so the other surfaces are byte for byte what they were.
+- **`scripts/live/acp-drive.py`:** a hostile editor against a real process, launched away from the session's directory. It can also validate every frame against ACP's published schema, read as data. **`tests/agnos/hostile.cyr`** gains the `A` row, an ACP client in ring 3 (`THOTH_HOSTILE_ONLY=acp`). `stubhoosh.py` gains `STUB_WATCH`.
+- **Benchmarks:** `acp_scan_args_4k` 18.8 us, `acp_reply_chunk` 1.3 us.
+
+### Changed
+
+- **Dependencies:** agnosai-guard 2.3.0 → 2.3.7, whose bundle changes only its version line. The stack this release was run against is hoosh 2.10.3 and daimon 2.5.6. The waiting table is re-read against them and puka 0.7.3.
+- **Roadmap:** F13 moves to 0.56.x, and F8, F9, F11, F10 and F12 each move up one. Gate 2's number is corrected.
+- `hostile-wire.py --serve` takes the last `wire:<n>` in a request, so a session's earlier prompts do not pick its scenario.
+
+### Fixed
+
+- **An intermittent test failure, found in this release's lanes.** `test_net_left_calls` bound a guessed port without checking the result, in a range that overlaps the kernel's ephemeral ports, so a port lingering in `TIME_WAIT` failed three assertions that were about something else. All three network tests now take a free port under that range and assert they got one. Holding the port reproduces the same three failures, and the fixed suite passed 25 runs in a row.
+
+### Verified
+
+- 971 (gui) + 2701 (core) + 1960 (agent) + 1074 (tui) + 190 (render) = 6,896 assertions, 0 failures, on Linux from a clean copy with stdin closed and held open. macOS passes natively (6,837). aarch64 passes under `qemu-aarch64` and on a Raspberry Pi (6,892 each): that run predates the last change, four premise assertions in one test file, and the Pi was unreachable for a rerun.
+- **The hostile client:** 94 steps on Linux with a real daimon, 19,222 frames validated against ACP's published schema, and 89 steps each on macOS and the Pi. It covers every refusal, a cancel at each wait, garbage up to 6 MiB, 1,000,000 nested brackets, a client that vanishes, and a reader that closes its pipe. It caught a real bug in this cut: a second session's model was told the first one's directory.
+- **On AGNOS:** the ring-3 client ran 13 steps and 26 frames on the real kernel, with a session directory that is not `$PWD`, an allowed and a rejected write checked on disk. The hostile pass (204 runs, 0 flagged), `--turn`, `--tui` (61 steps) and ring 3 all pass.
+- 43 mutants of the protocol and the gate's seam: 41 caught, and 2 are equivalent because a later check refuses the same input.
+- Warning sets match 0.55.3's on all four lanes. Both hostile-wire runs flag nothing.
+- **Not run:** a real editor. The official ACP SDK's own client did not run either, because executing the downloaded package was declined, so its published schema was checked instead. Iron was not run. Whether a command a session starts on AGNOS inherits its directory is not proved.
+
 ## [0.55.3] - 2026-11-06
 
 **Repair batch 19: sit 1.13.3, and a repository thoth cannot read is no longer a clean one.** sit moves from 1.13.0 to 1.13.3. Its new read API can say it has no answer, and thoth now asks, so a broken repository, a tree bomb or a held store stops reading as clean. Its link and memory fixes come with it. A guest run and the Mac suite found that sit's symlink guards were all off on AGNOS and macOS, so 1.13.3 was patched here to turn them on. agnosai-guard moves to 2.3.0.

@@ -1,0 +1,1147 @@
+# acp.cyr — thoth as an Agent Client Protocol agent: `thoth acp` (0.56.0, F13, ADR-0024).
+#
+# An editor launches `thoth acp` and speaks newline-delimited JSON-RPC 2.0 over its stdin and stdout (ACP v1). This is a SURFACE, the
+# fourth beside the line REPL, the TUI and the window: the turn is the same _task_dispatch, the same t-ron gate, the same tool pins, the
+# same budget. thoth owns none of the turn here, only how it is shown and answered:
+#
+#   reply text       the reply observer (hoosh.cyr), as session/update agent_message_chunk
+#   reasoning        the reasoning observer, as agent_thought_chunk
+#   tool calls       the events observer (events.cyr), as tool_call and tool_call_update
+#   a confirm        confirm_surface_set (gate.cyr), as session/request_permission
+#   Esc              session/cancel raises the same stop flag, read from the wait polls the window already uses
+#
+# ⚠ STDOUT IS THE PROTOCOL, AND NOTHING ELSE MAY REACH IT. The spec makes that a MUST, and thoth has writers that ignore out_mode (emit_raw,
+# darshana, the stdlib's print). So the real stdout moves to a private fd, and fd 1 becomes stderr: a stray writer lands in the editor's log
+# and cannot corrupt a frame. The real stdin moves too, and fd 0 becomes /dev/null, so nothing a turn starts can eat a protocol byte. AGNOS has
+# no dup2 and no child that reads stdin, and keeps fds 0 and 1 under OUT_NULL.
+#
+# ⚠ ONE THREAD, AND THE TURN IS ON IT. While a turn runs, the wait polls drain stdin for session/cancel, and the permission wait reads it for
+# its own answer. Every other request in that window is refused: nothing here can run two turns.
+#
+# Every model, tool and client string goes out through the bounded JSON escaper, so a crafted one cannot break a frame or forge a message.
+
+var ACP_PROTOCOL = 1;
+var ACP_LINE_CAP = 4194304;       # one message. Larger is refused, and the bytes up to its newline are dropped
+var ACP_RBUF_CAP = 65536;
+var ACP_RESULT_CAP = 32768;       # a tool's result shown to the editor; the model's copy is unaffected
+var ACP_ARGS_CAP = 65536;         # arguments past this are not repeated to the editor
+var ACP_SESS_MAX = 64;
+var ACP_TC_MAX = 64;
+var ACP_FD_IN = 100;
+var ACP_FD_OUT = 101;
+
+var ACP_E_PARSE = 0 - 32700;
+var ACP_E_REQUEST = 0 - 32600;
+var ACP_E_METHOD = 0 - 32601;
+var ACP_E_PARAMS = 0 - 32602;
+var ACP_E_INTERNAL = 0 - 32603;
+var ACP_E_NO_SESSION = 0 - 32002;
+
+var ACP_ID_NONE = 0;
+var ACP_ID_INT = 1;
+var ACP_ID_STR = 2;
+
+var _acp_in = 0;
+var _acp_out = 1;
+var _acp_ready = 0;               # 1 once initialize has been answered
+var _acp_eof = 0;                 # 1 when the client has gone
+var _acp_busy = 0;                # 1 while a prompt runs
+var _acp_tap = 0;                 # tests: frames land here, not on the fd
+var _acp_tapn = 0;
+
+var _acp_rbuf = 0;
+var _acp_rlen = 0;
+var _acp_rpos = 0;
+var _acp_line = 0;
+var _acp_lcap = 0;
+var _acp_llen = 0;
+var _acp_over = 0;                # 1 while dropping a line past ACP_LINE_CAP
+
+var _acp_o = 0;                   # the frame being built
+var _acp_ocap = 0;
+var _acp_on = 0;
+
+var _acp_alloc_top = 0;           # parse arena for a message between turns
+var _acp_alloc_turn = 0;          # and for one read while a turn runs: the outer message's tree is still in use
+
+# The id of the request being answered, copied: a turn parses other messages before its answer goes out.
+var _acp_id_kind = 0;
+var _acp_id_int = 0;
+var _acp_id_str = 0;
+var _acp_id_cap = 0;
+
+var _acp_req_seq = 0;             # our own requests to the client
+var _acp_want_id = 0;             # the request a reply is awaited for
+var _acp_got = 0;                 # 1 when it arrived
+var _acp_answer = 0;              # 0 deny, 1 once, 2 for the session
+
+var _acp_sess_id[64];
+var _acp_sess_conv[64];
+var _acp_sess_cwd[64];
+var _acp_sess_n = 0;
+var _acp_sess_cur = 0 - 1;        # the session whose prompt is running
+var _acp_sess_seq = 0;
+var _acp_cwd_now = 0;
+var _acp_mcp_unused = 0;          # servers the editor offered that thoth does not connect, said once at the next prompt
+
+var _acp_tc_q[64];                # tool calls in flight, oldest first: results come back in call order
+var _acp_tc_head = 0;
+var _acp_tc_n = 0;
+var _acp_tc_seq = 0;
+var _acp_tc_last = 0;             # the newest: a confirm is about the call just announced
+
+# --- the frame -------------------------------------------------------------------------------------------------------------------
+
+fn _acp_room(n) {
+    if ((_acp_on + n + 16) < _acp_ocap) { return 1; }
+    var want = _acp_ocap * 2;
+    if (want < 65536) { want = 65536; }
+    while (want < (_acp_on + n + 16)) { want = want * 2; }
+    var g = alloc(want);
+    if (g == 0) { return 0; }
+    if (_acp_on > 0) { memcpy(g, _acp_o, _acp_on); }
+    _acp_o = g;
+    _acp_ocap = want;
+    return 1;
+}
+fn _acp_puts(s) {
+    var n = strlen(s);
+    if (_acp_room(n) == 0) { return 0; }
+    memcpy(_acp_o + _acp_on, s, n);
+    _acp_on = _acp_on + n;
+    return 0;
+}
+fn _acp_int(n) {
+    if (_acp_room(32) == 0) { return 0; }
+    if (n < 0) {
+        store8(_acp_o + _acp_on, 45);
+        _acp_on = _acp_on + 1;
+        n = 0 - n;
+        if (n < 0) { _acp_puts("9223372036854775808"); return 0; }   # the one negative with no positive
+    }
+    _acp_on = _append_int(_acp_o, _acp_on, n);
+    return 0;
+}
+# _acp_esc: `n` bytes as the inside of a JSON string. A raw newline cannot survive this, so a frame stays one line.
+fn _acp_esc(p, n) {
+    if (n <= 0) { return 0; }
+    if (_acp_room(n * 6 + 16) == 0) { return 0; }
+    _acp_on = _json_escape_n_into_cap(_acp_o, _acp_on, _acp_ocap, p, n);
+    return 0;
+}
+fn _acp_esc_c(s) { return _acp_esc(s, strlen(s)); }
+
+fn _acp_write(p, n) {
+    if (_acp_tap != 0) {
+        memcpy(_acp_tap + _acp_tapn, p, n);
+        _acp_tapn = _acp_tapn + n;
+        store8(_acp_tap + _acp_tapn, 0);
+        return 0;
+    }
+    #ifdef CYRIUS_TARGET_AGNOS
+    fd1_all(p, n);                                            # a channel takes 64 bytes a write, and paces: note 006
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var sent = 0;
+    while (sent < n) {
+        var w = sys_write(_acp_out, p + sent, n - sent);
+        if (w > 0) { sent = sent + w; }
+        elif ((w == (0 - EAGAIN))) { fd_wait_ready(_acp_out, 1, 1000); }
+        elif (w != (0 - 4)) { _acp_eof = 1; sent = n; }
+    }
+    return 0;
+    #endif
+}
+fn _acp_begin() {
+    _acp_on = 0;
+    _acp_puts("{\"jsonrpc\":\"2.0\"");
+    return 0;
+}
+fn _acp_send() {
+    if (_acp_room(1) == 0) { return 0; }
+    store8(_acp_o + _acp_on, 10);
+    _acp_on = _acp_on + 1;
+    _acp_write(_acp_o, _acp_on);
+    _acp_on = 0;
+    return 0;
+}
+fn _acp_put_id() {
+    _acp_puts(",\"id\":");
+    if (_acp_id_kind == ACP_ID_INT) { _acp_int(_acp_id_int); }
+    elif (_acp_id_kind == ACP_ID_STR) { _acp_puts("\""); _acp_esc_c(_acp_id_str); _acp_puts("\""); }
+    else { _acp_puts("null"); }
+    return 0;
+}
+fn _acp_error(code, msg) {
+    _acp_begin();
+    _acp_put_id();
+    _acp_puts(",\"error\":{\"code\":");
+    _acp_int(code);
+    _acp_puts(",\"message\":\"");
+    _acp_esc_c(msg);
+    _acp_puts("\"}}");
+    _acp_send();
+    return 0;
+}
+fn _acp_error_session(sid) {
+    _acp_begin();
+    _acp_put_id();
+    _acp_puts(",\"error\":{\"code\":");
+    _acp_int(ACP_E_NO_SESSION);
+    _acp_puts(",\"message\":\"no such session\",\"data\":{\"sessionId\":\"");
+    if (sid != 0) { _acp_esc_c(sid); }
+    _acp_puts("\"}}}");
+    _acp_send();
+    return 0;
+}
+fn _acp_result_open() {
+    _acp_begin();
+    _acp_put_id();
+    _acp_puts(",\"result\":");
+    return 0;
+}
+# _acp_note_id: copy the id of the request being handled. 0 when it is not an integer or a string.
+fn _acp_note_id(v) {
+    _acp_id_kind = ACP_ID_NONE;
+    if (v == 0) { return 0; }
+    var t = bayan_json_v_tag(v);
+    if (t == JTAG_INT) {
+        _acp_id_kind = ACP_ID_INT;
+        _acp_id_int = bayan_json_v_int(v);
+        return 1;
+    }
+    if (t != JTAG_STR) { return 0; }
+    var s = bayan_json_v_str(v);
+    var n = str_len(s);
+    if ((n + 1) > _acp_id_cap) {
+        var w = n + 64;
+        _acp_id_str = alloc(w);
+        if (_acp_id_str == 0) { _acp_id_cap = 0; return 0; }
+        _acp_id_cap = w;
+    }
+    memcpy(_acp_id_str, str_data(s), n);
+    store8(_acp_id_str + n, 0);
+    _acp_id_kind = ACP_ID_STR;
+    return 1;
+}
+
+# _acp_refuse: an error for THIS message, whatever request is running. The id register holds a running prompt's id, which its answer still needs.
+var _acp_nid_str = 0;
+var _acp_nid_cap = 0;
+fn _acp_refuse(idv, code, msg) {
+    var k = _acp_id_kind;
+    var iv = _acp_id_int;
+    var sv = _acp_id_str;
+    var sc = _acp_id_cap;
+    _acp_id_str = _acp_nid_str;
+    _acp_id_cap = _acp_nid_cap;
+    _acp_note_id(idv);
+    _acp_error(code, msg);
+    _acp_nid_str = _acp_id_str;
+    _acp_nid_cap = _acp_id_cap;
+    _acp_id_kind = k;
+    _acp_id_int = iv;
+    _acp_id_str = sv;
+    _acp_id_cap = sc;
+    return 0;
+}
+
+# --- session/update ---------------------------------------------------------------------------------------------------------------
+
+fn _acp_cur_sid() {
+    if ((_acp_sess_cur < 0) || (_acp_sess_cur >= _acp_sess_n)) { return ""; }
+    return load64(&_acp_sess_id + _acp_sess_cur * 8);
+}
+fn _acp_update_open(kind) {
+    _acp_begin();
+    _acp_puts(",\"method\":\"session/update\",\"params\":{\"sessionId\":\"");
+    _acp_esc_c(_acp_cur_sid());
+    _acp_puts("\",\"update\":{\"sessionUpdate\":\"");
+    _acp_puts(kind);
+    _acp_puts("\"");
+    return 0;
+}
+fn _acp_update_close() {
+    _acp_puts("}}}");
+    _acp_send();
+    return 0;
+}
+fn _acp_chunk(kind, p, n) {
+    if ((n <= 0) || (_acp_busy == 0)) { return 0; }
+    if (subagent_active() > 0) { return 0; }                  # a delegated child's words are its result, reported on the delegate call
+    _acp_update_open(kind);
+    _acp_puts(",\"content\":{\"type\":\"text\",\"text\":\"");
+    _acp_esc(p, n);
+    _acp_puts("\"}");
+    _acp_update_close();
+    return 0;
+}
+fn _acp_on_reply(p, n) { return _acp_chunk("agent_message_chunk", p, n); }
+fn _acp_on_reason(p, n) { return _acp_chunk("agent_thought_chunk", p, n); }
+fn _acp_say(s) { return _acp_chunk("agent_message_chunk", s, strlen(s)); }
+
+# _acp_tool_kind: the editor's icon for a tool. Everything from daimon is `other` unless its name says more than that.
+fn _acp_tool_kind(name) {
+    if (name == 0) { return "other"; }
+    if ((streq(name, "read_file") == 1) || (streq(name, "list_dir") == 1)) { return "read"; }
+    if (streq(name, "search") == 1) { return "search"; }
+    if ((streq(name, "edit") == 1) || (streq(name, "create_file") == 1)) { return "edit"; }
+    if (streq(name, "shell") == 1) { return "execute"; }
+    if (streq(name, "web_fetch") == 1) { return "fetch"; }
+    return "other";
+}
+# A strict JSON reader for one question: may the model's argument text be repeated inside a frame as it stands? The parser is the wrong
+# judge. It is forgiving about what follows a value and about control bytes in a string, and either would let a model write outside rawInput,
+# or cost the editor a frame it cannot parse.
+var ACP_SCAN_DEPTH = 64;
+var _acp_sc_p = 0;
+var _acp_sc_n = 0;
+var _acp_sc_i = 0;
+fn _acp_sc_cur() {
+    if (_acp_sc_i >= _acp_sc_n) { return 0 - 1; }
+    return load8(_acp_sc_p + _acp_sc_i);
+}
+fn _acp_sc_ws() {
+    var c = _acp_sc_cur();
+    while ((c == 32) || (c == 9) || (c == 10) || (c == 13)) {
+        _acp_sc_i = _acp_sc_i + 1;
+        c = _acp_sc_cur();
+    }
+    return 0;
+}
+fn _acp_sc_digits() {
+    var from = _acp_sc_i;
+    var c = _acp_sc_cur();
+    while ((c >= 48) && (c <= 57)) {
+        _acp_sc_i = _acp_sc_i + 1;
+        c = _acp_sc_cur();
+    }
+    if (_acp_sc_i > from) { return 1; }
+    return 0;
+}
+fn _acp_sc_hex4() {
+    var k = 0;
+    while (k < 4) {
+        var c = _acp_sc_cur();
+        var ok = 0;
+        if ((c >= 48) && (c <= 57)) { ok = 1; }
+        if ((c >= 65) && (c <= 70)) { ok = 1; }
+        if ((c >= 97) && (c <= 102)) { ok = 1; }
+        if (ok == 0) { return 0; }
+        _acp_sc_i = _acp_sc_i + 1;
+        k = k + 1;
+    }
+    return 1;
+}
+fn _acp_sc_str() {
+    _acp_sc_i = _acp_sc_i + 1;
+    while (_acp_sc_i < _acp_sc_n) {
+        var c = _acp_sc_cur();
+        if (c < 32) { return 0; }
+        if (c == 34) { _acp_sc_i = _acp_sc_i + 1; return 1; }
+        if (c == 92) {
+            _acp_sc_i = _acp_sc_i + 1;
+            var e = _acp_sc_cur();
+            _acp_sc_i = _acp_sc_i + 1;
+            if (e == 117) {
+                if (_acp_sc_hex4() == 0) { return 0; }
+            } elif ((e != 34) && (e != 92) && (e != 47) && (e != 98) && (e != 102) && (e != 110) && (e != 114) && (e != 116)) {
+                return 0;
+            }
+        } elif (c < 128) {
+            _acp_sc_i = _acp_sc_i + 1;
+        } else {
+            var u = _json_utf8_len(_acp_sc_p, _acp_sc_i, _acp_sc_n);
+            if (u == 0) { return 0; }
+            _acp_sc_i = _acp_sc_i + u;
+        }
+    }
+    return 0;
+}
+fn _acp_sc_lit(w) {
+    var n = strlen(w);
+    if ((_acp_sc_i + n) > _acp_sc_n) { return 0; }
+    if (memeq(_acp_sc_p + _acp_sc_i, w, n) == 0) { return 0; }
+    _acp_sc_i = _acp_sc_i + n;
+    return 1;
+}
+fn _acp_sc_num() {
+    if (_acp_sc_cur() == 45) { _acp_sc_i = _acp_sc_i + 1; }
+    if (_acp_sc_cur() == 48) { _acp_sc_i = _acp_sc_i + 1; }
+    elif (_acp_sc_digits() == 0) { return 0; }
+    if (_acp_sc_cur() == 46) {
+        _acp_sc_i = _acp_sc_i + 1;
+        if (_acp_sc_digits() == 0) { return 0; }
+    }
+    var c = _acp_sc_cur();
+    if ((c == 69) || (c == 101)) {
+        _acp_sc_i = _acp_sc_i + 1;
+        c = _acp_sc_cur();
+        if ((c == 43) || (c == 45)) { _acp_sc_i = _acp_sc_i + 1; }
+        if (_acp_sc_digits() == 0) { return 0; }
+    }
+    return 1;
+}
+fn _acp_sc_val(depth) {
+    if (depth > ACP_SCAN_DEPTH) { return 0; }
+    _acp_sc_ws();
+    var c = _acp_sc_cur();
+    if (c == 34) { return _acp_sc_str(); }
+    if (c == 123) { return _acp_sc_obj(depth); }
+    if (c == 91) { return _acp_sc_arr(depth); }
+    if (c == 116) { return _acp_sc_lit("true"); }
+    if (c == 102) { return _acp_sc_lit("false"); }
+    if (c == 110) { return _acp_sc_lit("null"); }
+    if ((c == 45) || ((c >= 48) && (c <= 57))) { return _acp_sc_num(); }
+    return 0;
+}
+fn _acp_sc_obj(depth) {
+    _acp_sc_i = _acp_sc_i + 1;
+    _acp_sc_ws();
+    if (_acp_sc_cur() == 125) { _acp_sc_i = _acp_sc_i + 1; return 1; }
+    while (_acp_sc_i < _acp_sc_n) {
+        _acp_sc_ws();
+        if (_acp_sc_cur() != 34) { return 0; }
+        if (_acp_sc_str() == 0) { return 0; }
+        _acp_sc_ws();
+        if (_acp_sc_cur() != 58) { return 0; }
+        _acp_sc_i = _acp_sc_i + 1;
+        if (_acp_sc_val(depth + 1) == 0) { return 0; }
+        _acp_sc_ws();
+        var c = _acp_sc_cur();
+        _acp_sc_i = _acp_sc_i + 1;
+        if (c == 125) { return 1; }
+        if (c != 44) { return 0; }
+    }
+    return 0;
+}
+fn _acp_sc_arr(depth) {
+    _acp_sc_i = _acp_sc_i + 1;
+    _acp_sc_ws();
+    if (_acp_sc_cur() == 93) { _acp_sc_i = _acp_sc_i + 1; return 1; }
+    while (_acp_sc_i < _acp_sc_n) {
+        if (_acp_sc_val(depth + 1) == 0) { return 0; }
+        _acp_sc_ws();
+        var c = _acp_sc_cur();
+        _acp_sc_i = _acp_sc_i + 1;
+        if (c == 93) { return 1; }
+        if (c != 44) { return 0; }
+    }
+    return 0;
+}
+# _acp_json_is_object: 1 when these `n` bytes are exactly one well-formed JSON object and nothing else.
+fn _acp_json_is_object(p, n) {
+    _acp_sc_p = p;
+    _acp_sc_n = n;
+    _acp_sc_i = 0;
+    _acp_sc_ws();
+    if (_acp_sc_cur() != 123) { return 0; }
+    if (_acp_sc_val(0) == 0) { return 0; }
+    _acp_sc_ws();
+    if (_acp_sc_i == _acp_sc_n) { return 1; }
+    return 0;
+}
+# _acp_put_args: rawInput. Well-formed arguments go as the object they are, and a line break between tokens goes to a space, because a frame
+# is one line. Anything else goes as a string.
+fn _acp_put_args(args) {
+    if (args == 0) { return 0; }
+    var n = strlen(args);
+    if ((n == 0) || (n > ACP_ARGS_CAP)) { return 0; }
+    _acp_puts(",\"rawInput\":");
+    if ((_acp_json_is_object(args, n) == 1) && (_acp_room(n) == 1)) {
+        var at = _acp_on;
+        memcpy(_acp_o + _acp_on, args, n);
+        _acp_on = _acp_on + n;
+        var i = 0;
+        while (i < n) {
+            var c = load8(_acp_o + at + i);
+            if ((c == 10) || (c == 13)) { store8(_acp_o + at + i, 32); }
+            i = i + 1;
+        }
+        return 0;
+    }
+    _acp_puts("\"");
+    _acp_esc(args, n);
+    _acp_puts("\"");
+    return 0;
+}
+# _acp_put_location: where a file tool is looking, for the editor to follow. A relative path is the session's.
+fn _acp_put_location(args) {
+    if (args == 0) { return 0; }
+    var n = strlen(args);
+    if ((n == 0) || (n > ACP_ARGS_CAP)) { return 0; }
+    reset_via(_acp_alloc_turn);                               # no read is in flight here: only a wait pumps the client
+    var v = bayan_json_v_parse_buf_a(_acp_alloc_turn, args, n);
+    if ((v == 0) || (bayan_json_v_tag(v) != JTAG_OBJ)) { return 0; }
+    var p = bayan_json_v_obj_get_by_cstr(v, "path");
+    if ((p == 0) || (bayan_json_v_tag(p) != JTAG_STR)) { return 0; }
+    var s = bayan_json_v_str(p);
+    if (str_len(s) == 0) { return 0; }
+    _acp_puts(",\"locations\":[{\"path\":\"");
+    if ((load8(str_data(s)) != 47) && (_acp_cwd_now != 0)) {
+        _acp_esc_c(_acp_cwd_now);
+        _acp_puts("/");
+    }
+    _acp_esc(str_data(s), str_len(s));
+    _acp_puts("\"}]");
+    return 0;
+}
+fn _acp_put_tc(seq) {
+    _acp_puts("call-");
+    _acp_int(seq);
+    return 0;
+}
+fn _acp_on_tool_call(name, args) {
+    if (_acp_busy == 0) { return 0; }
+    _acp_tc_seq = _acp_tc_seq + 1;
+    _acp_tc_last = _acp_tc_seq;
+    if (_acp_tc_n < ACP_TC_MAX) {
+        store64(&_acp_tc_q + ((_acp_tc_head + _acp_tc_n) % ACP_TC_MAX) * 8, _acp_tc_seq);
+        _acp_tc_n = _acp_tc_n + 1;
+    }
+    var nm = name;
+    if (nm == 0) { nm = "(unnamed)"; }
+    _acp_update_open("tool_call");
+    _acp_puts(",\"toolCallId\":\"");
+    _acp_put_tc(_acp_tc_seq);
+    _acp_puts("\",\"title\":\"");
+    _acp_esc_c(nm);
+    _acp_puts("\",\"name\":\"");
+    _acp_esc_c(nm);
+    _acp_puts("\",\"kind\":\"");
+    _acp_puts(_acp_tool_kind(name));
+    _acp_puts("\",\"status\":\"in_progress\"");
+    _acp_put_location(args);
+    _acp_put_args(args);
+    _acp_update_close();
+    return 0;
+}
+fn _acp_on_tool_result(ok, text) {
+    if ((_acp_busy == 0) || (_acp_tc_n == 0)) { return 0; }
+    var seq = load64(&_acp_tc_q + _acp_tc_head * 8);
+    _acp_tc_head = (_acp_tc_head + 1) % ACP_TC_MAX;
+    _acp_tc_n = _acp_tc_n - 1;
+    _acp_update_open("tool_call_update");
+    _acp_puts(",\"toolCallId\":\"");
+    _acp_put_tc(seq);
+    _acp_puts("\",\"status\":\"");
+    if (ok == 1) { _acp_puts("completed"); } else { _acp_puts("failed"); }
+    _acp_puts("\"");
+    if (text != 0) {
+        var n = strlen(text);
+        var cut = 0;
+        if (n > ACP_RESULT_CAP) { n = ACP_RESULT_CAP; cut = 1; }
+        _acp_puts(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"");
+        _acp_esc(text, n);
+        if (cut == 1) { _acp_puts("\\n(cut for this view; the model received all of it)"); }
+        _acp_puts("\"}}]");
+    }
+    _acp_update_close();
+    return 0;
+}
+
+# --- reading the client --------------------------------------------------------------------------------------------------------------
+
+fn _acp_buffers() {
+    if (_acp_rbuf == 0) { _acp_rbuf = alloc(ACP_RBUF_CAP); }
+    if (_acp_line == 0) { _acp_lcap = 65536; _acp_line = alloc(_acp_lcap); }
+    if (_acp_alloc_top == 0) { _acp_alloc_top = arena_allocator_growable(65536); }
+    if (_acp_alloc_turn == 0) { _acp_alloc_turn = arena_allocator_growable(65536); }
+    return 0;
+}
+# _acp_line_put: one byte of the message being gathered. Past the cap it is counted out, and the line answers as too long at its newline.
+fn _acp_line_put(b) {
+    if (_acp_over == 1) { return 0; }
+    if ((_acp_llen + 1) >= _acp_lcap) {
+        if ((_acp_lcap * 2) > ACP_LINE_CAP) { _acp_over = 1; return 0; }
+        var g = alloc(_acp_lcap * 2);
+        if (g == 0) { _acp_over = 1; return 0; }
+        memcpy(g, _acp_line, _acp_llen);
+        _acp_line = g;
+        _acp_lcap = _acp_lcap * 2;
+    }
+    store8(_acp_line + _acp_llen, b);
+    _acp_llen = _acp_llen + 1;
+    return 0;
+}
+# _acp_take_line: 1 when a whole line is in _acp_line, out of what has been read. 0 when more is needed.
+fn _acp_take_line() {
+    while (_acp_rpos < _acp_rlen) {
+        var b = load8(_acp_rbuf + _acp_rpos);
+        _acp_rpos = _acp_rpos + 1;
+        if (b == 10) { return 1; }
+        _acp_line_put(b);
+    }
+    return 0;
+}
+# _acp_read_more: read what is there, waiting up to `ms`. 1 when bytes came, 0 when none did, -1 at the end of the stream.
+fn _acp_read_more(ms) {
+    _acp_rpos = 0;
+    _acp_rlen = 0;
+    #ifdef CYRIUS_TARGET_AGNOS
+    var t0 = clock_now_ms();
+    var waiting = 1;
+    while (waiting == 1) {
+        var an = sys_read_nb(_acp_in, _acp_rbuf, ACP_RBUF_CAP);
+        if (an > 0) { _acp_rlen = an; return 1; }
+        if (an == 0) { return 0 - 1; }
+        if ((an != (0 - 2)) && (an != (0 - 3))) { return 0 - 1; }
+        if ((clock_now_ms() - t0) >= ms) { waiting = 0; }
+        else { sys_pause(); }
+    }
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var w = fd_wait_ready(_acp_in, 0, ms);
+    if (w == 0) { return 0; }
+    if ((w < 0) && (w != (0 - 4))) { return 0 - 1; }
+    if (w < 0) { return 0; }
+    var n = sys_read(_acp_in, _acp_rbuf, ACP_RBUF_CAP);
+    if (n > 0) { _acp_rlen = n; return 1; }
+    if (n == (0 - 4)) { return 0; }
+    return 0 - 1;
+    #endif
+}
+fn _acp_line_reset() {
+    _acp_llen = 0;
+    _acp_over = 0;
+    return 0;
+}
+
+fn _acp_str_field(v, key) {
+    if (v == 0) { return 0; }
+    var f = bayan_json_v_obj_get_by_cstr(v, key);
+    if ((f == 0) || (bayan_json_v_tag(f) != JTAG_STR)) { return 0; }
+    return f;
+}
+# _acp_cstr: a JSON string as a C string for the life of this message, or 0. A NUL inside it would end the string early, so one is refused.
+fn _acp_cstr(f) {
+    if (f == 0) { return 0; }
+    var s = bayan_json_v_str(f);
+    var n = str_len(s);
+    var i = 0;
+    while (i < n) {
+        if (load8(str_data(s) + i) == 0) { return 0; }
+        i = i + 1;
+    }
+    var c = alloc_via(_acp_alloc_top, n + 1);
+    if (c == 0) { return 0; }
+    memcpy(c, str_data(s), n);
+    store8(c + n, 0);
+    return c;
+}
+
+# --- initialize ----------------------------------------------------------------------------------------------------------------------
+
+fn _acp_initialize(params) {
+    var pv = 0;
+    if (params != 0) { pv = bayan_json_v_obj_get_by_cstr(params, "protocolVersion"); }
+    if ((pv == 0) || (bayan_json_v_tag(pv) != JTAG_INT)) {
+        _acp_error(ACP_E_PARAMS, "initialize needs an integer protocolVersion");
+        return 0;
+    }
+    _acp_ready = 1;
+    _acp_result_open();
+    _acp_puts("{\"protocolVersion\":");
+    _acp_int(ACP_PROTOCOL);                                   # the one version here: the same as asked, or the latest it has
+    _acp_puts(",\"agentCapabilities\":{\"loadSession\":false,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false},");
+    _acp_puts("\"mcpCapabilities\":{\"http\":false,\"sse\":false}},");
+    _acp_puts("\"agentInfo\":{\"name\":\"thoth\",\"title\":\"Thoth\",\"version\":\"");
+    _acp_esc_c(thoth_version());
+    _acp_puts("\"},\"authMethods\":[]}}");
+    _acp_send();
+    return 0;
+}
+
+# --- sessions ------------------------------------------------------------------------------------------------------------------------
+
+# _acp_enter_cwd: make `path` the directory thoth works in, and read that project's config. An editor launches its agent from anywhere.
+fn _acp_enter_cwd(path) {
+    if ((_acp_cwd_now != 0) && (streq(_acp_cwd_now, path) == 1)) { return 1; }
+    #ifdef CYRIUS_TARGET_AGNOS
+    _fs_root_c = _fs_root_from(path);
+    _fs_root_done = 1;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (_acp_tap == 0) {
+        if (sys_chdir(path) != 0) { return 0; }
+    }
+    #endif
+    _acp_cwd_now = path;
+    if (_acp_tap == 0) {
+        project_root_moved(path);                             # the model is told where it is, and the config's depth is measured from here
+        persona_sys_invalidate();                             # the system prompt holds that clause
+        config_root_moved();
+        memory_invalidate();                                  # AGENTS.md and .thoth/memory are this directory's
+        cmd_reload();                                         # OUT_NULL: quiet. The same rules: a project may only tighten
+    }
+    return 1;
+}
+fn _acp_session_new(params) {
+    if (_acp_sess_n >= ACP_SESS_MAX) { _acp_error(ACP_E_INTERNAL, "too many sessions in this process"); return 0; }
+    var cf = _acp_str_field(params, "cwd");
+    if (cf == 0) { _acp_error(ACP_E_PARAMS, "session/new needs a cwd"); return 0; }
+    var given = _acp_cstr(cf);
+    if ((given == 0) || (load8(given) != 47)) { _acp_error(ACP_E_PARAMS, "cwd must be an absolute path"); return 0; }
+    if (is_dir(str_from(given)) == 0) { _acp_error(ACP_E_PARAMS, "cwd is not a directory"); return 0; }
+    var ms = bayan_json_v_obj_get_by_cstr(params, "mcpServers");
+    if ((ms == 0) || (bayan_json_v_tag(ms) != JTAG_ARR)) { _acp_error(ACP_E_PARAMS, "session/new needs an mcpServers array"); return 0; }
+    var cwd = _fs_root_from(given);                           # owned, without trailing slashes. 0 for a `..` path or the disk root, which is no project
+    if (cwd == 0) { _acp_error(ACP_E_PARAMS, "cwd must not be the disk root or hold a .. component"); return 0; }
+    if (_acp_enter_cwd(cwd) == 0) { _acp_error(ACP_E_INTERNAL, "could not enter cwd"); return 0; }
+    _acp_mcp_unused = _acp_mcp_unused + bayan_json_v_arr_len(ms);
+    _acp_sess_seq = _acp_sess_seq + 1;
+    var conv = conv_new();
+    var b = alloc(64);
+    if (b == 0) { _acp_error(ACP_E_INTERNAL, "out of memory"); return 0; }
+    var off = _append_cstr_cap(b, 0, 64, "thoth-");
+    off = _append_int(b, off, clock_now_ms());
+    store8(b + off, 45);
+    off = _append_int(b, off + 1, sys_getpid());
+    store8(b + off, 45);
+    off = _append_int(b, off + 1, _acp_sess_seq);
+    store8(b + off, 0);
+    store64(&_acp_sess_id + _acp_sess_n * 8, b);
+    store64(&_acp_sess_conv + _acp_sess_n * 8, conv);
+    store64(&_acp_sess_cwd + _acp_sess_n * 8, cwd);
+    _acp_sess_n = _acp_sess_n + 1;
+    _acp_result_open();
+    _acp_puts("{\"sessionId\":\"");
+    _acp_esc_c(b);
+    _acp_puts("\"}}");
+    _acp_send();
+    return 0;
+}
+fn _acp_session_find(f) {
+    if (f == 0) { return 0 - 1; }
+    var s = bayan_json_v_str(f);
+    var i = 0;
+    while (i < _acp_sess_n) {
+        var c = load64(&_acp_sess_id + i * 8);
+        if ((strlen(c) == str_len(s)) && (memeq(c, str_data(s), str_len(s)) == 1)) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+# --- a prompt turn ---------------------------------------------------------------------------------------------------------------------
+
+var _acp_ptext = 0;
+var _acp_pcap = 0;
+var _acp_pn = 0;
+fn _acp_prompt_put(p, n) {
+    if ((_acp_pn + n + 2) > _acp_pcap) {
+        var w = (_acp_pn + n + 2) * 2;
+        if (w < 65536) { w = 65536; }
+        var g = alloc(w);
+        if (g == 0) { return 0; }
+        if (_acp_pn > 0) { memcpy(g, _acp_ptext, _acp_pn); }
+        _acp_ptext = g;
+        _acp_pcap = w;
+    }
+    memcpy(_acp_ptext + _acp_pn, p, n);
+    _acp_pn = _acp_pn + n;
+    return 1;
+}
+fn _acp_prompt_sep() {
+    if (_acp_pn > 0) { _acp_prompt_put("\n", 1); }
+    return 0;
+}
+# _acp_unpercent: a URI's path with its %XX undone, in place. A %00 is refused, as a NUL anywhere else is.
+fn _acp_unpercent(p) {
+    var r = 0;
+    var w = 0;
+    var c = load8(p);
+    while (c != 0) {
+        if (c == 37) {
+            var hi = _acp_hexval(load8(p + r + 1));
+            var lo = 0 - 1;
+            if (hi >= 0) { lo = _acp_hexval(load8(p + r + 2)); }
+            if ((hi >= 0) && (lo >= 0)) {
+                c = hi * 16 + lo;
+                if (c == 0) { return 0; }
+                r = r + 2;
+            }
+        }
+        store8(p + w, c);
+        w = w + 1;
+        r = r + 1;
+        c = load8(p + r);
+    }
+    store8(p + w, 0);
+    return 1;
+}
+fn _acp_hexval(c) {
+    if ((c >= 48) && (c <= 57)) { return c - 48; }
+    if ((c >= 65) && (c <= 70)) { return c - 55; }
+    if ((c >= 97) && (c <= 102)) { return c - 87; }
+    return 0 - 1;
+}
+# _acp_mentionable: 1 when the whole of `rel` survives the @mention grammar.
+fn _acp_mentionable(rel) {
+    var i = 0;
+    var c = load8(rel);
+    if (c == 0) { return 0; }
+    while (c != 0) {
+        if (_mention_is_path_char(c) == 0) { return 0; }
+        i = i + 1;
+        c = load8(rel + i);
+    }
+    if (_mention_is_trailpunct(load8(rel + i - 1)) == 1) { return 0; }
+    return 1;
+}
+# _acp_link_text: a resource_link as prompt text. A file under the session's directory becomes an @mention, so it goes through the same jail
+# and limits as one typed, or is named for the model when the mention grammar cannot hold it. Anything else is named, and thoth does not fetch it.
+fn _acp_link_text(block) {
+    var uf = _acp_str_field(block, "uri");
+    if (uf == 0) { return 0; }
+    var u = _acp_cstr(uf);
+    if (u == 0) { return 0; }
+    _acp_prompt_sep();
+    if ((strlen(u) > 7) && (memeq(u, "file://", 7) == 1) && (_acp_cwd_now != 0)) {
+        var p = u + 7;
+        var cn = strlen(_acp_cwd_now);
+        if ((_acp_unpercent(p) == 1) && (strlen(p) > cn) && (memeq(p, _acp_cwd_now, cn) == 1) && (load8(p + cn) == 47)) {
+            var rel = p + cn + 1;
+            if (_acp_mentionable(rel) == 1) {
+                _acp_prompt_put("@", 1);
+                _acp_prompt_put(rel, strlen(rel));
+            } else {
+                _acp_prompt_put("[linked file in this project: ", 30);
+                _acp_prompt_put(rel, strlen(rel));
+                _acp_prompt_put("]", 1);
+            }
+            return 1;
+        }
+    }
+    _acp_prompt_put("[linked resource, not read: ", 28);
+    _acp_prompt_put(u, strlen(u));
+    _acp_prompt_put("]", 1);
+    return 1;
+}
+# _acp_prompt_text: the blocks as one task. Only what initialize advertised is accepted. Returns 1, or 0 with the error sent.
+fn _acp_prompt_text(blocks) {
+    _acp_pn = 0;
+    var n = bayan_json_v_arr_len(blocks);
+    var i = 0;
+    while (i < n) {
+        var b = bayan_json_v_arr_get(blocks, i);
+        var t = _acp_str_field(b, "type");
+        if (t == 0) { _acp_error(ACP_E_PARAMS, "a content block needs a type"); return 0; }
+        var ty = bayan_json_v_str(t);
+        if (str_eq_cstr(ty, "text") == 1) {
+            var tf = _acp_str_field(b, "text");
+            if (tf == 0) { _acp_error(ACP_E_PARAMS, "a text block needs text"); return 0; }
+            var s = bayan_json_v_str(tf);
+            _acp_prompt_sep();
+            if (_acp_prompt_put(str_data(s), str_len(s)) == 0) { _acp_error(ACP_E_INTERNAL, "out of memory"); return 0; }
+        } elif (str_eq_cstr(ty, "resource_link") == 1) {
+            if (_acp_link_text(b) == 0) { _acp_error(ACP_E_PARAMS, "a resource_link needs a uri"); return 0; }
+        } else {
+            _acp_error(ACP_E_PARAMS, "this agent takes text and resource_link blocks");
+            return 0;
+        }
+        i = i + 1;
+    }
+    if (_acp_pn == 0) { _acp_error(ACP_E_PARAMS, "an empty prompt"); return 0; }
+    store8(_acp_ptext + _acp_pn, 0);
+    i = 0;
+    while (i < _acp_pn) {                                     # a NUL would end the task early and silently
+        if (load8(_acp_ptext + i) == 0) { store8(_acp_ptext + i, 32); }
+        i = i + 1;
+    }
+    return 1;
+}
+# _acp_stop_reason: how the turn ended, in ACP's words. 0 when it failed, and the caller answers with an error.
+fn _acp_stop_reason(rc) {
+    if (intr_pending() == 1) { return "cancelled"; }
+    var w = agent_stop_word();
+    if (w != 0) {
+        if (streq(w, "budget") == 1) { return "max_tokens"; }
+        return "max_turn_requests";
+    }
+    if (rc != 0) { return 0; }
+    var f = hoosh_finish_known();
+    if (f != 0) {
+        if (streq(f, "length") == 1) { return "max_tokens"; }
+        if (streq(f, "content_filter") == 1) { return "refusal"; }
+    }
+    if (hoosh_last_reply_len() == 0) { return 0; }
+    return "end_turn";
+}
+# _acp_turn_fn: tests run a stand-in for the turn. 0 is the real one.
+var _acp_turn_fn = 0;
+fn _acp_run_turn(text) {
+    if (_acp_turn_fn != 0) { return fncall1(_acp_turn_fn, text); }
+    return cmd_task(text);
+}
+fn _acp_prompt(params) {
+    var sf = _acp_str_field(params, "sessionId");
+    var si = _acp_session_find(sf);
+    if (si < 0) {
+        var sc = 0;
+        if (sf != 0) { sc = _acp_cstr(sf); }
+        _acp_error_session(sc);
+        return 0;
+    }
+    var blocks = bayan_json_v_obj_get_by_cstr(params, "prompt");
+    if ((blocks == 0) || (bayan_json_v_tag(blocks) != JTAG_ARR)) { _acp_error(ACP_E_PARAMS, "session/prompt needs a prompt array"); return 0; }
+    if (_acp_prompt_text(blocks) == 0) { return 0; }
+    if (_acp_enter_cwd(load64(&_acp_sess_cwd + si * 8)) == 0) { _acp_error(ACP_E_INTERNAL, "could not enter the session's cwd"); return 0; }
+    # The id is copied already, and the prompt text is in its own buffer: the turn reads other messages through the turn arena from here on.
+    conv_switch(load64(&_acp_sess_conv + si * 8));
+    _acp_sess_cur = si;
+    _acp_busy = 1;
+    _acp_tc_head = 0;
+    _acp_tc_n = 0;
+    _acp_tc_last = 0;
+    if (_acp_mcp_unused > 0) {
+        var m[128];
+        var o = _append_cstr_cap(&m, 0, 120, "(thoth takes its tools from daimon. The ");
+        o = _append_int(&m, o, _acp_mcp_unused);
+        o = _append_cstr_cap(&m, o, 120, " MCP server(s) this editor offered were not connected.)\n\n");
+        _acp_chunk("agent_message_chunk", &m, o);
+        _acp_mcp_unused = 0;
+    }
+    # The id register outlives the turn: a message read meanwhile that needs an answer of its own goes through _acp_refuse, which puts it back.
+    var rc = _acp_run_turn(_acp_ptext);
+    var why = agent_stop_why();
+    var stop = _acp_stop_reason(rc);
+    if ((stop != 0) && (why != 0) && (streq(stop, "cancelled") == 0)) {
+        _acp_say("\n\n");
+        _acp_say(why);
+    }
+    _acp_busy = 0;
+    _acp_sess_cur = 0 - 1;
+    if (stop == 0) {
+        _acp_error(ACP_E_INTERNAL, ev_error_text(rc, 0, hoosh_finish_known()));
+        return 0;
+    }
+    _acp_result_open();
+    _acp_puts("{\"stopReason\":\"");
+    _acp_puts(stop);
+    _acp_puts("\"}}");
+    _acp_send();
+    return 0;
+}
+
+# --- dispatch --------------------------------------------------------------------------------------------------------------------------
+
+# _acp_take_response: a reply to a request of ours. Only the one awaited counts, and only "selected" with an option we offered can allow anything.
+fn _acp_take_response(v, idv) {
+    if ((_acp_want_id == 0) || (idv == 0) || (bayan_json_v_tag(idv) != JTAG_INT)) { return 0; }
+    if (bayan_json_v_int(idv) != _acp_want_id) { return 0; }
+    _acp_got = 1;
+    _acp_answer = 0;
+    var res = bayan_json_v_obj_get_by_cstr(v, "result");
+    if (res == 0) { return 0; }
+    var oc = bayan_json_v_obj_get_by_cstr(res, "outcome");
+    var kind = _acp_str_field(oc, "outcome");
+    if ((kind == 0) || (str_eq_cstr(bayan_json_v_str(kind), "selected") == 0)) { return 0; }
+    var opt = _acp_str_field(oc, "optionId");
+    if (opt == 0) { return 0; }
+    if (str_eq_cstr(bayan_json_v_str(opt), "once") == 1) { _acp_answer = 1; }
+    elif (str_eq_cstr(bayan_json_v_str(opt), "session") == 1) { _acp_answer = 2; }
+    return 0;
+}
+fn _acp_handle(v) {
+    if (bayan_json_v_tag(v) != JTAG_OBJ) { return _acp_refuse(0, ACP_E_REQUEST, "a message is one JSON object"); }
+    var idv = bayan_json_v_obj_get_by_cstr(v, "id");
+    var mf = bayan_json_v_obj_get_by_cstr(v, "method");
+    if (mf == 0) {
+        if ((bayan_json_v_obj_get_by_cstr(v, "result") == 0) && (bayan_json_v_obj_get_by_cstr(v, "error") == 0)) {
+            return _acp_refuse(idv, ACP_E_REQUEST, "a message needs a method, a result or an error");
+        }
+        return _acp_take_response(v, idv);
+    }
+    if (bayan_json_v_tag(mf) != JTAG_STR) { return _acp_refuse(idv, ACP_E_REQUEST, "method must be a string"); }
+    var m = bayan_json_v_str(mf);
+    var params = bayan_json_v_obj_get_by_cstr(v, "params");
+    if (idv == 0) {                                           # a notification: nothing is ever answered
+        if (str_eq_cstr(m, "session/cancel") == 1) {
+            var sf = _acp_str_field(params, "sessionId");
+            if ((_acp_busy == 1) && (_acp_session_find(sf) == _acp_sess_cur)) { intr_signal(); }
+        }
+        return 0;
+    }
+    if (_acp_busy == 1) { return _acp_refuse(idv, ACP_E_INTERNAL, "a prompt is running; session/cancel it first"); }
+    if (_acp_note_id(idv) == 0) {
+        _acp_error(ACP_E_REQUEST, "id must be a number or a string");
+        return 0;
+    }
+    if (str_eq_cstr(m, "initialize") == 1) { return _acp_initialize(params); }
+    if (_acp_ready == 0) { _acp_error(ACP_E_REQUEST, "initialize comes first"); return 0; }
+    if ((params == 0) || (bayan_json_v_tag(params) != JTAG_OBJ)) {
+        if ((str_eq_cstr(m, "session/new") == 1) || (str_eq_cstr(m, "session/prompt") == 1)) {
+            _acp_error(ACP_E_PARAMS, "params must be an object");
+            return 0;
+        }
+    }
+    if (str_eq_cstr(m, "session/new") == 1) { return _acp_session_new(params); }
+    if (str_eq_cstr(m, "session/prompt") == 1) { return _acp_prompt(params); }
+    if (str_eq_cstr(m, "authenticate") == 1) { _acp_error(ACP_E_PARAMS, "this agent advertises no auth method"); return 0; }
+    _acp_error(ACP_E_METHOD, "method not found");
+    return 0;
+}
+# _acp_line_done: one whole line, in whichever arena is free. A line that went over is refused without being parsed.
+fn _acp_line_done() {
+    var over = _acp_over;
+    var n = _acp_llen;
+    _acp_line_reset();
+    if ((n > 0) && (load8(_acp_line + n - 1) == 13)) { n = n - 1; }
+    if ((n == 0) && (over == 0)) { return 0; }
+    if (over == 1) { return _acp_refuse(0, ACP_E_PARSE, "message too long"); }
+    var a = _acp_alloc_top;
+    if (_acp_busy == 1) { a = _acp_alloc_turn; }
+    reset_via(a);
+    var v = bayan_json_v_parse_buf_a(a, _acp_line, n);
+    if (v == 0) { return _acp_refuse(0, ACP_E_PARSE, "not JSON"); }
+    _acp_handle(v);
+    return 0;
+}
+# _acp_pump: handle every whole line that can be had, waiting up to `ms` for the first bytes. Reaching the end of the stream ends the session.
+fn _acp_pump(ms) {
+    var did = 0;
+    while (_acp_take_line() == 1) {
+        _acp_line_done();
+        did = 1;
+        if (_acp_eof == 1) { return 0; }
+    }
+    if (did == 1) { return 0; }                               # a caller may be waiting on what just arrived: it should not sit out `ms` as well
+    var r = _acp_read_more(ms);
+    if (r < 0) { _acp_eof = 1; return 0; }
+    while ((r > 0) && (_acp_take_line() == 1)) {
+        _acp_line_done();
+        if (_acp_eof == 1) { return 0; }
+    }
+    return 0;
+}
+
+# _acp_confirm: a gated action, asked of the operator through the editor. 0 deny, 1 once, 2 for this session. A cancel ends the wait with a deny
+# at once, so a client that never answers cannot hold a cancelled turn open, and its late answer finds nothing waiting.
+fn _acp_confirm(verb, obj) {
+    if (_acp_eof == 1) { return 0; }
+    _acp_req_seq = _acp_req_seq + 1;
+    _acp_want_id = _acp_req_seq;
+    _acp_got = 0;
+    _acp_answer = 0;
+    _acp_begin();
+    _acp_puts(",\"id\":");
+    _acp_int(_acp_want_id);
+    _acp_puts(",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"");
+    _acp_esc_c(_acp_cur_sid());
+    _acp_puts("\",\"toolCall\":{\"toolCallId\":\"");
+    if (_acp_tc_last != 0) { _acp_put_tc(_acp_tc_last); }
+    else { _acp_puts("confirm-"); _acp_int(_acp_want_id); }
+    _acp_puts("\",\"title\":\"");
+    _acp_esc_c(verb);
+    _acp_puts(" ");
+    _acp_esc_c(obj);
+    _acp_puts("\"},\"options\":[{\"optionId\":\"once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},");
+    _acp_puts("{\"optionId\":\"session\",\"name\":\"Allow for this session\",\"kind\":\"allow_always\"},");
+    _acp_puts("{\"optionId\":\"reject\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}}");
+    _acp_send();
+    while ((_acp_got == 0) && (_acp_eof == 0) && (intr_pending() == 0)) { _acp_pump(100); }
+    _acp_want_id = 0;
+    if (intr_pending() == 1) { return 0; }                    # a cancel read in the same batch as an allow: the cancel wins
+    return _acp_answer;
+}
+
+# The wait polls: while a turn waits on the network or a command, drain stdin so a cancel is seen.
+fn _acp_poll() {
+    if (_acp_busy == 0) { return 0; }                         # a wait outside a turn (a reload's probe) must not start another message
+    if (_acp_eof == 1) { intr_signal(); return 0; }
+    _acp_pump(0);
+    if (_acp_eof == 1) { intr_signal(); }
+    return 0;
+}
+fn _acp_wait_poll() {
+    _acp_poll();
+    return intr_seq();
+}
+
+# _acp_claim_stdio: only this module may write to the real stdout, and nothing a turn starts may read the real stdin.
+fn _acp_claim_stdio() {
+    #ifdef CYRIUS_TARGET_AGNOS
+    _acp_in = 0;
+    _acp_out = 1;
+    return 1;
+    #endif
+    #ifdef CYRIUS_TARGET_WIN
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_WIN
+    if (sys_dup2(0, ACP_FD_IN) < 0) { return 0; }
+    if (sys_dup2(1, ACP_FD_OUT) < 0) { return 0; }
+    sys_fcntl(ACP_FD_IN, F_SETFD, FD_CLOEXEC);
+    sys_fcntl(ACP_FD_OUT, F_SETFD, FD_CLOEXEC);
+    _acp_in = ACP_FD_IN;
+    _acp_out = ACP_FD_OUT;
+    signal_ignore(SIGPIPE);                                   # a client that went away is an end of file, not a death
+    exec_sigpipe_ignored(1);
+    sys_dup2(2, 1);
+    var dn = sys_open("/dev/null", 0, 0);
+    if (dn >= 0) { sys_dup2(dn, 0); if (dn > 2) { sys_close(dn); } }
+    return 1;
+    #endif
+    #endif
+}
+
+# acp_run: `thoth acp`, until the client closes stdin.
+fn acp_run() {
+    _acp_buffers();
+    out_mode_set(OUT_NULL);
+    if (_acp_claim_stdio() == 0) {
+        emit_err("thoth: acp needs a dup2 this target does not have\n");
+        return 1;
+    }
+    reply_observer_set(&_acp_on_reply);
+    reason_sink_set(&_acp_on_reason);
+    events_observer_set(&_acp_on_tool_call, &_acp_on_tool_result);
+    confirm_surface_set(&_acp_confirm);
+    confirm_hooks_set(0, 0);
+    confirm_fit_hook_set(0);
+    exec_child_done_set(0);
+    intr_check_hook_set(&_acp_poll);
+    net_poll_set(&_acp_wait_poll);
+    exec_wait_poll_set(&_acp_wait_poll);
+    hooks_session_start();
+    while (_acp_eof == 0) { _acp_pump(1000); }
+    hooks_session_end();
+    return 0;
+}
+
+# acp_test_reset: drive the protocol on a host. `tap` takes the frames; the buffers and arenas are this module's own.
+fn acp_test_reset(tap) {
+    _acp_buffers();
+    _acp_tap = tap;
+    _acp_tapn = 0;
+    if (tap != 0) { store8(tap, 0); }
+    _acp_ready = 0;
+    _acp_eof = 0;
+    _acp_busy = 0;
+    _acp_sess_n = 0;
+    _acp_sess_cur = 0 - 1;
+    _acp_cwd_now = 0;
+    _acp_mcp_unused = 0;
+    _acp_tc_head = 0;
+    _acp_tc_n = 0;
+    _acp_tc_last = 0;
+    _acp_want_id = 0;
+    _acp_got = 0;
+    _acp_rlen = 0;
+    _acp_rpos = 0;
+    _acp_line_reset();
+    return 0;
+}
+# acp_test_line: one line as if the client had sent it.
+fn acp_test_line(s) {
+    _acp_line_reset();
+    var n = strlen(s);
+    var i = 0;
+    while (i < n) { _acp_line_put(load8(s + i)); i = i + 1; }
+    _acp_line_done();
+    return 0;
+}

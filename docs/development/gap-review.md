@@ -143,10 +143,9 @@ terminal agents that could *produce* a screenshot as well as consume one.
 
 ### 6 · Agent Client Protocol (ACP) server mode — **partial** (F13)
 
-ACP is doing for agents what LSP did for language servers (Zed, JetBrains, Neovim). A server mode
-would let thoth be driven from other editors without giving up its own TUI. Distribution value; no
-architectural conflict. Note that 0.42.0's `--events` stream is a meaningful step toward being
-drivable by another program, though it is one-way.
+`thoth acp` serves ACP v1 over stdio since 0.56.0: prompts, streaming, tool calls and permissions through
+the existing turn ([ADR-0024](../adr/0024-acp-is-a-surface-not-a-second-loop.md)). What remains is on the
+roadmap: `session/load`, the editor's `fs/*` and `terminal/*`, slash commands, `ask_user`, diffs and modes.
 
 ### 7 · Git write operations / worktrees — **confirmed-missing** (F11)
 

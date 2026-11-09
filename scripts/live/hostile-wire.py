@@ -177,7 +177,8 @@ def one(c):
         reqs.append((ok,len(body),body if not ok else None))
         cm=mode; cc=cur
         if SERVE:
-            k=re.search(rb'wire:(\d+)',body)
+            k=None
+            for k in re.finditer(rb'wire:(\d+)',body): pass   # the LAST one: a session's earlier prompts are in the body too
             if not k: c.sendall(blockwrap(J(M(content="no marker")))); return
             idx=int(k.group(1)); nm,cm,cc,_=ALL[idx]
             print('REQ',idx,nm,'ok' if ok else 'BADREQ',len(body),flush=True)

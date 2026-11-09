@@ -513,8 +513,8 @@ fn _proj_dir_label(dst, cap, path) {
 # project_dir_name (0.45.0): the launch directory's name — the status bar's lead, beside the git branch. DISPLAY
 # ONLY: it derives from project_root_display, so that function's $PWD warning applies verbatim (a wrong $PWD
 # mislabels the bar; nothing may ever feed this into a jail decision). 0 when there is no usable label, and the bar
-# then omits the field (ADR-0010). Resolved ONCE — thoth never leaves its launch directory, and the bar asks on
-# every paint, so an unusable $PWD must not cost a fresh buffer each time.
+# then omits the field (ADR-0010). Resolved ONCE — only `thoth acp` leaves its launch directory, and says so through
+# project_root_moved — and the bar asks on every paint, so an unusable $PWD must not cost a fresh buffer each time.
 var PROJ_DIR_NAME_CAP = 256;
 var _proj_dir_name = 0;
 var _proj_dir_name_done = 0;
@@ -525,6 +525,15 @@ fn project_dir_name() {
         if (_proj_dir_label(buf, PROJ_DIR_NAME_CAP, project_root_display()) > 0) { _proj_dir_name = buf; }
     }
     return _proj_dir_name;
+}
+
+# project_root_moved: the process now works in `abs`, an owned absolute path (0.56.0: an ACP session's cwd). Nothing else moves it.
+fn project_root_moved(abs) {
+    _proj_root_disp = abs;
+    _proj_dir_name = 0;
+    _proj_dir_name_done = 0;
+    _proj_clause = 0;                       # the system prompt names the root: it is rebuilt, in the one buffer it has
+    return 0;
 }
 
 # _proj_is_project_abs: 1 when `path` is an ABSOLUTE path naming the launch directory or something below
@@ -576,6 +585,7 @@ fn project_refuse_outside(tool, path) {
 
 var PROJ_CLAUSE_CAP = 1024;
 var _proj_clause = 0;
+var _proj_clause_buf = 0;
 
 # project_prompt_clause: the WORKSPACE clause of the system prompt — where this session is rooted, which
 # tools reach it, and what shape their paths take. Folded into persona_system_prompt (session.cyr), the
@@ -588,7 +598,8 @@ var _proj_clause = 0;
 # are", not a claim about a directory thoth cannot see.
 fn project_prompt_clause() {
     if (_proj_clause != 0) { return _proj_clause; }
-    _proj_clause = alloc(PROJ_CLAUSE_CAP);
+    if (_proj_clause_buf == 0) { _proj_clause_buf = alloc(PROJ_CLAUSE_CAP); }
+    _proj_clause = _proj_clause_buf;
     var cap = PROJ_CLAUSE_CAP;
     var off = 0;
     off = _append_cstr_cap(_proj_clause, off, cap, " You are working in ONE project");

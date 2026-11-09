@@ -39,6 +39,10 @@ fn gate_active() {
 var _confirm_begin_fn = 0;
 var _confirm_end_fn = 0;
 fn confirm_hooks_set(bf, ef) { _confirm_begin_fn = bf; _confirm_end_fn = ef; return 0; }
+# A surface that asks the operator by its own means (0.56.0, ACP's session/request_permission): fn(verb, obj) -> 0 deny, 1 once, 2 for the session.
+# Both labels are already the sanitised copies. A session grant is the same exact-match grant the `a` answer makes.
+var _confirm_surface_fn = 0;
+fn confirm_surface_set(f) { _confirm_surface_fn = f; return 0; }
 # 0.52.8 (audit B1): asked AFTER the answer is read — 1 when the screen still shows the question as it was drawn, 0 when
 # it shrank meanwhile (a resize can scroll or clip part of the action off while the operator decides). 0 = no hook.
 var _confirm_fit_fn = 0;
@@ -373,6 +377,13 @@ fn confirm(verb, obj) {
         ui_emit(ROLE_MUTED, "  (/grants to review or clear)"); oprintln("");
         log_begin("authz"); log_kv_str("gate", "session_grant"); log_kv_str("verb", verb); log_kv_int("allow", 1); log_commit(SK_INFO);
         return 1;
+    }
+    if (_confirm_surface_fn != 0) {
+        var _sa = fncall2(_confirm_surface_fn, _confirm_verb_buf, _confirm_obj_buf);
+        log_begin("authz"); log_kv_str("gate", "surface"); log_kv_str("verb", verb); log_kv_int("allow", _sa); log_commit(SK_INFO);
+        if (_sa == 2) { return _confirm_grant_yes(verb, obj); }
+        if (_sa == 1) { return 1; }
+        return 0;
     }
     if (one_shot_active() == 1) {
         emit_err("  [authorization required: "); emit_err(_confirm_verb_buf); emit_err(" "); emit_err(_confirm_obj_buf);

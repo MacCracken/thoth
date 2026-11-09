@@ -22,10 +22,12 @@ GET /v1/models (one model: stub-model) and GET /v1/health. The LAST user message
   bigchunked: <n> the same, sent with Transfer-Encoding: chunked (what a real gateway does)
   bigthink: <n>  about n bytes of the same lines as reasoning_content, then content "answer after thinking"
   anything else  "hello from stub"
-Each request is logged to stdout: path, stream, message count, the chosen reply.
+Each request is logged to stdout: path, stream, message count, the chosen reply. STUB_WATCH, a comma-separated list, adds a
+`WATCH word 0|1` line for each word: whether that request carried it.
 """
 import http.server
 import json
+import os
 import socketserver
 import sys
 import time
@@ -116,6 +118,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         stream = bool(body.get("stream"))
         kind, reasoning, arg = plan(msgs)
         print("POST", self.path, "stream", stream, "msgs", len(msgs), "reply", kind, flush=True)
+        for w in filter(None, os.environ.get("STUB_WATCH", "").split(",")):
+            print("WATCH", w, 1 if w in json.dumps(body) else 0, flush=True)
         for t in body.get("tools") or []:
             f = t.get("function", {})
             print("TOOL", f.get("name"), "|", f.get("description"), flush=True)

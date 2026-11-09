@@ -33,7 +33,7 @@ include "src/vendor/darshana.cyr"
 # no stdlib module of its own and no collision with darshana's ANSI. thoth authors only
 # the phase->SGR glue in ui.cyr, which is why this must precede it. See scripts/sync-anuenue.sh.
 include "src/vendor/anuenue.cyr"
-# agnosai (2.3.0 [lib.guard] profile) — the secret/PII scanner + redactor behind [redact] (0.40.0, T1-3).
+# agnosai (2.3.7 [lib.guard] profile) — the secret/PII scanner + redactor behind [redact] (0.40.0, T1-3).
 # TWO modules, ~530 lines: agnosai's units + output_filter. NOT the orchestration engine — thoth consumes
 # hoosh for inference and daimon for tools, and agnosai's own llm/ layer names thoth's hoosh.cyr as its
 # reference implementation. The profile was published upstream at thoth's request rather than the two
@@ -127,6 +127,7 @@ include "src/gui/gwindow.cyr"    # sovereign Wayland window seam (present shell)
 include "src/commands.cyr"
 include "src/gui/gpresent.cyr"   # T3 GUI present loop (gui_run); AFTER commands (calls cmd_task on submit); main-only
 include "src/repl.cyr"
+include "src/acp.cyr"       # Agent Client Protocol surface (0.56.0): `thoth acp`
 include "src/oneshot.cyr"   # one-shot / argv front-door (0.11.0); after commands (uses cmd_task)
 include "src/tui.cyr"       # T2 rich-TUI front-end (alt-screen); active only at PT_RICH
 
@@ -228,6 +229,7 @@ fn main() {
     if (mode == ONESHOT_VERSION) { oneshot_print_version(); return 0; }
     if (mode == ONESHOT_HELP) { oneshot_print_help(); return 0; }
     if (mode == ONESHOT_COMPLETION) { return oneshot_print_completion(); }
+    if (mode == ONESHOT_ACP) { return acp_run(); }   # 0.56.0: an editor drives this process over stdio
     if (mode == ONESHOT_GUI) { return gui_run(); }   # 0.30.0: `thoth gui` opens the T3 Wayland window (degrades honestly if no compositor)
     if (mode == ONESHOT_RUN) {
         # 0.53.3 (P-12): the session hooks fire here too: the template says once before the first turn and once at exit, and a scripted

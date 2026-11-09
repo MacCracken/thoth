@@ -28,7 +28,7 @@ breaks AGNOS twice over: it skips the console's filter, and one write takes only
 | Anything else, an unsized end included | None: `term_raw` answers -1 and the session is the line REPL | As written |
 
 The size is what makes a channel a terminal: it is the ring-3 answer to "is this fd a terminal", as a failing `TIOCGWINSZ` is on
-Linux. It also keeps thoth out of a window it cannot drive. puka 0.6.25 sets no size and runs its own line discipline, so a program in
+Linux. It also keeps thoth out of a window it cannot drive. puka 0.7.3 sets no size and runs its own line discipline, so a program in
 a puka window gets whole cooked lines, and Esc, the arrows and every Ctrl key never arrive. The line REPL is the right surface there.
 
 **An emulator that sets a size is taken to deliver keys.** A cooked emulator that started sizing its child would get a TUI with no

@@ -31,6 +31,7 @@ var ONESHOT_VERSION = 2;    # print the version and exit
 var ONESHOT_HELP = 3;       # print usage and exit
 var ONESHOT_COMPLETION = 4; # print a shell-completion script and exit (0.11.8)
 var ONESHOT_GUI = 5;        # `thoth gui` -> open the T3 Wayland desktop GUI (0.30.0)
+var ONESHOT_ACP = 7;        # `thoth acp` -> an Agent Client Protocol agent on stdio (0.56.0)
 
 # --completion <shell> (0.11.8): a print-and-exit mode (like --version/--help) that emits a
 # bash or zsh completion script for thoth's argv flags + an -o filename to stdout. The shell
@@ -163,6 +164,7 @@ fn _oneshot_parse(args, n) {
     while (i < n) {
         var a = load64(args + i * 8);
         if ((i == 1) && (n == 2) && (streq(a, "gui") == 1)) { return ONESHOT_GUI; }   # `thoth gui` (sole arg) -> the desktop GUI
+        if ((i == 1) && (n == 2) && (streq(a, "acp") == 1)) { return ONESHOT_ACP; }   # `thoth acp` (sole arg) -> driven by an editor
         if ((streq(a, "--version") == 1) || (streq(a, "-v") == 1)) { return ONESHOT_VERSION; }
         if ((streq(a, "--help") == 1) || (streq(a, "-h") == 1)) { return ONESHOT_HELP; }
         if ((streq(a, "--completion") == 1) || (streq(a, "--completions") == 1)) {
@@ -280,6 +282,7 @@ fn oneshot_print_help() {
     emit_raw("Usage:\n");
     emit_raw("  thoth                     start the interactive TUI / REPL\n");
     emit_raw("  thoth gui                 open the desktop GUI (a Wayland compositor; degrades honestly without one)\n");
+    emit_raw("  thoth acp                 be driven by an editor: Agent Client Protocol on stdin and stdout\n");
     emit_raw("  thoth <task>...           run one task through the model, print the answer, exit\n");
     emit_raw("  cmd | thoth <task>...     append piped stdin to the task (e.g. git diff | thoth 'review')\n");
     emit_raw("  cmd | thoth -p            use piped stdin as the whole task\n");

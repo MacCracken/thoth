@@ -78,6 +78,20 @@ fn _nt_wait_spare(a) {
 }
 
 # test_net_floor: with no surface nothing changes: no worker, no job.
+# _nt_bind_free: bind `fd` on loopback to a port nothing holds, and return it, or 0. The range sits under the kernel's ephemeral ports (32768 up), where a
+# lingering connection from anything on the host can hold a guess: the bind then fails, the calls fail at connect, and the test reports the wrong thing.
+fn _nt_bind_free(fd, salt) {
+    var i = 0;
+    while (i < 64) {
+        var port = 20000 + ((clock_now_ms() + salt + i * 313) % 12000);
+        var bt, bv = sock_bind(fd, INADDR_LOOPBACK(), port);
+        if (is_err_result(bt) == 0) { return port; }
+        i = i + 1;
+    }
+    assert(0 == 1, "premise: a loopback port to listen on");
+    return 0;
+}
+
 fn test_net_floor() {
     test_group("no surface bound: a plain call, as before (netwait.cyr, 0.54.0)");
     net_poll_set(0);
@@ -235,10 +249,10 @@ fn test_net_stream() {
 fn test_net_silent_gateway() {
     test_group("a silent gateway, on a real socket (netwait.cyr, 0.54.0)");
     var st, fd = tcp_socket();
-    var port = 20000 + (clock_now_ms() % 20000);
-    var bt, bv = sock_bind(fd, INADDR_LOOPBACK(), port);
+    var port = _nt_bind_free(fd, 0);
     var lt, lv = sock_listen(fd, 8);
-    assert_eq(is_err_result(bt) + is_err_result(lt), 0, "premise: a listener");
+    assert_neq(port, 0, "premise: a port");
+    assert_eq(is_err_result(lt), 0, "premise: a listener");
     var url = alloc(64);
     var o = _append_cstr(url, 0, "http://127.0.0.1:");
     o = _append_int(url, o, port);
@@ -439,9 +453,10 @@ fn test_net_left_calls() {
     intr_reset();
     # the parallel executor: two calls into a host that accepts and says nothing
     var st, fd = tcp_socket();
-    var port = 20000 + ((clock_now_ms() + 7) % 20000);
-    var bt, bv = sock_bind(fd, INADDR_LOOPBACK(), port);
+    var port = _nt_bind_free(fd, 7);
     var lt, lv = sock_listen(fd, 8);
+    assert_neq(port, 0, "premise: a port");
+    assert_eq(is_err_result(lt), 0, "premise: a listener");
     var url = alloc(64);
     var o = _append_cstr(url, 0, "http://127.0.0.1:");
     o = _append_int(url, o, port);
@@ -636,10 +651,10 @@ fn test_net_stall() {
     assert_eq(_net_stall_due(1000, 1500, 500), 1, "at it, a stall");
     assert_eq(_net_stall_due(1000, 900000, 0), 0, "[hoosh].timeout_ms = 0 asks for no deadline, so nothing stalls");
     var st, fd = tcp_socket();
-    var port = 20000 + ((clock_now_ms() + 7777) % 20000);
-    var bt, bv = sock_bind(fd, INADDR_LOOPBACK(), port);
+    var port = _nt_bind_free(fd, 7777);
     var lt, lv = sock_listen(fd, 8);
-    assert_eq(is_err_result(bt) + is_err_result(lt), 0, "premise: a listener");
+    assert_neq(port, 0, "premise: a port");
+    assert_eq(is_err_result(lt), 0, "premise: a listener");
     _nts_fd = fd;
     var url = alloc(64);
     var o = _append_cstr(url, 0, "http://127.0.0.1:");

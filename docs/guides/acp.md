@@ -1,0 +1,80 @@
+# Driving thoth from an editor (ACP)
+
+`thoth acp` makes thoth an [Agent Client Protocol](https://agentclientprotocol.com) agent: an editor starts it and speaks JSON-RPC over its stdin
+and stdout (ACP v1). The turn is the same one the TUI runs, under the same t-ron gate, pins and budget. See
+[ADR-0024](../adr/0024-acp-is-a-surface-not-a-second-loop.md) for why it is built this way.
+
+## Set it up
+
+Point your editor's custom-agent setting at the binary. In Zed:
+
+```json
+{
+  "agent_servers": {
+    "Thoth": { "type": "custom", "command": "/path/to/thoth", "args": ["acp"], "env": {} }
+  }
+}
+```
+
+thoth reads the same `~/.thoth/config.cyml` as everywhere else, so `[hoosh]`, `[daimon]` and `[tron]` need no editor settings. A project's
+`.thoth/config.cyml` is read from the session's directory and may only tighten. Its stderr is the editor's log.
+
+## What it does
+
+| You do | The editor sees |
+|---|---|
+| Send a prompt | The reply as it streams, and reasoning as thought |
+| Mention a file in the session's directory | The file attached, as an `@mention` typed in the TUI would be |
+| Let the model use a tool | A tool call with its kind, its location and its arguments, then its result |
+| Reach a gated action | A permission request: allow once, allow for this session, or reject |
+| Press stop | The turn ends `cancelled`. A running command is stopped |
+
+**What a permission answer means.** Only choosing an offered option allows anything. Dismissing the dialog, an error, or the editor going away
+denies. "For this session" covers that exact action, like `a` in the TUI.
+
+**What each stop reason means.**
+
+| Stop reason | Why |
+|---|---|
+| `end_turn` | The model finished |
+| `max_tokens` | The reply hit the output ceiling, or the session's budget ran out; the reason is said in the reply |
+| `max_turn_requests` | The iteration limit or the work-set limit stopped the loop; the reason is said in the reply |
+| `refusal` | The provider refused |
+| `cancelled` | You stopped it |
+
+A turn that failed, or came back with no reply and no reason, is a JSON-RPC error and claims no stop reason.
+
+## What it does not do yet
+
+- `session/load`, images, audio, and embedded resources are not advertised. A block thoth did not advertise refuses the whole prompt.
+- Reading through the editor's buffers (`fs/*`) and showing commands in its terminal (`terminal/*`) are not used. thoth reads the disk and runs
+  commands itself.
+- Slash commands are not offered: a prompt starting with `/` is plain text to the model.
+- The model's `ask_user` question has no route here and tells the model so.
+- **`mcpServers` from the editor are not connected.** thoth's tools come from daimon. It says so once, at the session's first prompt.
+- One prompt runs at a time per process. Another request during a turn is refused with `-32603` until you cancel the turn or it ends.
+
+The roadmap's F13 lists the cuts still to come.
+
+## Where it runs
+
+Linux and macOS are full. On AGNOS the protocol, sessions, tools and permissions all work, and thoth's own file tools honour the session's
+directory; whether a command started there inherits it is not proved, since AGNOS has no `chdir`. Cancelling reaches a stalled wait only at the
+next frame, because threads run inline there. Windows has no `dup2` in this floor, and `thoth acp` says so and exits 1.
+
+## Check it
+
+The hostile client runs a real `thoth acp` against the stub gateway and holds every line on stdout to the protocol:
+
+```bash
+python3 -I scripts/live/acp-drive.py "$PWD/build/thoth"
+```
+
+- `THOTH_ACP_DAIMON=/path/to/daimon` also drives a tool from a real daimon.
+- `THOTH_ACP_SCHEMA=/path/to/schema.json` validates every frame against ACP's published schema, read as data.
+
+On a real AGNOS guest, the same conversation from ring 3:
+
+```bash
+THOTH_HOSTILE_ONLY=acp ./scripts/agnos-run.sh --hostile
+```

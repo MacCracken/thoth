@@ -2416,6 +2416,14 @@ fn reply_sink_set(rf, bf, cf, ef, tf) {
     _reply_render_fn = rf; _reply_begin_fn = bf; _reply_chunk_fn = cf; _reply_end_fn = ef; _reply_tick_fn = tf;
     return 0;
 }
+# 0.56.0 (ACP): two observers for a surface that takes a turn's text as data. The sinks above paint; these see every piece, by whichever path
+# it came (the plain turn's stream, the agent turn's stream, a blocking reply), and leave the paint alone.
+var _reason_chunk_fn = 0;
+var _reply_obs_fn = 0;
+fn reason_sink_set(f) { _reason_chunk_fn = f; return 0; }
+fn reply_observer_set(f) { _reply_obs_fn = f; return 0; }
+fn _reason_chunk(ptr, n) { if (_reason_chunk_fn != 0) { fncall2(_reason_chunk_fn, ptr, n); } return 0; }
+fn _reply_observe(ptr, n) { if (_reply_obs_fn != 0) { fncall2(_reply_obs_fn, ptr, n); } return 0; }
 fn _reply_render(ptr, n) { if (_reply_render_fn != 0) { fncall2(_reply_render_fn, ptr, n); } else { emit_n(ptr, n); } return 0; }
 fn _reply_chunk(ptr, n)  { if (_reply_chunk_fn != 0)  { fncall2(_reply_chunk_fn, ptr, n);  } else { emit_n(ptr, n); } return 0; }
 fn _reply_begin() { if (_reply_begin_fn != 0) { fncall0(_reply_begin_fn); } return 0; }
@@ -2430,6 +2438,7 @@ fn _reply_tick()  { if (_reply_tick_fn != 0)  { fncall0(_reply_tick_fn);  } retu
 fn _hoosh_print_reply(s) {
     var d = str_data(s);
     var n = str_len(s);
+    _reply_observe(d, n);
     _reply_render(d, n);
     if (n > 0) { if (load8(d + n - 1) != 10) { oprintln(""); } }
     return 0;
@@ -2468,7 +2477,7 @@ fn _hoosh_sse_cb(ctx, ev) {
     var rc = bayan_json_v_obj_get_by_cstr(delta, "reasoning_content");
     if (rc != 0) {
         var rs = _hoosh_clean_text_after(rc, _reason_acc, _reason_acc_len);   # 0.45.0: cleaned where it enters; 0.52.8 (F3): after the text it continues
-        if (rs != 0) { var rn = str_len(rs); if (rn > 0) { _reason_acc_append(str_data(rs), rn); } }
+        if (rs != 0) { var rn = str_len(rs); if (rn > 0) { _reason_acc_append(str_data(rs), rn); _reason_chunk(str_data(rs), rn); } }
     }
     var content = bayan_json_v_obj_get_by_cstr(delta, "content");
     if (content == 0) { return 1; }          # role-only / finish / non-content frame
@@ -2476,6 +2485,7 @@ fn _hoosh_sse_cb(ctx, ev) {
     if (s == 0) { return 1; }
     var n = str_len(s);
     if (n > 0) {
+        _reply_observe(str_data(s), n);
         _reply_chunk(str_data(s), n);   # 0.15.1: reply-render sink (mdhl highlighter, verbatim at PT_PLAIN)
         store64(ctx, load64(ctx) + n);
         _hoosh_acc_append(str_data(s), n);

@@ -62,7 +62,8 @@ Two gates remain, both process gates, in dependency order.
    [`../audit/2026-11-06-agnos-hostile-pass.md`](../audit/2026-11-06-agnos-hostile-pass.md)),
    the parallel executor's concurrency, the GUI's authorization path — the `ask_user` modal answering
    `confirm` and the session grant it can record
-   ([ADR-0020](../adr/0020-ask-user-the-tool-that-runs-toward-the-operator.md)) — and the durable
+   ([ADR-0020](../adr/0020-ask-user-the-tool-that-runs-toward-the-operator.md)) — the editor's route to the same
+   `confirm` ([ADR-0024](../adr/0024-acp-is-a-surface-not-a-second-loop.md)), and the durable
    tool-pin store ([ADR-0022](../adr/0022-tool-pins-are-durable-defended-without-a-secret.md)). It closes
    the 0.x line, after the last arc, so the reviewer reads what ships. **Status: blocking · owner: TBD.**
 
@@ -106,15 +107,28 @@ unsure, patch.
 
 | Version | Arc | Gate |
 |---|---|---|
-| 0.56.x | [**F8 — the AGNOS window**](#056x--f8-the-agnos-window) | a stable setu contract, a waitable channel |
-| 0.57.x | [**F9 — untrusted reads through the subagent context**](#057x--f9-untrusted-reads-through-the-subagent-context) | ruling: gap-review question 2 |
-| 0.58.x | [**F11 — git write operations through sit**](#058x--f11-git-write-operations-through-sit) | ruling: question 3 |
-| 0.59.x | [**F10 — image input**](#059x--f10-image-input) | hoosh's content parts |
-| 0.60.x | [**F12 — OS-enforced sandboxing and network egress**](#060x--f12-os-enforced-sandboxing-and-network-egress) | ruling: question 1, in kavach |
-| 0.61.x | [**F13 — ACP server mode**](#061x--f13-acp-server-mode) | none |
+| 0.56.x | [**F13 — ACP server mode**](#056x--f13-acp-server-mode): its remaining cuts | none |
+| 0.57.x | [**F8 — the AGNOS window**](#057x--f8-the-agnos-window) | a stable setu contract, a waitable channel |
+| 0.58.x | [**F9 — untrusted reads through the subagent context**](#058x--f9-untrusted-reads-through-the-subagent-context) | ruling: gap-review question 2 |
+| 0.59.x | [**F11 — git write operations through sit**](#059x--f11-git-write-operations-through-sit) | ruling: question 3 |
+| 0.60.x | [**F10 — image input**](#060x--f10-image-input) | hoosh's content parts |
+| 0.61.x | [**F12 — OS-enforced sandboxing and network egress**](#061x--f12-os-enforced-sandboxing-and-network-egress) | ruling: question 1, in kavach |
 | 0.62.x | [**F14 — OTLP export**](#062x--f14-otlp-export-of-the-audit-trail), then the v1.0 gates | none |
 
-### 0.56.x — F8: the AGNOS window
+### 0.56.x — F13: ACP server mode
+
+`thoth acp` serves prompts, streaming, tool calls and permissions over stdio ([guide](../guides/acp.md), [ADR-0024](../adr/0024-acp-is-a-surface-not-a-second-loop.md)).
+The rest of the arc, in the order an editor feels it. **Gate:** none.
+
+- **`session/load`**, with the history replayed as updates. thoth keeps conversations in memory and on disk under `/save`; a loadable one needs a stable id.
+- **Diffs on an edit's tool call**: `{"type":"diff"}` content for `edit` and `create_file`, from the checkpoint thoth already takes for `/rewind`.
+- **The editor's `fs/*` and `terminal/*`**, when `clientCapabilities` offers them, so an unsaved buffer is what gets read. The jail and the gate stay thoth's.
+- **`available_commands_update`**: the slash commands that make sense in an editor.
+- **`ask_user` through elicitation**, once that is out of draft.
+- **Modes and config options**: model and persona switching, which is thoth's signature, as `current_mode_update` and `config_option_update`.
+- **On AGNOS, a command's working directory.** There is no `chdir` there, and whether a command a session starts inherits its directory is not proved.
+
+### 0.57.x — F8: the AGNOS window
 
 The GUI's half of "AGNOS canonical", and the last part of thoth that runs only on Linux. Scope: the window seam behind a backend contract
 (the wait, the buffer, keys, pointer, configure, close), and an AGNOS backend over **setu** — aethersafha's client protocol, consumed as
@@ -136,39 +150,34 @@ What the backend must honour — aethersafha's written client contract
 bare F2/F3 are the client's but Ctrl chords stay the compositor's, so thoth's pane toggles need non-chord routes on AGNOS; the largest surface a
 client may attach is 960×540 (a buffer slot is 2 MB without a GPU carve-out), so thoth's 960×600 default does not fit.
 
-### 0.57.x — F9: untrusted reads through the subagent context
+### 0.58.x — F9: untrusted reads through the subagent context
 
 Route `@file` / `read_file` / `web_fetch` results through the subagent child context so retrieved text cannot instruct the main thread (gap 3).
 The machinery exists, and it is the largest safety delta thoth can deliver alone. **Gate:** gap-review question 2: a model round per `@file`, and a
 laundered summary is arguably a more persuasive injection vector than raw text. Ships opt-in (`[guard].isolate`) if at all.
 
-### 0.58.x — F11: git write operations through sit
+### 0.59.x — F11: git write operations through sit
 
 Stage, commit, branch and worktree from the agent, through sit's write surface behind `thoth_git_write` in t-ron (gap 7). It moves the read-only
 boundary. **Gate:** gap-review question 3. It goes ahead of F10 because this ruling is its only gate.
 
-### 0.59.x — F10: image input
+### 0.60.x — F10: image input
 
 A screenshot or an image path as a content part; the GUI can produce one from its own frame (gap 5), which few agents can do. **Gate:** hoosh must
 translate content parts per provider (the waiting table). thoth never translates provider shapes itself.
 
-### 0.60.x — F12: OS-enforced sandboxing and network egress
+### 0.61.x — F12: OS-enforced sandboxing and network egress
 
 `shell` and `edit` confined through kavach (gap 1), the largest safety delta overall; last of the safety arcs by blocker, not by value. **Gate:** gap-review
 question 1, kavach's design decision. Its interpreter blocklist is lifted only for a sandbox with a rootfs, so a host shell without one is still refused:
 either a host-exec confinement tier in kavach or a rootfs-shaped `shell` mode in thoth. `[lib.confine]` builds inside thoth. Network egress control (gap 2) is
 decided with it: daimon's and kavach's seam.
 
-### 0.61.x — F13: ACP server mode
-
-Drive thoth from another editor over the Agent Client Protocol (gap 6); `--events` is the one-way half already. **Gate:** none architectural. Big: a second
-front end's worth of surface, for distribution value.
-
 ### 0.62.x — F14: OTLP export of the audit trail
 
 Emit the libro chain to a collector under the OpenTelemetry GenAI conventions (gap 4). **Gate:** none; low priority for an interactive TUI.
 
-**Then the v1.0 gates**, on this minor's last patches: a final P(-1) sweep, the external security review (gate 1) and the versioning ADR (gate 3).
+**Then the v1.0 gates**, on this minor's last patches: a final P(-1) sweep, the external security review (gate 1) and the versioning ADR (gate 2).
 
 ### No slot yet
 
@@ -187,13 +196,13 @@ re-vendor patch with a line-anchored needle in `tests/cases/vendor.cyr`.
 
 | Owner | What | Checked against | thoth's half |
 |---|---|---|---|
-| **hoosh** | multimodal content parts: `_build_anthropic_body_x` reads `content` as a string (`src/lib/provider.cyr:543`) and a plain `{role,content}` passes through verbatim, so an OpenAI-shaped `image_url` part is never translated to Anthropic `image` / Gemini `inline_data`; the per-model `vision` bit is there (the compiled table, and each live catalog entry's `capabilities.vision`) — the prerequisite for candidate F10 | hoosh **2.10.1** | none yet — thoth sends text only |
-| **hoosh** | an OpenAI **Responses API** path: gpt-6-astra and gpt-6.1-sol take no function calling on Chat Completions (OpenAI serves their tools through `/v1/responses` only), and hoosh speaks Chat Completions — so an agentic thoth turn cannot drive them | hoosh **2.10.1** | none — pick another model for agentic turns; a plain turn (`[hoosh].tools = false`) works |
-| **hoosh** | `reasoning_effort` on **Gemini and Ollama**: mapped to Anthropic thinking and forwarded to OpenAI-compatible reasoning models, but not to Gemini's `thinkingConfig` or Ollama's `think` | hoosh **2.10.1** | done — thoth sends `reasoning_effort`; the row lights up when hoosh maps it |
-| **hoosh** | **cache tokens**: Anthropic's `cache_creation_input_tokens` / `cache_read_input_tokens` and every provider's cached-input rate are not modelled, so a cached prompt is costed at the full input rate | hoosh **2.10.1** | none — thoth prices from `[pricing]`, which has no cache rate either |
+| **hoosh** | multimodal content parts: `_build_anthropic_body_x` reads `content` as a string (`src/lib/provider.cyr:549`) and a plain `{role,content}` passes through verbatim, so an OpenAI-shaped `image_url` part is never translated to Anthropic `image` / Gemini `inline_data`; the per-model `vision` bit is there (the compiled table, and each live catalog entry's `capabilities.vision`) — the prerequisite for candidate F10 | hoosh **2.10.3** | none yet — thoth sends text only |
+| **hoosh** | an OpenAI **Responses API** path: gpt-6-astra and gpt-6.1-sol take no function calling on Chat Completions (OpenAI serves their tools through `/v1/responses` only), and hoosh speaks Chat Completions — so an agentic thoth turn cannot drive them | hoosh **2.10.3** | none — pick another model for agentic turns; a plain turn (`[hoosh].tools = false`) works |
+| **hoosh** | `reasoning_effort` on **Gemini and Ollama**: mapped to Anthropic thinking and forwarded to OpenAI-compatible reasoning models, but not to Gemini's `thinkingConfig` or Ollama's `think` | hoosh **2.10.3** | done — thoth sends `reasoning_effort`; the row lights up when hoosh maps it |
+| **hoosh** | **cache tokens**: Anthropic's `cache_creation_input_tokens` / `cache_read_input_tokens` and every provider's cached-input rate are not modelled, so a cached prompt is costed at the full input rate | hoosh **2.10.3** | none — thoth prices from `[pricing]`, which has no cache rate either |
 | **agnosai** | `agnosai_redact_email` rescans the run from every byte, `agnosai_output_redact` rebuilds the string per hit, and `_ssn` and `_email` rebuild with no match (M-1, M-2, M-6). A fix is proven against the shipped behaviour: 300,000 fuzz cases, 0 differences | agnosai-guard 2.3.0 | `REDACT_WINDOW` holds it at 2 KiB, and a secret straddling a hard split in an unbroken run is the residual; drop the window on the fix |
 | **sit** | `_status_blob_differs` inflates every tracked blob, 84% of a probe in zlib; `.git/index` stat data would spare it. `sit_repo_close` returns nothing to the heap | sit 1.13.3 | done: the walk runs in a child, off the main thread, so neither costs thoth more than a repository's own walk |
-| **puka** | no size on its child's terminal (agnos's `CH_WINSZ_SET`, 1.57.17), and a line discipline a child cannot step out of, so Esc, the arrows and the Ctrl keys never reach a program. thoth takes a size to mean keys, so the two must land together: a sized, cooked puka would give a TUI with none of them | puka **0.6.25** | done: an unsized end keeps the line REPL, and `--tui` runs a real puka window |
+| **puka** | no size on its child's terminal (agnos's `CH_WINSZ_SET`, 1.57.17), and a line discipline a child cannot step out of, so Esc, the arrows and the Ctrl keys never reach a program. thoth takes a size to mean keys, so the two must land together: a sized, cooked puka would give a TUI with none of them | puka **0.7.3** | done: an unsized end keeps the line REPL, and `--tui` runs a real puka window |
 | **mneme** | `mneme_create_note` answers "Failed to create note" for a title it already holds, so `/remember` of a fact already saved reads as a failed write | mneme 1.1.4 | the message is true: nothing new was written |
 | **cyrius** | `scripts/install.sh`, which thoth's CI and Release run. A first install verifies no signature, and its sum sidecar can name another file (B-1); it compiles `programs/dlopen-helper.c` from the caller's working directory, and under root installs the result where setuid consumers trust it (B-2); it deletes real `bin` and `lib` directories under `CYRIUS_HOME` (B-3); its Starship snippet prints a repository's bytes raw (B-4); a broken install reports success (B-5); activation is not atomic (B-6); a fetch failure falls through to an unverified clone (B-7); a cut `curl \| sh` exits 0 (B-8); a reinstall can exit 1 (B-9); no network timeouts (B-10). Scripts and repros: [`../audit/2026-11-05-not-verified-pass.md`](../audit/2026-11-05-not-verified-pass.md) | cyrius **6.7.18** | done: `scripts/toolchain-install.sh` runs a checked installer on a checked tarball, and thoth selects no libssl, so B-2 does not reach it. Refresh `scripts/toolchain.sums` at a pin bump |
 | **sakshi** | no mode parameter on its output file | cyrius 6.7.18 | `_log_open_safe` creates the file first |

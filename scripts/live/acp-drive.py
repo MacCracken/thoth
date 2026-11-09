@@ -1,0 +1,679 @@
+#!/usr/bin/env python3
+"""acp-drive.py — a hostile editor for `thoth acp`: real pipes, a real process, stubhoosh behind it.
+
+Usage: acp-drive.py /abs/path/to/thoth [NAME-FILTER]
+Env:   THOTH_ACP_LAB      where the throwaway HOME and projects go (default /var/tmp/thoth-acp-lab)
+       THOTH_ACP_PORT     the stub gateway's port (default 18771)
+       THOTH_ACP_DAIMON   a daimon binary: also drives a tool that comes from the spine
+       THOTH_ACP_SCHEMA   ACP's published schema.json: every frame is then validated against it as well (read as data, by the checker here)
+
+Every byte thoth writes to stdout is held to the protocol: one strict JSON-RPC object a line, valid UTF-8, each update and request in the
+shape ACP v1 gives it. thoth is launched from a directory that is not the session's, so a file that only the session's directory holds proves
+the cwd was honoured. Exit: 0 when every step passed, 1 otherwise.
+"""
+import json, os, select, shutil, signal, subprocess, sys, time
+
+if len(sys.argv) < 2:
+    sys.exit(__doc__)
+BIN = sys.argv[1]
+FILTER = sys.argv[2] if len(sys.argv) > 2 else ''
+LAB = os.environ.get('THOTH_ACP_LAB', '/var/tmp/thoth-acp-lab')
+PORT = int(os.environ.get('THOTH_ACP_PORT', '18771'))
+DAIMON = os.environ.get('THOTH_ACP_DAIMON', '')
+DPORT = PORT + 1
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+results = []
+def check(name, ok, detail=''):
+    results.append((name, bool(ok)))
+    print(('ok   ' if ok else 'FAIL ') + name + ('' if ok else '  -- ' + str(detail)[:400]), flush=True)
+
+UPDATES = {'agent_message_chunk', 'agent_thought_chunk', 'user_message_chunk', 'tool_call', 'tool_call_update', 'plan',
+           'available_commands_update', 'current_mode_update', 'config_option_update', 'session_info_update'}
+KINDS = {'read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other'}
+STATUS = {'pending', 'in_progress', 'completed', 'failed'}
+STOPS = {'end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'}
+OPTKINDS = {'allow_once', 'allow_always', 'reject_once', 'reject_always'}
+
+class Bad(Exception):
+    pass
+
+# A JSON Schema reader, for the subset ACP's schema uses. `x-*`, `format`, `description`, `title` and `default` carry no constraint here.
+SCHEMA = None
+if os.environ.get('THOTH_ACP_SCHEMA'):
+    SCHEMA = json.load(open(os.environ['THOTH_ACP_SCHEMA']))
+
+def jtype(v):
+    if v is None: return 'null'
+    if isinstance(v, bool): return 'boolean'
+    if isinstance(v, int): return 'integer'
+    if isinstance(v, float): return 'number'
+    if isinstance(v, str): return 'string'
+    if isinstance(v, list): return 'array'
+    return 'object'
+
+def schema_err(s, v, path='$'):
+    """Why `v` does not satisfy schema `s`, or None."""
+    if s is True or s == {}:
+        return None
+    if s is False:
+        return path + ': nothing is allowed here'
+    if '$ref' in s:
+        e = schema_err(SCHEMA['$defs'][s['$ref'].split('/')[-1]], v, path)
+        if e:
+            return e
+    if 'type' in s:
+        ts = s['type'] if isinstance(s['type'], list) else [s['type']]
+        t = jtype(v)
+        if t not in ts and not (t == 'integer' and 'number' in ts):
+            return '%s: is %s, wants %s' % (path, t, ts)
+    if 'const' in s and v != s['const']:
+        return '%s: is %r, wants %r' % (path, v, s['const'])
+    if 'enum' in s and v not in s['enum']:
+        return '%s: %r is not one of %r' % (path, v, s['enum'])
+    if 'minimum' in s and isinstance(v, (int, float)) and v < s['minimum']:
+        return path + ': under the minimum'
+    if 'maximum' in s and isinstance(v, (int, float)) and v > s['maximum']:
+        return path + ': over the maximum'
+    if 'not' in s and schema_err(s['not'], v, path) is None:
+        return path + ': matches a forbidden shape'
+    for sub in s.get('allOf', []):
+        e = schema_err(sub, v, path)
+        if e:
+            return e
+    if 'anyOf' in s:
+        es = [schema_err(sub, v, path) for sub in s['anyOf']]
+        if all(es):
+            return min(es, key=len)
+    if 'oneOf' in s:
+        es = [schema_err(sub, v, path) for sub in s['oneOf']]
+        n = len([e for e in es if e is None])
+        if n != 1:
+            return '%s: matches %d of oneOf: %s' % (path, n, min([e for e in es if e] or ['-'], key=len))
+    if isinstance(v, dict):
+        for k in s.get('required', []):
+            if k not in v:
+                return '%s: lacks %s' % (path, k)
+        props = s.get('properties', {})
+        for k, x in v.items():
+            if k in props:
+                e = schema_err(props[k], x, path + '.' + k)
+                if e:
+                    return e
+            elif 'additionalProperties' in s:
+                e = schema_err(s['additionalProperties'], x, path + '.' + k)
+                if e:
+                    return e
+    if isinstance(v, list) and 'items' in s:
+        for i, x in enumerate(v):
+            e = schema_err(s['items'], x, '%s[%d]' % (path, i))
+            if e:
+                return e
+    return None
+
+def schema_check(def_name, v):
+    if SCHEMA is None:
+        return
+    e = schema_err({'$ref': '#/$defs/' + def_name}, v)
+    if e:
+        raise Bad('%s: %s' % (def_name, e))
+    Client.schema_ok += 1
+
+RESULT_DEF = {'initialize': 'InitializeResponse', 'session/new': 'NewSessionResponse', 'session/prompt': 'PromptResponse'}
+
+def shape_block(c):
+    if not isinstance(c, dict) or c.get('type') != 'text' or not isinstance(c.get('text'), str):
+        raise Bad('content block: %r' % (c,))
+
+def shape_update(u, sessions):
+    if u.get('sessionId') not in sessions:
+        raise Bad('update for a session nobody opened: %r' % (u.get('sessionId'),))
+    up = u.get('update')
+    if not isinstance(up, dict) or up.get('sessionUpdate') not in UPDATES:
+        raise Bad('update variant: %r' % (up,))
+    v = up['sessionUpdate']
+    if v in ('agent_message_chunk', 'agent_thought_chunk'):
+        shape_block(up.get('content'))
+    if v in ('tool_call', 'tool_call_update'):
+        if not isinstance(up.get('toolCallId'), str) or not up['toolCallId']:
+            raise Bad('toolCallId: %r' % (up,))
+        if v == 'tool_call' and not isinstance(up.get('title'), str):
+            raise Bad('tool_call title: %r' % (up,))
+        if 'kind' in up and up['kind'] not in KINDS:
+            raise Bad('kind: %r' % (up,))
+        if 'status' in up and up['status'] not in STATUS:
+            raise Bad('status: %r' % (up,))
+        for loc in up.get('locations', []):
+            if not isinstance(loc.get('path'), str) or not loc['path'].startswith('/'):
+                raise Bad('location: %r' % (loc,))
+        for c in up.get('content', []):
+            if c.get('type') != 'content':
+                raise Bad('tool content: %r' % (c,))
+            shape_block(c.get('content'))
+
+class Client:
+    schema_ok = 0
+    def __init__(self, env, cwd):
+        self.p = subprocess.Popen([BIN, 'acp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=cwd)
+        self.buf = b''
+        self.err = b''
+        self.frames = []
+        self.sessions = set()
+        self.next = 1000
+        self.violations = []
+        self.sent = {}
+        os.set_blocking(self.p.stdout.fileno(), False)
+        os.set_blocking(self.p.stderr.fileno(), False)
+
+    def raw(self, b):
+        try:
+            self.p.stdin.write(b)
+            self.p.stdin.flush()
+            return True
+        except (BrokenPipeError, OSError):
+            return False
+
+    def send(self, o):
+        if 'id' in o and 'method' in o:
+            self.sent[o['id']] = o['method']
+        return self.raw(json.dumps(o, ensure_ascii=False).encode('utf8') + b'\n')
+
+    def pump(self, secs):
+        end = time.time() + secs
+        got = 0
+        while True:
+            t = end - time.time()
+            if t < 0:
+                t = 0
+            r, _, _ = select.select([self.p.stdout, self.p.stderr], [], [], t)
+            if self.p.stderr in r:
+                try:
+                    d = os.read(self.p.stderr.fileno(), 65536)
+                    self.err += d
+                except BlockingIOError:
+                    pass
+            if self.p.stdout in r:
+                try:
+                    d = os.read(self.p.stdout.fileno(), 1 << 20)
+                except BlockingIOError:
+                    d = b''
+                if d == b'':
+                    if t == 0:
+                        return got
+                    time.sleep(0.01)
+                self.buf += d
+                while b'\n' in self.buf:
+                    line, self.buf = self.buf.split(b'\n', 1)
+                    self.take(line)
+                    got += 1
+            if t == 0:
+                return got
+
+    def take(self, line):
+        try:
+            m = json.loads(line.decode('utf8', 'strict'), parse_constant=lambda x: (_ for _ in ()).throw(Bad(x)))
+            if not isinstance(m, dict) or m.get('jsonrpc') != '2.0':
+                raise Bad('not JSON-RPC 2.0')
+            if m.get('method') == 'session/update':
+                if 'id' in m:
+                    raise Bad('an update with an id')
+                shape_update(m['params'], self.sessions)
+                schema_check('SessionNotification', m['params'])
+            elif m.get('method') == 'session/request_permission':
+                pp = m['params']
+                if pp['sessionId'] not in self.sessions:
+                    raise Bad('permission for an unknown session')
+                if not isinstance(pp['toolCall'].get('toolCallId'), str):
+                    raise Bad('permission toolCall')
+                if not pp['options'] or any(o['kind'] not in OPTKINDS or not o['name'] or not o['optionId'] for o in pp['options']):
+                    raise Bad('permission options')
+                schema_check('RequestPermissionRequest', m['params'])
+            elif 'method' in m:
+                raise Bad('a method thoth should not send: %s' % m['method'])
+            elif 'result' not in m and 'error' not in m:
+                raise Bad('neither result nor error')
+            elif 'error' in m:
+                schema_check('Error', m['error'])
+            elif self.sent.get(m.get('id')) in RESULT_DEF:
+                schema_check(RESULT_DEF[self.sent[m['id']]], m['result'])
+        except (ValueError, KeyError, TypeError, Bad) as e:
+            self.violations.append((repr(e), line[:300]))
+            return
+        self.frames.append(m)
+
+    def wait(self, pred, secs=20, start=0):
+        end = time.time() + secs
+        i = start
+        while time.time() < end:
+            while i < len(self.frames):
+                f = self.frames[i]
+                i += 1
+                if pred(f):
+                    return f
+            self.pump(0.02)
+            if self.p.poll() is not None:
+                self.pump(0.05)
+        while i < len(self.frames):
+            f = self.frames[i]
+            i += 1
+            if pred(f):
+                return f
+        return None
+
+    def request(self, method, params, secs=20):
+        self.next += 1
+        rid = self.next
+        self.send({'jsonrpc': '2.0', 'id': rid, 'method': method, 'params': params})
+        return self.wait(lambda f: f.get('id') == rid and 'method' not in f, secs)
+
+    def new_session(self, cwd):
+        self.frames_mark = len(self.frames)
+        r = self.request('session/new', {'cwd': cwd, 'mcpServers': []})
+        sid = r['result']['sessionId']
+        self.sessions.add(sid)
+        return sid
+
+    def prompt_async(self, sid, text):
+        self.next += 1
+        self.send({'jsonrpc': '2.0', 'id': self.next, 'method': 'session/prompt',
+                   'params': {'sessionId': sid, 'prompt': [{'type': 'text', 'text': text}]}})
+        return self.next
+
+    def turn(self, sid, text, answer=None, secs=30):
+        """Run one prompt. `answer` picks the reply to a permission request: an optionId, 'cancelled', or a raw result. Returns (response, updates, permission requests)."""
+        mark = len(self.frames)
+        rid = self.prompt_async(sid, text)
+        perms = []
+        end = time.time() + secs
+        i = mark
+        resp = None
+        while time.time() < end and resp is None:
+            while i < len(self.frames):
+                f = self.frames[i]
+                i += 1
+                if f.get('method') == 'session/request_permission':
+                    perms.append(f)
+                    if answer == 'cancelled':
+                        self.send({'jsonrpc': '2.0', 'id': f['id'], 'result': {'outcome': {'outcome': 'cancelled'}}})
+                    elif isinstance(answer, dict):
+                        self.send({'jsonrpc': '2.0', 'id': f['id'], **answer})
+                    elif answer:
+                        self.send({'jsonrpc': '2.0', 'id': f['id'], 'result': {'outcome': {'outcome': 'selected', 'optionId': answer}}})
+                elif f.get('id') == rid and 'method' not in f:
+                    resp = f
+            if resp is None:
+                self.pump(0.02)
+        updates = [f['params']['update'] for f in self.frames[mark:] if f.get('method') == 'session/update']
+        return resp, updates, perms
+
+    def alive(self):
+        return self.p.poll() is None
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.p.wait(10)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
+            return None
+        self.pump(0.05)
+        return self.p.returncode
+
+def watched(word):
+    """Whether the stub saw `word` in the last request, as STUB_WATCH reports it."""
+    last = None
+    for line in open(LAB + '/stub.log', errors='replace'):
+        if line.startswith('WATCH ' + word + ' '):
+            last = line.split()[-1]
+    return last == '1'
+
+def text_of(updates, kind='agent_message_chunk'):
+    return ''.join(u['content']['text'] for u in updates if u['sessionUpdate'] == kind)
+
+def stop_of(r):
+    return r and r.get('result', {}).get('stopReason')
+
+def lab():
+    shutil.rmtree(LAB, ignore_errors=True)
+    for d in ('home/.thoth', 'launch', 'one/sub', 'two'):
+        os.makedirs(os.path.join(LAB, d))
+    daimon = ''
+    if DAIMON:
+        daimon = '[daimon]\nurl = "http://127.0.0.1:%d"\n' % DPORT
+    open(LAB + '/home/.thoth/config.cyml', 'w').write('''[hoosh]
+url = "http://127.0.0.1:%d"
+model = "stub-model"
+stream = true
+timeout_ms = 20000
+[shell]
+enabled = true
+[memory]
+enabled = true
+%s---
+''' % (PORT, daimon))
+    open(LAB + '/one/only-in-one.txt', 'w').write('the-text-of-one\n')
+    open(LAB + '/two/only-in-two.txt', 'w').write('the-text-of-two\n')
+    open(LAB + '/one/AGENTS.md', 'w').write('agents-note-of-one\n')
+    open(LAB + '/outside.txt', 'w').write('the-text-outside\n')
+    os.makedirs(LAB + '/three/.thoth')
+    open(LAB + '/three/.thoth/config.cyml', 'w').write('[shell]\nenabled = false\n')
+    return dict(HOME=LAB + '/home', PATH='/usr/bin:/bin', PWD=LAB + '/launch')
+
+def selected(name):
+    return FILTER == '' or FILTER in name
+
+def main():
+    env = lab()
+    stublog = open(LAB + '/stub.log', 'w')
+    stubenv = dict(os.environ, STUB_WATCH='agents-note-of-one,' + LAB + '/one,' + LAB + '/two')
+    stub = subprocess.Popen([sys.executable, '-I', HERE + '/stubhoosh.py', str(PORT)], stdout=stublog, stderr=subprocess.STDOUT, env=stubenv)
+    daimonp = None
+    if DAIMON:
+        os.makedirs(LAB + '/d', exist_ok=True)
+        daimonp = subprocess.Popen([DAIMON, 'serve', str(DPORT), '--data-dir', LAB + '/d'], stdout=open(LAB + '/daimon.log', 'w'), stderr=subprocess.STDOUT, env=env)
+        time.sleep(1.5)
+    import socket
+    t0 = time.time()
+    while time.time() - t0 < 20:                  # a cold Python on a small host loses a fixed sleep
+        try:
+            socket.create_connection(('127.0.0.1', PORT), 1).close()
+            break
+        except OSError:
+            time.sleep(0.1)
+    try:
+        run(env)
+    finally:
+        stub.kill()
+        if daimonp:
+            daimonp.kill()
+    if SCHEMA is not None:
+        check('frames were validated against the published schema', Client.schema_ok > 100, Client.schema_ok)
+        print('schema-checked frames:', Client.schema_ok)
+    bad = [n for n, ok in results if not ok]
+    print('%d steps, %d failed' % (len(results), len(bad)))
+    return 1 if bad else 0
+
+def run(env):
+    one = LAB + '/one'
+    two = LAB + '/two'
+
+    # --- the handshake and a session -----------------------------------------------------------------------------------------------
+    c = Client(env, LAB + '/launch')
+    r = c.request('session/new', {'cwd': one, 'mcpServers': []})
+    check('a session before initialize is refused', r and r.get('error', {}).get('code') == -32600, r)
+    r = c.request('initialize', {'protocolVersion': 1, 'clientCapabilities': {'fs': {'readTextFile': False, 'writeTextFile': False}}, 'clientInfo': {'name': 'drive', 'version': '1'}})
+    res = (r or {}).get('result', {})
+    check('initialize answers version 1', res.get('protocolVersion') == 1, r)
+    check('...and names the agent', res.get('agentInfo', {}).get('name') == 'thoth' and res.get('agentInfo', {}).get('version'), r)
+    check('...and promises only what it has', res.get('agentCapabilities', {}).get('loadSession') is False and res.get('agentCapabilities', {}).get('promptCapabilities', {}).get('image') is False, r)
+    check('...and asks no auth', res.get('authMethods') == [], r)
+    r = c.request('session/new', {'cwd': 'relative/dir', 'mcpServers': []})
+    check('a relative cwd is invalid params', r and r.get('error', {}).get('code') == -32602, r)
+    sid = c.new_session(one)
+    check('session/new gives an id', sid.startswith('thoth-'), sid)
+
+    # --- a plain turn --------------------------------------------------------------------------------------------------------------
+    rsp, up, _ = c.turn(sid, 'hello')
+    check('a prompt streams the reply', text_of(up).count('hello from stub') == 1, up)
+    check("the model gets the session's AGENTS.md, not the launch directory's", watched('agents-note-of-one'))
+    check("...and is told the session's directory", watched(one))
+    check('...and ends end_turn', stop_of(rsp) == 'end_turn', rsp)
+    rsp, up, _ = c.turn(sid, 'think: fish')
+    check('reasoning is a thought chunk', len(text_of(up, 'agent_thought_chunk')) > 0, up)
+    check('...and the answer a message chunk', 'answer about fish' in text_of(up), up)
+    rsp, up, _ = c.turn(sid, 'cut: long')
+    check('a reply cut at the ceiling is max_tokens', stop_of(rsp) == 'max_tokens', rsp)
+    rsp, up, _ = c.turn(sid, 'refuse')
+    check("a provider's refusal is refusal", stop_of(rsp) == 'refusal', rsp)
+    rsp, up, _ = c.turn(sid, 'md')
+    check('markdown reaches the editor as written, unpainted', '# ' in text_of(up) and '\x1b' not in text_of(up), up)
+    rsp, up, _ = c.turn(sid, 'big: 300000', secs=60)
+    t = text_of(up)
+    check('a 300 KB reply arrives whole', 'END-OF-REPLY' in t and len(t) > 290000, len(t))
+    check('...and ends end_turn', stop_of(rsp) == 'end_turn', rsp)
+
+    # --- tools and the session's directory -----------------------------------------------------------------------------------------
+    rsp, up, perms = c.turn(sid, 'read: only-in-one.txt')
+    calls = [u for u in up if u['sessionUpdate'] == 'tool_call']
+    done = [u for u in up if u['sessionUpdate'] == 'tool_call_update']
+    check('a read is a tool_call of kind read', len(calls) == 1 and calls[0]['kind'] == 'read' and calls[0]['status'] == 'in_progress', up)
+    check('...with an absolute location in the session', calls and calls[0].get('locations') == [{'path': one + '/only-in-one.txt'}], calls)
+    check('...and its arguments as an object', calls and calls[0].get('rawInput') == {'path': 'only-in-one.txt'}, calls)
+    check('...which is answered by id', done and done[0]['toolCallId'] == calls[0]['toolCallId'] and done[0]['status'] == 'completed', done)
+    check("...with the text only the session's directory holds", done and 'the-text-of-one' in json.dumps(done[0].get('content')), done)
+    check('...and asked nothing', perms == [], perms)
+    rsp, up, perms = c.turn(sid, 'read: ' + LAB + '/outside.txt')
+    done = [u for u in up if u['sessionUpdate'] == 'tool_call_update']
+    check('a read outside the project does not return the file', done and 'the-text-outside' not in json.dumps(done[0].get('content', '')), done)
+
+    # --- permission ----------------------------------------------------------------------------------------------------------------
+    rsp, up, perms = c.turn(sid, 'run: touch marker-once', answer='once')
+    check('a shell call asks through the editor', len(perms) == 1, perms)
+    check('...naming the command', perms and 'touch marker-once' in perms[0]['params']['toolCall'].get('title', ''), perms)
+    check('...about the call just shown', perms and [u for u in up if u['sessionUpdate'] == 'tool_call'][0]['toolCallId'] == perms[0]['params']['toolCall']['toolCallId'], perms)
+    check('...offering all three', perms and {o['kind'] for o in perms[0]['params']['options']} == {'allow_once', 'allow_always', 'reject_once'}, perms)
+    check("allow once ran it, in the session's directory", os.path.exists(one + '/marker-once'))
+    check('...not in the directory thoth was launched from', not os.path.exists(LAB + '/launch/marker-once'))
+    check('...and ended well', stop_of(rsp) == 'end_turn', rsp)
+    rsp, up, perms = c.turn(sid, 'run: touch marker-once', answer='once')
+    check('allow once does not stick: the same command asks again', len(perms) == 1, perms)
+    rsp, up, perms = c.turn(sid, 'run: touch marker-reject', answer='reject')
+    check('reject does not run it', not os.path.exists(one + '/marker-reject') and len(perms) == 1, perms)
+    check('...and the call says failed', [u for u in up if u['sessionUpdate'] == 'tool_call_update'][0]['status'] == 'failed', up)
+    rsp, up, perms = c.turn(sid, 'run: touch marker-cancelled', answer='cancelled')
+    check('a cancelled answer does not run it', not os.path.exists(one + '/marker-cancelled'), perms)
+    rsp, up, perms = c.turn(sid, 'run: touch marker-unknown', answer='no-such-option')
+    check('an option never offered does not run it', not os.path.exists(one + '/marker-unknown'), perms)
+    rsp, up, perms = c.turn(sid, 'run: touch marker-err', answer={'error': {'code': -32000, 'message': 'no'}})
+    check('an error answer does not run it', not os.path.exists(one + '/marker-err'), perms)
+    rsp, up, perms = c.turn(sid, 'run: touch marker-shape', answer={'result': {'outcome': 'selected', 'optionId': 'once'}})
+    check('an answer of the wrong shape does not run it', not os.path.exists(one + '/marker-shape'), perms)
+    rsp, up, perms = c.turn(sid, 'run: touch marker-session', answer='session')
+    check('allow for the session runs it', os.path.exists(one + '/marker-session') and len(perms) == 1, perms)
+    os.unlink(one + '/marker-session')
+    rsp, up, perms = c.turn(sid, 'run: touch marker-session')
+    check('...and that exact command does not ask again', os.path.exists(one + '/marker-session') and perms == [], perms)
+    rsp, up, perms = c.turn(sid, 'run: touch marker-session2', answer='reject')
+    check('...but another command does', len(perms) == 1 and not os.path.exists(one + '/marker-session2'), perms)
+
+    # --- a child cannot reach the protocol -----------------------------------------------------------------------------------------
+    rsp, up, perms = c.turn(sid, 'run: cat; echo child-finished; echo child-stderr 1>&2', answer='once')
+    check('a command that reads stdin ends, and eats no protocol byte', stop_of(rsp) == 'end_turn' and 'child-finished' in json.dumps(up), up)
+
+    # --- cancelling ----------------------------------------------------------------------------------------------------------------
+    mark = len(c.frames)
+    rid = c.prompt_async(sid, 'slow: x')
+    f = c.wait(lambda f: f.get('method') == 'session/update' and f['params']['update']['sessionUpdate'] == 'agent_message_chunk', 15, mark)
+    check('a slow reply starts', f is not None)
+    t0 = time.time()
+    c.send({'jsonrpc': '2.0', 'method': 'session/cancel', 'params': {'sessionId': sid}})
+    r = c.wait(lambda f: f.get('id') == rid and 'method' not in f, 10)
+    check('session/cancel ends it cancelled', stop_of(r) == 'cancelled', r)
+    check('...promptly', time.time() - t0 < 3, time.time() - t0)
+    rsp, up, _ = c.turn(sid, 'hello')
+    check('and the next prompt runs as usual', 'hello from stub' in text_of(up) and stop_of(rsp) == 'end_turn', rsp)
+
+    mark = len(c.frames)
+    rid = c.prompt_async(sid, 'run: sleep 30')
+    p = c.wait(lambda f: f.get('method') == 'session/request_permission', 15, mark)
+    c.send({'jsonrpc': '2.0', 'id': p['id'], 'result': {'outcome': {'outcome': 'selected', 'optionId': 'once'}}})
+    time.sleep(0.6)
+    t0 = time.time()
+    c.send({'jsonrpc': '2.0', 'method': 'session/cancel', 'params': {'sessionId': sid}})
+    r = c.wait(lambda f: f.get('id') == rid and 'method' not in f, 15)
+    check('session/cancel stops a running command', stop_of(r) == 'cancelled', r)
+    check('...without waiting it out', time.time() - t0 < 6, time.time() - t0)
+
+    mark = len(c.frames)
+    rid = c.prompt_async(sid, 'run: touch marker-pending')
+    p = c.wait(lambda f: f.get('method') == 'session/request_permission', 15, mark)
+    c.send({'jsonrpc': '2.0', 'method': 'session/cancel', 'params': {'sessionId': sid}})
+    r = c.wait(lambda f: f.get('id') == rid and 'method' not in f, 10)
+    check('a cancel during a pending permission ends the turn, with no answer needed', stop_of(r) == 'cancelled', r)
+    c.send({'jsonrpc': '2.0', 'id': p['id'], 'result': {'outcome': {'outcome': 'selected', 'optionId': 'once'}}})
+    c.pump(0.4)
+    check('...and a late allow does nothing', not os.path.exists(one + '/marker-pending'))
+
+    # --- other requests while a turn runs ------------------------------------------------------------------------------------------
+    mark = len(c.frames)
+    rid = c.prompt_async(sid, 'slow: x')
+    c.wait(lambda f: f.get('method') == 'session/update', 15, mark)
+    c.send({'jsonrpc': '2.0', 'id': 5151, 'method': 'session/new', 'params': {'cwd': two, 'mcpServers': []}})
+    e = c.wait(lambda f: f.get('id') == 5151, 5)
+    check('a request during a turn is refused under its own id', e and e.get('error', {}).get('code') == -32603, e)
+    c.send({'jsonrpc': '2.0', 'id': 5152, 'method': 'session/prompt', 'params': {'sessionId': sid, 'prompt': [{'type': 'text', 'text': 'x'}]}})
+    e = c.wait(lambda f: f.get('id') == 5152, 5)
+    check('...a second prompt too', e and 'error' in e, e)
+    c.send({'jsonrpc': '2.0', 'method': 'session/cancel', 'params': {'sessionId': 'somebody-else'}})
+    c.pump(0.8)
+    check('a cancel for another session is not this one', not [f for f in c.frames if f.get('id') == rid], rid)
+    c.send({'jsonrpc': '2.0', 'method': 'session/cancel', 'params': {'sessionId': sid}})
+    r = c.wait(lambda f: f.get('id') == rid and 'method' not in f, 10)
+    check('...and the running prompt keeps its own id', stop_of(r) == 'cancelled', r)
+
+    # --- two sessions --------------------------------------------------------------------------------------------------------------
+    sid2 = c.new_session(two)
+    check('a second session is another id', sid2 != sid, sid2)
+    rsp, up, _ = c.turn(sid2, 'read: only-in-two.txt')
+    d = [u for u in up if u['sessionUpdate'] == 'tool_call_update']
+    check('the second session works in its own directory', d and 'the-text-of-two' in json.dumps(d[0].get('content')), d)
+    check("...without the first one's AGENTS.md", not watched('agents-note-of-one'))
+    check('...and is told its own directory', watched(two) and not watched(one))
+    check('...and its updates carry its id', all(f['params']['sessionId'] == sid2 for f in c.frames[-3:] if f.get('method') == 'session/update'))
+    rsp, up, _ = c.turn(sid, 'read: only-in-one.txt')
+    d = [u for u in up if u['sessionUpdate'] == 'tool_call_update']
+    check('the first is back in its own', d and 'the-text-of-one' in json.dumps(d[0].get('content')), d)
+
+    # --- a project's own config follows its session ------------------------------------------------------------------------------------
+    sid3 = c.new_session(LAB + '/three')
+    rsp, up, perms = c.turn(sid3, 'run: touch marker-three', answer='once')
+    check("a session's project config applies: its shell is off", perms == [] and not os.path.exists(LAB + '/three/marker-three'), (perms, up))
+    rsp, up, perms = c.turn(sid, 'run: touch marker-back', answer='once')
+    check('...and only there: another session is as it was', len(perms) == 1 and os.path.exists(one + '/marker-back'), perms)
+
+    # --- links ---------------------------------------------------------------------------------------------------------------------
+    c.next += 1
+    rid = c.next
+    c.send({'jsonrpc': '2.0', 'id': rid, 'method': 'session/prompt', 'params': {'sessionId': sid, 'prompt': [
+        {'type': 'text', 'text': 'what is in this'}, {'type': 'resource_link', 'uri': 'file://' + one + '/only-in-one.txt', 'name': 'x'}]}})
+    r = c.wait(lambda f: f.get('id') == rid, 20)
+    check('a resource_link prompt runs', stop_of(r) == 'end_turn', r)
+    c.next += 1
+    rid = c.next
+    c.send({'jsonrpc': '2.0', 'id': rid, 'method': 'session/prompt', 'params': {'sessionId': sid, 'prompt': [{'type': 'image', 'data': 'AAAA', 'mimeType': 'image/png'}]}})
+    r = c.wait(lambda f: f.get('id') == rid, 10)
+    check('an image block is refused', r and r.get('error', {}).get('code') == -32602, r)
+
+    # --- garbage -------------------------------------------------------------------------------------------------------------------
+    def ping(name):
+        r = c.request('session/load', {'sessionId': 'x', 'cwd': one, 'mcpServers': []}, secs=20)
+        check(name, r and r.get('error', {}).get('code') == -32601, r)
+    junk = [
+        ('garbage', b'not json at all\n'),
+        ('nul bytes', b'\x00\x00\x00\x00{"id":1}\x00\n'),
+        ('invalid utf-8', b'{"id":"\xff\xfe","method":"x"}\n'),
+        ('a lone brace', b'{\n'),
+        ('deep arrays', b'[' * 1000000 + b'\n'),
+        ('deep objects', b'{"a":' * 500000 + b'\n'),
+        ('an oversized line', b'x' * (6 * 1024 * 1024) + b'\n'),
+        ('an oversized string', b'{"id":9,"method":"' + b'a' * (5 * 1024 * 1024) + b'"}\n'),
+        ('many empty lines', b'\n' * 100000),
+        ('crlf', b'{"id":123,"method":"nope"}\r\n'),
+    ]
+    for name, blob in junk:
+        c.raw(blob)
+        ping('alive after ' + name)
+    check('the process survived the garbage', c.alive(), c.err[-400:])
+
+    # --- the wire, over everything above ---------------------------------------------------------------------------------------------
+    check('every line on stdout was strict JSON-RPC, in shape', c.violations == [], c.violations[:3])
+    check('stdout has no partial frame left', c.buf == b'', c.buf[:200])
+    rc = c.close()
+    check('closing stdin ends the process cleanly', rc == 0, (rc, c.err[-300:]))
+    check('nothing of the conversation went to stderr', b'hello from stub' not in c.err, c.err[-300:])
+
+    # --- the client going away -------------------------------------------------------------------------------------------------------
+    c = Client(env, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    s = c.new_session(one)
+    mark = len(c.frames)
+    rid = c.prompt_async(s, 'slow: x')
+    c.wait(lambda f: f.get('method') == 'session/update', 15, mark)
+    t0 = time.time()
+    c.p.stdin.close()
+    try:
+        c.p.wait(10)
+        ok = True
+    except subprocess.TimeoutExpired:
+        c.p.kill()
+        ok = False
+    check('stdin closing mid-turn ends the turn and the process', ok and time.time() - t0 < 5 and c.p.returncode == 0, (ok, c.p.returncode))
+
+    c = Client(env, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    s = c.new_session(one)
+    mark = len(c.frames)
+    rid = c.prompt_async(s, 'run: touch marker-gone')
+    c.wait(lambda f: f.get('method') == 'session/request_permission', 15, mark)
+    c.p.stdin.close()
+    try:
+        c.p.wait(10)
+        ok = True
+    except subprocess.TimeoutExpired:
+        c.p.kill()
+        ok = False
+    check('the client dying at a permission prompt denies', ok and not os.path.exists(one + '/marker-gone'), ok)
+
+    c = Client(env, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    s = c.new_session(one)
+    c.prompt_async(s, 'big: 2000000')
+    c.p.stdout.close()
+    try:
+        c.p.wait(15)
+        ok = True
+    except subprocess.TimeoutExpired:
+        c.p.kill()
+        ok = False
+    check('a reader that goes away is not a death by SIGPIPE', ok and c.p.returncode == 0, c.p.returncode)
+
+    # --- a launch with nothing configured -------------------------------------------------------------------------------------------
+    e2 = dict(HOME=LAB + '/launch', PATH='/usr/bin:/bin', PWD=LAB + '/launch')
+    c = Client(e2, LAB + '/launch')
+    r = c.request('initialize', {'protocolVersion': 1})
+    check('with no config it still speaks', r and r.get('result', {}).get('protocolVersion') == 1, (r, c.err[-300:]))
+    s = c.new_session(one)
+    rsp, up, _ = c.turn(s, 'hello', secs=30)
+    check('...and a turn with no gateway is an error, not silence', rsp and ('error' in rsp), rsp)
+    check('...still clean JSON-RPC', c.violations == [], c.violations[:3])
+    check('...and exits cleanly', c.close() == 0)
+
+    # --- a gateway that does not stream ---------------------------------------------------------------------------------------------
+    os.makedirs(LAB + '/home2/.thoth', exist_ok=True)
+    open(LAB + '/home2/.thoth/config.cyml', 'w').write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "stub-model"\nstream = false\ntimeout_ms = 20000\n---\n' % PORT)
+    c = Client(dict(HOME=LAB + '/home2', PATH='/usr/bin:/bin', PWD=LAB + '/launch'), LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    s = c.new_session(one)
+    rsp, up, _ = c.turn(s, 'hello')
+    check('a blocking reply arrives once', text_of(up).count('hello from stub') == 1, up)
+    check('...and ends end_turn', stop_of(rsp) == 'end_turn', rsp)
+    c.close()
+
+    if DAIMON:
+        c = Client(env, LAB + '/launch')
+        c.request('initialize', {'protocolVersion': 1})
+        s = c.new_session(one)
+        rsp, up, perms = c.turn(s, 'call: libro_verify', answer='once', secs=30)
+        calls = [u for u in up if u['sessionUpdate'] == 'tool_call']
+        check('a tool from the real daimon is a tool_call', calls and calls[0].get('name') == 'libro_verify', up)
+        check('...which t-ron or the operator gates', len(perms) <= 1, perms)
+        check('...and ends', stop_of(rsp) == 'end_turn', rsp)
+        check('...in clean JSON-RPC', c.violations == [], c.violations[:3])
+        c.close()
+
+if __name__ == '__main__':
+    sys.exit(main())

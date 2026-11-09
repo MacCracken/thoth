@@ -216,6 +216,14 @@ def main():
     jail = stage_tools()
     stores = store_homes()
     repos = repo_homes()
+    # An ACP session: its directory holds a file that the directory thoth is launched from does not, so reading it proves the cwd moved.
+    acph = home("acp", extra='\n[edit]\nenabled = true\n')
+    put(acph + "/work/only-here.txt", "THE-SESSION-DIRECTORY-FILE\n")
+    tool("acp_read", "read_file", {"path": "only-here.txt"})
+    tool("acp_make", "create_file", {"path": "acp-made.txt", "content": "MADE-WITH-PERMISSION\n"})
+    tool("acp_no", "create_file", {"path": "acp-no.txt", "content": "MADE-WITHOUT-PERMISSION\n"})
+    tool("acp_read_made", "read_file", {"path": "acp-made.txt"})
+    tool("acp_read_no", "read_file", {"path": "acp-no.txt"})
     json.dump(TOOLS, open(WORK + "/tools.json", "w"))
     r = sh("cyrius", "build", "--agnos", "hostile.cyr", WORK + "/launcher", cwd=REPO + "/tests/agnos", capture_output=True)
     if r.returncode != 0:
@@ -267,6 +275,32 @@ def main():
         if want("repo"):
             for name, h, must, not_, script in repos:
                 run(name, "repo", name, h, 0, repl=script)
+        if want("acp"):
+            sess = '"sessionId":"@SID@"'
+            def req(i, method, params):
+                return json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}, separators=(",", ":"))
+            def prompt(i, n):
+                return '{"jsonrpc":"2.0","id":%d,"method":"session/prompt","params":{%s,"prompt":[{"type":"text","text":"wire:%d"}]}}' % (i, sess, n)
+            def answer(i, opt):
+                return '{"jsonrpc":"2.0","id":%d,"result":{"outcome":{"outcome":"selected","optionId":"%s"}}}' % (i, opt)
+            END = '"stopReason":"end_turn"'
+            steps = [
+                req(1, "initialize", {"protocolVersion": 1}), '"protocolVersion":1',
+                req(2, "session/new", {"cwd": acph + "/work", "mcpServers": []}), '"sessionId":"thoth-',
+                prompt(3, idx["comments"][0]), END,
+                prompt(4, idx["acp_read"][0]), END,
+                prompt(5, idx["acp_make"][0]), "session/request_permission",
+                answer(1, "once"), END,
+                prompt(6, idx["acp_read_made"][0]), END,
+                prompt(7, idx["acp_no"][0]), "session/request_permission",
+                answer(2, "reject"), '"status":"failed"',
+                prompt(8, idx["acp_read_no"][0]), END,
+                '{"jsonrpc":"2.0","id":9,"method":"session/prompt","params":{"sessionId":"nope","prompt":[]}}', "-32002",
+                "this is not json", "-32700",
+                '{"jsonrpc":"2.0","id":10,"method":"session/load","params":{}}', "-32601",
+            ]
+            RUNS.append("\t".join(["A", "acp", "120000", acph, acph + "/proj", "/bin/thoth acp"] + steps))
+            CLASS["acp"] = ("acp", "acp")
         put("/etc/runs", "\n".join(RUNS) + "\n")
         boot = f'''
 set -u
@@ -351,6 +385,29 @@ ring3_seed_boot "{WORK}/H.img" "{WORK}/serial.log" "HOSTILE DONE" {BOOT_S} "{WOR
             flagged.append((rid, "/read a.txt did not read the project's file"))
         note = (runs[rid].get("head", "") + " | " + runs[rid]["tail"])[:150]
         say(f"  {name:13s} status {runs[rid]['st']:>4} {runs[rid]['ms']/1000:5.1f} s {verdict:14s} {note}")
+    if "acp" in CLASS and "acp" in runs:
+        say("-- acp")
+        steps = re.findall(r"STEP acp (\d+) (ok|FAIL)", text)
+        fails = [k for k, v in steps if v != "ok"]
+        if fails or len(steps) < 13: flagged.append(("acp", f"steps {len(steps)}, failed at {fails}"))
+        frames, bad = [], 0
+        for m in re.finditer(r"^FRAME acp (.*)$", text, re.M):
+            try:
+                f = json.loads(m.group(1))
+                if not isinstance(f, dict) or f.get("jsonrpc") != "2.0": bad += 1
+                frames.append(f)
+            except ValueError:
+                bad += 1
+        if bad: flagged.append(("acp", f"{bad} frames on stdout were not JSON-RPC"))
+        if "FRAGMENT acp" in text: flagged.append(("acp", "stdout ended in a partial frame"))
+        blob = json.dumps(frames)
+        if "THE-SESSION-DIRECTORY-FILE" not in blob: flagged.append(("acp", "the session's directory was not used"))
+        if "MADE-WITH-PERMISSION" not in blob: flagged.append(("acp", "an allowed create did not happen"))
+        if disk(acph + "/work/acp-made.txt") != "MADE-WITH-PERMISSION\n": flagged.append(("acp", "the allowed file is not on disk in the session's directory"))
+        if disk(acph + "/work/acp-no.txt"): flagged.append(("acp", "a rejected create was written"))
+        if disk(acph + "/proj/acp-made.txt"): flagged.append(("acp", "a create landed in the launch directory"))
+        if runs["acp"]["st"] != 0: flagged.append(("acp", f"exit status {runs['acp']['st']}"))
+        say(f"  {len(steps)} steps, {len(frames)} frames, {bad} bad, status {runs['acp']['st']}, {runs['acp']['ms']/1000:.1f} s")
     say("-- repo")
     for name, h, must, not_, script in repos:
         if name not in runs: continue
