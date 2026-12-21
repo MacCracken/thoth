@@ -29,6 +29,8 @@ var _cfg_hoosh_history = 1;  # 1 = multi-turn context (default), 0 = stateless
 var _cfg_hoosh_tools = 1;    # 1 = agentic tool-calling when daimon wired (default), 0 = off
 var _cfg_hoosh_max_iters = 0 - 1;   # agentic tool ROUNDS per turn; -1 = unset -> default (clamped in the getter)
 var _cfg_hoosh_timeout_ms = 0 - 1;  # 0.44.2: [hoosh].timeout_ms — socket read/write deadline; -1 = unset -> default
+var _cfg_hoosh_context_tokens = 0 - 1;   # 0.58.0: input tokens one request may hold; -1/absent = the model's window, at most CTX_TOKENS
+var _cfg_hoosh_carry_tokens = 0 - 1;     # 0.58.0: ...of which finished turns' tool work may start a turn with; -1/absent = a third, 0 = none is kept
 var _cfg_hoosh_compact_at = 0 - 1;  # 0.40.0 (T1-5): auto-compact once session tokens cross this; -1/absent = off
 var _cfg_redact_enabled = 1;        # 0.40.0 (T1-3): [redact].enabled — DEFAULT ON (see config_redact_enabled)
 var _cfg_guard_enabled = 1;         # 0.41.0 (T2-3): [guard].enabled — DEFAULT ON (see config_guard_enabled)
@@ -934,6 +936,19 @@ fn _cfg2_int_ceiling(l, g, key, label) {
     return lv;
 }
 
+# _cfg_hoosh_carry_load (0.58.0): the same rule for a key whose 0 means something: no work is carried. What is carried is paid for in every round.
+fn _cfg_hoosh_carry_load(l, g) {
+    var gv = _cfg_int(g, "carry_tokens");
+    if (gv < 0) { gv = 0 - 1; }
+    if (_cfg_has(l, "carry_tokens") == 0) { return gv; }
+    var lv = _cfg_int(l, "carry_tokens");
+    if (lv < 0) { return gv; }
+    var most = gv;
+    if (gv < 0) { most = CTX_TOKENS / 3; }
+    if (lv > most) { _cfg_note_suppressed("hoosh.carry_tokens (a local value may only lower it)"); return gv; }
+    return lv;
+}
+
 # _cfg_hoosh_timeout_load (0.54.3, gap-review question 4, the maintainer's ruling): the stall deadline, strictest wins. Beside
 # a repository-redirected [hoosh].url, a local `timeout_ms = 0` was a hang the TUI could not break out of, so a local value
 # may shorten the deadline and never lengthen or disable it. The base is the global's, or the compiled default when the
@@ -1487,6 +1502,8 @@ fn _cfg_known_key(sec, key) {
         if (streq(key, "max_iters") == 1) { return 1; }
         if (streq(key, "timeout_ms") == 1) { return 1; }
         if (streq(key, "compact_at") == 1) { return 1; }
+        if (streq(key, "context_tokens") == 1) { return 1; }  # 0.58.0
+        if (streq(key, "carry_tokens") == 1) { return 1; }
         if (streq(key, "parallel") == 1) { return 1; }
         if (streq(key, "reasoning") == 1) { return 1; }
         if (streq(key, "max_tokens") == 1) { return 1; }   # 0.52.7
@@ -1860,6 +1877,8 @@ fn config_load() {
     _cfg_hoosh_max_iters = _cfg2_int_capped(hoosh_l, hoosh_g, "max_iters", HOOSH_MAX_ITERS_DEFAULT, "hoosh.max_iters (a local value may only lower it)");    # -1 when absent -> default in the getter
     _cfg_hoosh_timeout_ms = _cfg_hoosh_timeout_load(hoosh_l, hoosh_g);  # 0.44.2: -1/absent -> HOOSH_TIMEOUT_MS_DEFAULT; 0.54.3: a local value may only shorten it
     _cfg_hoosh_compact_at = _cfg2_int(hoosh_l, hoosh_g, "compact_at");  # -1/absent -> off (0 from the getter)
+    _cfg_hoosh_context_tokens = _cfg2_int_capped(hoosh_l, hoosh_g, "context_tokens", CTX_TOKENS, "hoosh.context_tokens (a local value may only lower it)");
+    _cfg_hoosh_carry_tokens = _cfg_hoosh_carry_load(hoosh_l, hoosh_g);
     _cfg_hoosh_parallel = _cfg2_bool(hoosh_l, hoosh_g, "parallel", 1);  # default on
     _cfg_hoosh_spend_load(hoosh_l, hoosh_g);                      # 0.52.8 (ruling R1): reasoning + max_tokens, lower-only locally
     _cfg_hoosh_summarize = _cfg2_bool(hoosh_l, hoosh_g, "summarize", 0);   # 0.36.4: default OFF — it spends an extra call
@@ -2182,6 +2201,10 @@ fn config_hoosh_compact_at() {
     if (n <= 0) { return 0; }
     return n;
 }
+
+# config_hoosh_context_tokens / config_hoosh_carry_tokens (0.58.0): how much of the model's window thoth uses, and how much of that a turn starts with.
+fn config_hoosh_context_tokens() { return _cfg_hoosh_context_tokens; }
+fn config_hoosh_carry_tokens() { return _cfg_hoosh_carry_tokens; }
 
 # config_hoosh_reasoning_effort: the effort cstring ("low"/"medium"/"high"/"xhigh"/"max") the
 # request builders emit as reasoning_effort, or 0 when reasoning is off. 0.35.2; 0.52.7 added xhigh and max.

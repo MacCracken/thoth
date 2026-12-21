@@ -75,7 +75,7 @@ removed). Both drive the same dispatch loop. The prompt below is shown as `{(o> 
 {(o> /allow [path]       grant the agent a read root beyond the launch dir (/allow vidya for [project].vidya; bare /allow lists the roots)
 {(o> /save <file>        export the conversation transcript
 {(o> /reload             re-read .thoth/config.cyml mid-session (hot fields apply)
-{(o> /context            the context window — what this turn will carry, and what is being dropped
+{(o> /context            how much of the model's window the next request takes, the tool work it carries, and what is left out
 {(o> /compact            summarize the conversation so far to reclaim context
 {(o> /rewind [n|last]    undo the model's file writes, one or a turn at a time; a file changed since is left alone
 {(o> /fork               branch the current conversation into a new one from this point
@@ -151,6 +151,7 @@ posture, made real (see [ADR-0001](../adr/0001-os-agnostic-agnos-primary.md) and
 - `src/hoosh.cyr` — the hoosh seam client (chat completions, streaming, `/models`, the provider-health table from `GET /v1/health/providers`).
 - `src/daimon.cyr` — the daimon seam client (MCP tool list + call).
 - `src/agent.cyr` — the model-driven agentic tool-calling loop.
+- `src/context.cyr` — what a request carries of the conversation and what it leaves out: finished turns' tool work, the model's window, and the order in which old results, calls and messages make room ([ADR-0025](../adr/0025-a-turns-work-stays-in-the-conversation.md)). `agent.cyr` decides when.
 - `src/gate.cyr` — the t-ron authorization choke point (and fail-closed confirm).
 - `src/log.cyr` — structured driver-event logging (`[log]`, off by default).
 - `src/exec.cyr` — the local shell escape for `/run` (portable `process.cyr`) and the timed, captured `/bin/sh -c` behind `shell`, `[hooks]`, `[verify]` and the TUI's `/run`; its wait loop calls the surface's **wait poll** (0.52.0 — `tui_wait_poll` / the window's `_gwait_poll`), which keeps the front end alive and stops the command when the operator asks.

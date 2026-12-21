@@ -14,6 +14,7 @@ GET /v1/models (one model: stub-model) and GET /v1/health. The LAST user message
   slow: <x>      60 short content deltas 0.5 s apart (a stream to stop, or to close the window on)
   call: <tool>   one tool call of that name with no arguments, then "done" once its result comes back (the result is logged)
   round: <json>  one round of tool calls, [["edit", {"path": "a.txt", ...}], ...], then "done" once their results come back (all are logged)
+  loop: <n> <path> n rounds, each one `read_file` call on <path>, then "done": a long turn
   slowcall: <tool> the same as call:, sent after a 2 s pause (a turn to type ahead into)
   stall: <n>     one content delta, then only `: keep-alive` comments for n seconds: hoosh with a provider gone quiet
   hush: <n>      one content delta, then nothing at all for n seconds: a provider gone quiet, for a run with a real hoosh in front
@@ -25,7 +26,9 @@ GET /v1/models (one model: stub-model) and GET /v1/health. The LAST user message
   bigchunked: <n> the same, sent with Transfer-Encoding: chunked (what a real gateway does)
   bigthink: <n>  about n bytes of the same lines as reasoning_content, then content "answer after thinking"
   anything else  "hello from stub"
-Each request is logged to stdout: path, stream, message count, the chosen reply. STUB_WATCH, a comma-separated list, adds a
+Each request is logged to stdout: path, stream, message count, the chosen reply, and what a strict provider would refuse in it: `REFUSE <why>` for a call
+with no result, a result with no call, an id used twice, over 256 messages or over 1 MB (hoosh's own limits). STUB_WINDOW is a window in tokens: a request
+over it, at three bytes a token, is refused as Anthropic would, and GET /v1/models says STUB_SAYS_WINDOW, or nothing. STUB_WATCH, a comma-separated list, adds a
 `WATCH word 0|1` line for each word: whether that request carried it.
 """
 import http.server
@@ -45,14 +48,54 @@ def bigtext(n):
     return "".join(lines) + "END-OF-REPLY\n"
 
 
+LOOPS = {}
+
+
+def refuse(body, size):
+    """What a strict provider, or hoosh, would refuse this conversation for; None when nothing."""
+    msgs, owed, seen = body.get("messages", []), [], set()
+    if len(msgs) > 256:
+        return "Too many messages: %d (max 256)" % len(msgs)
+    if size > 1048576:
+        return "request body over 1 MB: %d" % size
+    window = int(os.environ.get("STUB_WINDOW", "0"))
+    if window and size // 3 > window:
+        return "prompt is too long: %d tokens > %d maximum" % (size // 3, window)
+    for m in msgs:
+        if m.get("role") == "tool":
+            if m.get("tool_call_id") not in owed:
+                return "a result with no call before it: %r" % m.get("tool_call_id")
+            owed.remove(m["tool_call_id"])
+            continue
+        if owed:
+            return "calls with no result: %r" % owed
+        for c in m.get("tool_calls") or []:
+            if c["id"] in seen:
+                return "tool_use ids must be unique: %r" % c["id"]
+            seen.add(c["id"])
+            owed.append(c["id"])
+            json.loads(c["function"]["arguments"])
+        if m.get("tool_calls") and not body.get("tools"):
+            return "calls without tools"
+        if m.get("role") != "system" and not m.get("tool_calls") and not str(m.get("content") or "").strip():
+            return "a blank message"
+    return "calls with no result: %r" % owed if owed else None
+
+
 def plan(msgs):
-    users = [m for m in msgs if m.get("role") == "user"]
+    users = [m for m in msgs if m.get("role") == "user" and not str(m.get("content")).startswith("[Earlier rounds of this turn")]
     if not users:
         return "text", None, "done"
-    tail = msgs[msgs.index(users[-1]):]
+    tail = msgs[max(k for k, m in enumerate(msgs) if m is users[-1]):]      # by identity: the same question may have been asked before
     text = users[-1].get("content") or ""
     if isinstance(text, list):
         text = " ".join(p.get("text", "") for p in text if isinstance(p, dict))
+    if "loop:" in text:
+        n, path = text.split("loop:", 1)[1].split()
+        LOOPS[text] = LOOPS.get(text, 0) + 1
+        if LOOPS[text] <= int(n):
+            return "round", None, [["read_file", {"path": path}]]
+        return "text", None, "done after %s rounds" % n
     if any(m.get("role") == "tool" for m in tail):
         for m in tail:
             if m.get("role") == "tool":
@@ -115,14 +158,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/v1/models"):
-            return self._json(200, {"object": "list", "data": [{"id": "stub-model", "object": "model", "owned_by": "stub"}]})
+            return self._json(200, {"object": "list", "data": [dict({"id": "stub-model", "object": "model", "owned_by": "stub"},
+                                                                        **({"context_window": int(os.environ["STUB_SAYS_WINDOW"])} if os.environ.get("STUB_SAYS_WINDOW") else {}))]})
         if self.path.startswith("/v1/health"):
             return self._json(200, {"providers": []})
         return self._json(404, {"error": {"message": "not in the stub"}})
 
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
-        body = json.loads(self.rfile.read(n) or b"{}")
+        raw_body = self.rfile.read(n) or b"{}"
+        body = json.loads(raw_body)
+        why = refuse(body, len(raw_body))
+        if why:
+            print("REFUSE", why, flush=True)
+            return self._json(400, {"error": {"message": why, "type": "invalid_request_error"}})
         msgs = body.get("messages", [])
         stream = bool(body.get("stream"))
         kind, reasoning, arg = plan(msgs)

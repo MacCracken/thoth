@@ -35,18 +35,16 @@ fn agent_tools_cache_reset() {
 
 # The working buffer holds THIS turn's tool-round messages (assistant-with-
 # tool_calls + tool results) as raw comma-joined JSON objects. The persisted
-# conversation (session history) supplies the user turn and prior exchanges; the
-# tool rounds are ephemeral — only the user turn and the final answer enter
-# history. Bounded; see the working-set block below for what happens at the bound.
+# conversation (session history) supplies the user turn and prior exchanges, each
+# with its own rounds since 0.58.0 (src/context.cyr): when the turn lands, these go
+# with its reply. Bounded; see the working-set block below for the bound.
 #
 # 0.44.2 raised REQ 512 KB -> 1 MB and WORK 128 KB -> 384 KB. 128 KB of tool results is one medium
 # review turn on a real project — the Node project this was measured against filled 66 KB of RAW result
 # bytes in nine rounds before escaping, and escaping JS source (quotes and newlines both double) is where
-# the rest of the headroom went. The history budget grows with it: hist_cap is REQ - WORK - TOOLS, and a
-# tenth of that is the raw-content budget, so the framer now carries ~64 KB of prior conversation instead
-# of ~35 KB. The heap is a 256 MB lazily-committed chunk, so this costs virtual address space, not RAM.
+# the rest of the headroom went. The heap is a 256 MB lazily-committed chunk, so this costs virtual address space, not RAM.
 var _agent_work = 0;
-var AGENT_WORK_CAP = 393216;
+var AGENT_WORK_CAP = 1048576;     # 0.58.0: the request's own size, so that what ends the room is the model's window and never this. 384 KB before
 var _agent_work_len = 0;
 
 # --- the working set is BOUNDED, and running out of it must not corrupt the conversation (0.44.2) -----
@@ -75,7 +73,7 @@ fn agent_work_len() { return _agent_work_len; }
 # _agent_work_room: writable bytes left OUTSIDE the tail reserve.
 fn _agent_work_room() { return (AGENT_WORK_CAP - 1 - AGENT_WORK_TAIL) - _agent_work_len; }
 
-fn _agent_work_reset() { _agent_work_len = 0; _agent_work_full = 0; return 0; }
+fn _agent_work_reset() { _agent_work_len = 0; _agent_work_full = 0; _agent_calls_left = 0; return 0; }
 fn _agent_work_putc(c) {
     if (_agent_work_len < (AGENT_WORK_CAP - 1)) { store8(_agent_work + _agent_work_len, c); _agent_work_len = _agent_work_len + 1; }
     return 0;
@@ -152,15 +150,181 @@ fn _agent_work_puts_id(id) {
 
 fn _agent_work_sep() { if (_agent_work_len > 0) { _agent_work_putc(44); } return 0; }   # comma
 
-# Append the assistant message that carries the model's tool_calls, verbatim
-# (raw_tcs is the already-valid JSON array text from the response).
+# --- room in the turn's own work (0.58.0, src/context.cyr) ---
+#
+# The buffer was full, and the turn over, once its results came to 384 KB, and a request could be more than the model holds long before. Now the first rounds
+# make room for the last. A round's results are new to the model, so nothing takes from the round in progress but its own share.
+
+var _agent_scratch = 0;
+var _agent_calls_left = 0;        # calls of this round whose result is still to come
+# _agent_work_make: room for `need` bytes, taken from the rounds before the last when `keep` is 1, and from all of them when it is 0. 1 when there is.
+fn _agent_work_make(need, keep) {
+    if (_agent_work_room() >= need) { return 1; }
+    store8(_agent_work + _agent_work_len, 0);
+    var upto = _agent_work_len;
+    if (keep == 1) { upto = ctx_round(_agent_work, _agent_work_len, 1); }
+    var want = need - _agent_work_room();
+    if (want < (AGENT_WORK_CAP / 4)) { want = AGENT_WORK_CAP / 4; }
+    _agent_work_len = ctx_clear(_agent_work, _agent_work_len, upto, want);
+    if (_agent_work_room() < need) { _agent_work_drop(need - _agent_work_room(), 0); }
+    if (_agent_work_room() < need) { return 0; }
+    return 1;
+}
+# _agent_work_drop: the turn's first rounds go, whole. Returns the bytes freed.
+fn _agent_work_drop(want, msgs) {
+    if (_agent_scratch == 0) { _agent_scratch = alloc(AGENT_WORK_CAP + CTX_LEFT_CAP + 64); }
+    if (_agent_scratch == 0) { return 0; }
+    store8(_agent_work + _agent_work_len, 0);
+    var n = ctx_drop_rounds(_agent_work, _agent_work_len, _agent_scratch, want, msgs);
+    if (n >= _agent_work_len) { return 0; }
+    memcpy(_agent_work, _agent_scratch, n + 1);
+    var freed = _agent_work_len - n;
+    _agent_work_len = n;
+    return freed;
+}
+# _agent_share: the bytes of JSON the next result may take. A round's results have to fit beside everything that cannot be cleared for them, so each of the
+# calls still to come has an equal part of what is left, and what a short one leaves goes to the rest.
+fn _agent_share() {
+    var room = ctx_bytes();
+    if (room > (AGENT_WORK_CAP - AGENT_WORK_TAIL)) { room = AGENT_WORK_CAP - AGENT_WORK_TAIL; }
+    var most = room / 2;
+    room = room - _ctx_fixed - room / 8 - (_agent_work_len - ctx_round(_agent_work, _agent_work_len, 1));
+    if (_agent_calls_left > 1) { room = room / _agent_calls_left; }
+    if (room > most) { room = most; }
+    if (room < 2048) { room = 2048; }
+    return room;
+}
+# _agent_ctx_fit: called before each request. Measures it, and when it is more than ctx_bytes() (or than CTX_MSGS_MAX messages) makes room in the order
+# context.cyr gives, down to three fifths, so the front of the request stays as it is for many rounds after. Returns the bytes freed. A child's
+# conversation is its own work and nothing else.
+fn _agent_ctx_fit(sys, mem, tools_len) {
+    var child = 0;
+    if (_sub_depth > 0) { child = 1; }
+    var from = ctx_from();
+    _ctx_fixed = tools_len + 512;
+    if (sys != 0) { _ctx_fixed = _ctx_fixed + _json_esc_len(sys, strlen(sys)); }
+    if (mem != 0) { _ctx_fixed = _ctx_fixed + _json_esc_len(mem, strlen(mem)); }
+    if (_hoosh_has_map() == 1) { var mp = project_map_current(); _ctx_fixed = _ctx_fixed + _json_esc_len(mp, strlen(mp)); }
+    if (child == 0) { if (_hoosh_has_recap(from) == 1) { var rc = session_recap(); _ctx_fixed = _ctx_fixed + _json_esc_len(rc, strlen(rc)); } }
+    store8(_agent_work + _agent_work_len, 0);
+    var have = _ctx_fixed + _agent_work_len;
+    var msgs = 4 + ctx_msgs(_agent_work, _agent_work_len);
+    if (child == 0) { have = have + ctx_history_bytes(from); msgs = msgs + ctx_history_msgs(from); }
+    var most = ctx_bytes();
+    if ((have <= most) && (msgs <= CTX_MSGS_MAX)) { return 0; }
+    var had = have;
+    var low = most * 3 / 5;
+    var results = _ctx_cleared;
+    if (have > most) {                                                          # 1: results, but not the last two rounds'
+        if (child == 0) { have = have - ctx_history_clear(from, have - low, 0); }
+        if (have > low) { have = have - _agent_work_clear(2, have - low); }
+    }
+    if ((child == 0) && ((have > most) || (msgs > CTX_MSGS_MAX))) {             # 2: finished turns' calls
+        var over = 0;
+        if (msgs > CTX_MSGS_MAX) { over = msgs - CTX_MSGS_LOW; }
+        var by = 0;
+        if (have > most) { by = have - low; }
+        have = have - ctx_history_drop(from, by, over);
+        msgs = msgs - _ctx_dropped_msgs;
+    }
+    if (have > most) { have = have - _agent_work_clear(1, have - low); }        # the round before the last
+    if ((have > most) && (child == 0)) { have = have - ctx_history_evict(have - low); }          # 3: old messages
+    if ((have > most) || (msgs > CTX_MSGS_MAX)) {                               # 4: this turn's first rounds
+        var o4 = 0;
+        if (msgs > CTX_MSGS_MAX) { o4 = msgs - CTX_MSGS_LOW; }
+        var b4 = 0;
+        if (have > most) { b4 = have - low; }
+        have = have - _agent_work_drop(b4, o4);
+    }
+    # and when the newest results are themselves too much: thoth had the window wrong, and has just been told. The model asks for them again, and their share is by
+    # what is known now.
+    if (have > most) { have = have - _agent_work_clear(0, have - most); }
+    results = _ctx_cleared - results;
+    log_begin("context_fit"); log_kv_int("had", had); log_kv_int("now", have); log_kv_int("most", most); log_kv_int("results", results);
+    log_kv_int("from", ctx_from()); log_kv_int("msgs", msgs); log_commit(SK_INFO);
+    if (had > have) {
+        ui_emit(ROLE_FAINT, "  [made room: about "); ofmt_int((ctx_as_tokens(had) + 500) / 1000); ui_emit(ROLE_FAINT, "K tokens down to ");
+        ofmt_int((ctx_as_tokens(have) + 500) / 1000); ui_emit(ROLE_FAINT, "K, the oldest tool work first]"); oprintln("");
+    }
+    return had - have;
+}
+fn _agent_work_clear(back, want) {
+    var n = _agent_work_len;
+    var upto = n;
+    if (back > 0) { upto = ctx_round(_agent_work, n, back); }
+    _agent_work_len = ctx_clear(_agent_work, n, upto, want);
+    return n - _agent_work_len;
+}
+# _agent_ctx_refused: the round was refused. When that was for its length, what thoth took for the model's window was wrong: the limit becomes less than what was
+# sent, and 1 says the round is worth asking again.
+fn _agent_ctx_refused() {
+    var sent = _ctx_sent;
+    if ((agent_err_seen() == 0) || (sent <= CTX_BODY_MIN)) { return 0; }
+    if (ctx_too_long(agent_err_code(), agent_err_msg()) == 0) { return 0; }
+    _ctx_learned = sent * 2 / 3;
+    ui_emit(ROLE_FAINT, "  [longer than this model takes: leaving older work out and asking again]"); oprintln("");
+    log_begin("context_refused"); log_kv_int("sent", sent); log_kv_int("limit", _ctx_learned); log_commit(SK_WARN);
+    return 1;
+}
+# _agent_round_close: every call of the round gets a result. An Esc between two calls leaves the rest unanswered, and a provider refuses a conversation that
+# holds a call with no result, now that it is sent again.
+fn _agent_round_close() {
+    store8(_agent_work + _agent_work_len, 0);
+    var at = ctx_round(_agent_work, _agent_work_len, 1);
+    var n = _agent_work_len;
+    var q = _cw_calls(_agent_work, n, at);
+    while (q != 0) {
+        q = _cw_call(_agent_work, n, q);
+        if (_cw_bad == 0) {
+            var is = _cw_is;
+            var idn = _cw_ie - _cw_is;
+            var have = 0;
+            var i = _cw_obj(_agent_work, n, at) + 1;
+            while ((i < n) && (have == 0)) {
+                if (_cw_result(_agent_work, n, i) == 1) { if ((_cw_ie - _cw_is) == idn) { if (memeq(_agent_work + _cw_is, _agent_work + is, idn) == 1) { have = 1; } } }
+                i = _cw_obj(_agent_work, n, i);
+                if (i == 0) { i = n; } else { i = i + 1; }
+            }
+            if (have == 0) {
+                _agent_work_sep();
+                _agent_work_puts(CW_TOOL);
+                var k = 0;
+                while (k < idn) { _agent_work_putc(load8(_agent_work + is + k)); k = k + 1; }
+                _agent_work_puts("\",\"content\":\"(not run: the turn was stopped first)\"}");
+            }
+        }
+    }
+    store8(_agent_work + _agent_work_len, 0);
+    return 0;
+}
+# _agent_keep_work: the turn's rounds go onto the reply that was just stored. Nothing when [hoosh].carry_tokens is 0.
+fn _agent_keep_work() {
+    if ((_agent_work_len == 0) || (config_hoosh_carry_tokens() == 0) || (config_hoosh_history() == 0)) { return 0; }
+    _agent_round_close();
+    return session_history_work_last_set(_agent_work, _agent_work_len);
+}
+
+# Append the assistant message that carries the model's tool_calls: the words it said beside them (0.58.0: they were left out, and it reads what it said it
+# would do), and the calls verbatim (raw_tcs is the already-valid JSON array text from the response).
 # Returns 1 when the echo was written, 0 when there was no room — a REFUSAL, not a truncation: the caller
 # must end the turn rather than send an assistant message whose tool_calls array stops mid-array.
 fn _agent_add_assistant(raw_tcs) {
     var need = strlen(raw_tcs) + 64;
-    if (_agent_work_room() < need) { _agent_work_full = 1; return 0; }
+    var said = 0;
+    if ((_hoosh_acc != 0) && (_hoosh_acc_len > 0)) {
+        var k = 0;
+        while (k < _hoosh_acc_len) { if ((load8(_hoosh_acc + k) & 255) > 32) { said = 1; k = _hoosh_acc_len; } k = k + 1; }   # a provider refuses a blank one
+    }
+    if (said == 1) { need = need + _json_esc_len(_hoosh_acc, _hoosh_acc_len) + 32; }
+    if (_agent_work_make(need, 0) == 0) { _agent_work_full = 1; return 0; }
     _agent_work_sep();
-    _agent_work_puts("{\"role\":\"assistant\",\"content\":null,\"tool_calls\":");
+    _agent_work_puts("{\"role\":\"assistant\",\"content\":");
+    if (said == 1) {
+        _agent_work_puts("\"");
+        _agent_work_len = _json_escape_n_into_cap(_agent_work, _agent_work_len, AGENT_WORK_CAP, _hoosh_acc, _hoosh_acc_len);
+        _agent_work_puts("\"");
+    } else { _agent_work_puts("null"); }
+    _agent_work_puts(",\"tool_calls\":");
     _agent_work_puts(raw_tcs);
     _agent_work_puts("}");
     return 1;
@@ -231,6 +395,15 @@ fn _agent_redact_shown(res) {
     return _agent_scanned;
 }
 fn _agent_add_result(id, text) {
+    # 0.58.0: a result's size is settled before it is written. One longer than its share comes back as its two ends, and the rounds before this one make room.
+    var share = _agent_share();
+    if (_agent_calls_left > 0) { _agent_calls_left = _agent_calls_left - 1; }
+    if (text != 0) {
+        if (text != _agent_scanned) { text = redact_tool_result(text); }
+        _agent_scanned = 0;
+        text = guard_wrap_untrusted(ctx_cut(text, share), "a tool result");
+        _agent_work_make(_json_esc_len(text, strlen(text)) + 256, 1);
+    }
     if (_agent_work_room() < 256) {
         _agent_work_full = 1;
         _agent_work_sep();
@@ -260,12 +433,8 @@ fn _agent_add_result(id, text) {
     # and the guard's envelope text must not itself be scanned for secrets.
     # 0.53.3 (M-6): "harmless" was not cheap: the second scan doubled every result's cost. A result the display just scanned is not
     # scanned again, by exact pointer, for this call only; anything else is. Nothing between the two writes a result buffer.
-    if (text != 0) {
-        var clean = text;
-        if (text != _agent_scanned) { clean = redact_tool_result(text); }
-        _agent_work_puts_esc(guard_wrap_untrusted(clean, "a tool result"));
-    }
-    _agent_scanned = 0;
+    # 0.58.0: both are done at the top, before the size is settled.
+    if (text != 0) { _agent_work_puts_esc(text); }
     _agent_work_puts("\"}");
     return 0;
 }
@@ -632,11 +801,9 @@ fn agent_build_request(dst, model, system, mem, tools_buf, tools_len, stream) {
         wrote = 1;
     }
     var total = session_history_len();
-    # Budget history against the room left AFTER this turn's working tool-rounds
-    # (_agent_work) and the advertised tools, so history + work + tools cannot
-    # collectively approach the cap. _hoosh_history_start takes an eighth of its arg
-    # as the raw-content budget (leaving headroom for ~6x JSON escaping).
-    var start = _hoosh_history_start(agent_hist_cap());
+    # 0.58.0: _agent_ctx_fit measured the whole request before this, so what is stored is what is sent. It was an eighth of the buffer, by a guess at how
+    # much escaping takes, so a model with a million tokens was given 76 KB of its conversation.
+    var start = ctx_from();
     # 0.36.4: the overflow recap for the messages below `start` this budget can no longer fit (see hoosh.cyr).
     off = _hoosh_emit_recap(dst, off, cap, start, wrote);
     if (_hoosh_has_recap(start) == 1) { wrote = 1; }
@@ -645,6 +812,11 @@ fn agent_build_request(dst, model, system, mem, tools_buf, tools_len, stream) {
     var i = start;
     while (i < total) {
         if (wrote == 1) { off = _append_cstr_cap(dst, off, cap, ","); }
+        # 0.58.0: the rounds that led to a reply go before it, byte for byte as the turn sent them. Not without tools: a provider refuses calls to none.
+        if ((session_history_work_len(i) > 0) && (tools_len > 0)) {
+            off = _agent_copy(dst, off, session_history_work(i), session_history_work_len(i), cap);
+            off = _append_cstr_cap(dst, off, cap, ",");
+        }
         off = _hoosh_emit_msg_cap(dst, off, cap, session_history_role(i), session_history_content(i));
         wrote = 1;
         i = i + 1;
@@ -838,7 +1010,7 @@ var AG_REF_JSON = 3;         # not one JSON object
 var AG_REF_ROOM = 4;         # the round's array has no room for them
 var _ag_max = 0;            # highest index+1 observed this round
 var _agent_arr_buf = 0;     # reconstructed tool_calls array text
-var AGENT_ARR_CAP = 393216;      # 0.53.3: AGENT_WORK_CAP, where the array goes next. 131,072 cut ten ordinary 15 KB calls into invalid JSON
+var AGENT_ARR_CAP = 393216;      # 0.53.3: more than any one round is worth. 131,072 cut ten ordinary 15 KB calls into invalid JSON
 
 fn _ag_alloc() {
     if (_ag_ids == 0) {
@@ -953,6 +1125,38 @@ fn _ag_synth_id(i) {
     return 0;
 }
 
+# _ag_id_fresh (0.58.0): slot `i`'s id, made different when the conversation has it already. A gateway that numbers its calls from 0 in every round, and thoth's
+# own minted ids, gave two calls one id, and a provider that checks refuses the conversation. The provider's id stays when it is new.
+fn _ag_id_used(id, i) {
+    var k = 0;
+    while (k < i) { if (load8(_ag_seen + k) == 1) { if (streq(_ag_ids + k * AG_ID_CAP, id) == 1) { return 1; } } k = k + 1; }
+    var pat[128];
+    var o = _append_cstr_cap(&pat, 0, 127, "{\"id\":\"");
+    o = _json_escape_into_cap(&pat, o, 126, id);
+    o = _append_cstr_cap(&pat, o, 127, "\"");
+    if (_agent_work_len > 0) { if (_cw_find(_agent_work, _agent_work_len, &pat, o) >= 0) { return 1; } }
+    if (_sub_depth > 0) { return 0; }
+    var m = ctx_from();
+    while (m < session_history_len()) {
+        if (session_history_work_len(m) > 0) { if (_cw_find(session_history_work(m), session_history_work_len(m), &pat, o) >= 0) { return 1; } }
+        m = m + 1;
+    }
+    return 0;
+}
+fn _ag_id_fresh(i) {
+    var b = _ag_ids + i * AG_ID_CAP;
+    var n = strlen(b);
+    if (n > (AG_ID_CAP - 12)) { n = AG_ID_CAP - 12; }
+    var k = 1;
+    while ((_ag_id_used(b, i) == 1) && (k < 100000)) {
+        k = k + 1;
+        var o = _append_cstr_cap(b, n, AG_ID_CAP, "_");
+        o = _append_int_cap(b, o, AG_ID_CAP, k);
+        store8(b + o, 0);
+    }
+    return 0;
+}
+
 # _ag_dropped: how many slots _ag_build_array refused to emit this round (name never arrived).
 # Read by the caller so the operator is TOLD rather than left with a round that quietly shrank.
 var _ag_dropped = 0;
@@ -998,24 +1202,6 @@ fn ag_oversize() { return _ag_oversize; }
 # re-issues it next round), and a slot with a name but no id gets a locally-minted one. The count of
 # drops is kept for the caller to announce — silently returning fewer calls than the model asked for
 # is the failure mode this whole comment exists to prevent.
-# _ag_esc_len: the bytes `s` takes JSON-escaped.
-fn _ag_esc_len(s) {
-    var n = 0;
-    var i = 0;
-    var sn = strlen(s);
-    while (i < sn) {
-        var c = load8(s + i) & 255;
-        if ((c == 34) || (c == 92) || (c == 10) || (c == 13) || (c == 9)) { n = n + 2; i = i + 1; }
-        elif (c < 32) { n = n + 6; i = i + 1; }
-        elif (c >= 128) {
-            var sl = _json_utf8_len(s, i, sn);
-            if (sl == 0) { n = n + 6; i = i + 1; }    # \ufffd
-            else { n = n + sl; i = i + sl; }
-        }
-        else { n = n + 1; i = i + 1; }
-    }
-    return n;
-}
 # _ag_args_ready (0.56.2): slot `i`'s arguments made fit to send back, or why they cannot be: 0, or an AG_REF_*.
 #
 # What a reply cut at the output ceiling leaves is `{"path":"a.txt","content":"half a fi`. It went back in the next request as it
@@ -1100,12 +1286,13 @@ fn _ag_build_array(dst) {
             else {
                 var why = _ag_args_ready(i);
                 if (why == 0) {
-                    if ((off + _ag_esc_len(_ag_args + (i * AG_ARGS_CAP)) + AG_ELEM_MIN * (_ag_max - i)) >= cap) { why = AG_REF_ROOM; _ag_arr_over = _ag_arr_over + 1; }
+                    if ((off + _json_esc_len(_ag_args + (i * AG_ARGS_CAP), strlen(_ag_args + (i * AG_ARGS_CAP))) + AG_ELEM_MIN * (_ag_max - i)) >= cap) { why = AG_REF_ROOM; _ag_arr_over = _ag_arr_over + 1; }
                 }
                 store8(_ag_refused + out_i, why);
                 if (why != 0) { _ag_refused_n = _ag_refused_n + 1; }
                 out_i = out_i + 1;
                 if (load8(_ag_ids + (i * AG_ID_CAP)) == 0) { _ag_synth_id(i); }
+                _ag_id_fresh(i);
                 if (wrote == 1) { off = _append_cstr_cap(dst, off, cap, ","); }
                 off = _append_cstr_cap(dst, off, cap, "{\"id\":\"");
                 off = _json_escape_into_cap(dst, off, cap, _ag_ids + (i * AG_ID_CAP));
@@ -1680,6 +1867,7 @@ fn _agent_spin_ntools(n) {
 }
 
 fn _agent_run_calls(tcs, nc) {
+    _agent_calls_left = nc;
     # 0.20.0 CRASH GUARD: the parallel executor's first act is _daimon_call_endpoint(), which strlen()s
     # config_daimon_url() — NULL when daimon is absent (shell-standalone mode) -> a null-page deref. Force
     # serial when the seam is absent (there is nothing to fan out to anyway; the local shell/memory tools run
@@ -1783,7 +1971,9 @@ fn _agent_run_calls_serial(tcs, nc) {
             # thoth-native project tool (0.23.0, ADR-0015): read a file, JAILED to the launch cwd.
             # No t-ron gate — the jail (no absolute / no '..') is the safety boundary. LOCAL, not daimon.
             rl_kind = RL_ALLOWED;
+            _project_read_most = _agent_share() * 4 / 5;       # 0.58.0: a smaller part, with where to read on, and not one cut in two afterwards
             res = read_file_tool(gp);
+            _project_read_most = 0;
             rl_ok = project_last_ok();
             ui_emit(ROLE_FAINT, "  result: "); emit(ui_sgr(ROLE_FAINT)); ofmt_int(strlen(res)); emit(ui_reset()); ui_emit(ROLE_FAINT, " bytes"); oprintln("");
         }
@@ -2120,6 +2310,7 @@ fn _agent_sse_cb(ctx, ev) {
 # _agent_iter_block: one non-streaming iteration (a full POST, parsed whole).
 fn _agent_iter_block(model, sys, mem, tools_buf, tools_len) {
     var len = agent_build_request(_agent_req, model, sys, mem, tools_buf, tools_len, 0);
+    _ctx_sent = len;
     var h = sandhi_headers_new();
     sandhi_headers_set(h, "Content-Type", "application/json");
     var auth = _hoosh_auth_header();
@@ -2156,6 +2347,8 @@ fn _agent_iter_block(model, sys, mem, tools_buf, tools_len) {
         if (content != 0) { _hoosh_print_reply(content); _hoosh_acc_append(str_data(content), str_len(content)); }   # 0.15.1: fenced-code highlighting
         _agent_round_kind = 0;
     } else {
+        var said = hoosh_extract_content(body, blen);         # 0.58.0: words beside the calls, which the streaming path shows and keeps
+        if (said != 0) { if (str_len(said) > 0) { _hoosh_print_reply(said); _hoosh_acc_append(str_data(said), str_len(said)); } }
         # 0.44.3: normalise through the shared builder first (see _agent_normalize_block). Falls back to
         # the provider's own array only when normalisation kept nothing, which keeps the previous
         # behaviour for the degenerate case rather than silently emptying a round.
@@ -2173,6 +2366,7 @@ fn _agent_iter_block(model, sys, mem, tools_buf, tools_len) {
 fn _agent_iter_stream(model, sys, mem, tools_buf, tools_len) {
     _ag_reset();
     var len = agent_build_request(_agent_req, model, sys, mem, tools_buf, tools_len, 1);
+    _ctx_sent = len;
     var h = sandhi_headers_new();
     sandhi_headers_set(h, "Content-Type", "application/json");
     sandhi_headers_set(h, "Accept", "text/event-stream");
@@ -2332,6 +2526,7 @@ fn _agent_land_unfinished(why) {
     if (o > (cap - 1)) { o = cap - 1; }
     store8(b + o, 0);
     session_history_append("assistant", b, o);
+    _agent_keep_work();
     session_unfinished_mark(turn);
     citations_attach_to_last();
     roundlog_attach_calls_to_last(turn);
@@ -2406,6 +2601,7 @@ fn _agent_finish_interrupted(iter) {
 # transport failure, the HTTP status on a non-2xx. A failure before any tool ran rolls the user turn
 # back out of history; after one, the turn stays with what it did (_agent_land_unfinished, 0.56.2). 0.34.1: Esc cancels mid-round (during
 # tool execution / between rounds), not just streaming. I/O — the orchestrator.
+var CTX_ASK_FROM = 24576;         # bytes to send before the window is asked for with no tool called: 8K tokens
 fn agent_turn(prompt) {
     intr_reset();      # 0.17.4: clear any stale Esc-interrupt flag at the start of the turn; 0.54.0: before recall and the tool fetch, whose waits a stop can leave now
     var model = _hoosh_model();
@@ -2467,8 +2663,12 @@ fn agent_turn(prompt) {
     # 0.36.4: recap the history this turn's builds will skip. AFTER the user append (the skip boundary must include
     # this prompt, or `covers` would never match the framer's `start` and the recap would silently never inject) and
     # ONCE per turn, before the loop — the rounds re-frame the same history, and this must never land mid-round.
-    hoosh_recap_ensure(agent_hist_cap());
+    # 0.58.0: before it, what the turn starts with. The window is asked for once a model, and only when there is enough to send for it to matter.
     _agent_work_reset();
+    if ((tools_len + ctx_history_bytes(ctx_from())) > CTX_ASK_FROM) { ctx_window_ask(); }
+    ctx_carry();
+    _agent_ctx_fit(sys, mem, tools_len);
+    hoosh_recap_to(ctx_from());
     ask_turn_reset();  # 0.44.0 (T4-1): a fresh question budget per turn (session totals survive; /reset clears them)
     subagent_turn_reset();  # 0.44.1: clear the same-task delegation guard — repeating a task in a LATER turn is a
     # new request, not a loop (see src/subagent.cyr)
@@ -2480,6 +2680,7 @@ fn agent_turn(prompt) {
     var iter = 0;
     var done = 0;
     var round_no = 0;
+    var too_long = 0;                              # 0.58.0: rounds asked again because the request was longer than the model takes
     var budget_stop = 0;                           # 0.44.3: the turn ended on a [budget] ceiling, not on max_iters
     var max_iters = config_hoosh_max_iters();      # 0.40.0 (T1-2): configurable, read per turn so /reload lands
     # 0.44.2: the SESSION LOG's opening record for this turn. `--logs` exists so a run that never reaches
@@ -2507,6 +2708,7 @@ fn agent_turn(prompt) {
         if (want_stream == 1) { log_kv_str("mode", "stream"); } else { log_kv_str("mode", "block"); }
         log_commit(SK_DEBUG);
         # 0.54.0: a stop in recall, the tool fetch or the recap left its wait with nothing else to end. No round follows it.
+        _agent_ctx_fit(sys, mem, tools_len);          # 0.58.0: the rounds so far may have brought the request to what the model holds
         if (intr_pending() == 1) { _agent_round_kind = 4; }
         elif (want_stream == 1) { _agent_iter_stream(model, sys, mem, _agent_tools_buf, tools_len); }
         else { _agent_iter_block(model, sys, mem, _agent_tools_buf, tools_len); }
@@ -2515,7 +2717,13 @@ fn agent_turn(prompt) {
         # the k==1/else block below, or it would double-append / double-pop history.)
         var k = _agent_round_kind;
         _agent_round_health(k);
-        if (k == 2) {
+        # 0.58.0: refused for its length. Twice, each time a third smaller, and then the refusal stands.
+        if ((k == 3) || (_agent_empty_stream == 1)) {
+            if (too_long < 2) { if (_agent_ctx_refused() == 1) { too_long = too_long + 1; k = 5; } }
+        }
+        _ctx_sent = 0;                                  # an answer without usage measures nothing
+        if (k == 5) { iter = iter - 1; }
+        elif (k == 2) {
             if (hoosh_stream_was_cut() == 1) { _agent_land_unfinished("the gateway closed the stream part way"); }
             elif (net_stalled() == 1) { _agent_land_unfinished("the provider went quiet"); }
             else { _agent_land_unfinished("the gateway stopped answering"); }
@@ -2546,6 +2754,7 @@ fn agent_turn(prompt) {
                 if (hoosh_finish() == HOOSH_FIN_LENGTH) { hoosh_finish_note(); }
                 round_no = round_no + 1;
                 roundlog_open(session_turns(), round_no);
+                ctx_window_ask();                 # 0.58.0: before the first result, whose size depends on it. Once a model, and never for a turn that calls no tool
                 # 0.34.1: cancel mid-round. Arm the Esc-poll around the (possibly long) tool phase so a keystroke during
                 # tool execution is caught between calls (_agent_run_calls_serial polls intr_check; the confirm's cooked
                 # read is bracketed by intr_suspend/resume in the TUI confirm hooks). TUI-only (intr_arm no-ops off
@@ -2559,7 +2768,7 @@ fn agent_turn(prompt) {
             }
         } else {
             if (_hoosh_acc_len > 0) {
-                session_history_append("assistant", _hoosh_acc, _hoosh_acc_len); citations_attach_to_last(); roundlog_attach_calls_to_last(session_turns()); reasonlog_record(session_turns(), hoosh_last_reason(), hoosh_last_reason_len()); sess_persist_save(); grounding_emit(); hoosh_finish_note();   # 0.32.4: grounding line (silent if no recall); 0.33.4: persist cited sources; 0.33.5: persist tool calls; 0.35.3: persist this turn's reasoning for the landed fold; 0.52.7: a reply cut short / refused says so
+                session_history_append("assistant", _hoosh_acc, _hoosh_acc_len); _agent_keep_work(); citations_attach_to_last(); roundlog_attach_calls_to_last(session_turns()); reasonlog_record(session_turns(), hoosh_last_reason(), hoosh_last_reason_len()); sess_persist_save(); grounding_emit(); hoosh_finish_note();   # 0.32.4: grounding line (silent if no recall); 0.33.4: persist cited sources; 0.33.5: persist tool calls; 0.35.3: persist this turn's reasoning for the landed fold; 0.52.7: a reply cut short / refused says so
                 log_begin("agent_turn"); log_kv_int("iters", iter + 1); log_kv_str("result", "ok"); log_commit(SK_INFO);
                 log_text("reply", "text", _hoosh_acc, _hoosh_acc_len);   # 0.44.2: the answer itself, so the log is a transcript and not just a trace
             }

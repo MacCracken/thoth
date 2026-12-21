@@ -2350,10 +2350,25 @@ fn cmd_context() {
         ui_emit(ROLE_MUTED, " ("); ofmt_int(evicted); ui_emit(ROLE_MUTED, " oldest not sent, "); ofmt_int(n - evicted); ui_emit(ROLE_MUTED, " in the request)");
     } else { ui_emit(ROLE_MUTED, " (all sent)"); }
     oprintln("");
-    ui_label("  history : "); ofmt_int(hoosh_ctx_kib()); emit(" KiB of "); ofmt_int(hoosh_ctx_budget_kib()); emit(" KiB sent at most");
+    ui_label("  request : "); emit("about "); ofmt_int(hoosh_ctx_k()); emit("K tokens of "); ofmt_int(hoosh_ctx_budget_k()); emit("K");
     if (budget > 0) { emit(" ("); ofmt_int((bytes * 100) / budget); emit("%)"); }
-    if (bytes > budget) { ui_emit(ROLE_RED, "  OVER — oldest turns are being dropped"); }
+    if (config_hoosh_tools() == 1) {
+        if (ctx_window() > 0) { ui_emit(ROLE_MUTED, " — the model holds "); ofmt_int(ctx_window() / 1000); ui_emit(ROLE_MUTED, "K"); }
+        elif (config_hoosh_context_tokens() <= 0) { ui_emit(ROLE_MUTED, " — the model's window is not known"); }
+    }
+    if (bytes > budget) { ui_emit(ROLE_RED, "  OVER — the oldest is left out"); }
     oprintln("");
+    if (config_hoosh_tools() == 1) {                          # 0.58.0
+        ui_label("  tools   : ");
+        if (config_hoosh_carry_tokens() == 0) { ui_emit(ROLE_MUTED, "a turn's tool work ends with it ([hoosh].carry_tokens = 0)"); }
+        else {
+            var wt = 0; var wi = evicted;
+            while (wi < n) { if (session_history_work_len(wi) > 0) { wt = wt + 1; } wi = wi + 1; }
+            emit("about "); ofmt_int((ctx_as_tokens(ctx_work_total(evicted)) + 500) / 1000); emit("K tokens of tool work kept from "); ofmt_int(wt); emit(" turn(s)");
+            if (_ctx_cleared > 0) { emit(", "); ofmt_int(_ctx_cleared); emit(" older result(s) cleared"); }
+        }
+        oprintln("");
+    }
     ui_label("  recap   : ");
     var covers = session_recap_covers();
     if (covers > 0) { emit("covers the oldest "); ofmt_int(covers); emit(" message(s)"); }
@@ -2361,7 +2376,7 @@ fn cmd_context() {
     else { ui_emit(ROLE_MUTED, "none — dropped turns are silently lost; /compact, or set [hoosh].summarize"); }
     oprintln("");
     if (hoosh_compact_floor() > 0) {
-        ui_label("  compact : "); emit("floor at "); ofmt_int(hoosh_compact_floor()); oprintln(" (forced by /compact or [hoosh].compact_at)");
+        ui_label("  compact : "); emit("floor at "); ofmt_int(hoosh_compact_floor()); oprintln(" (by /compact, [hoosh].compact_at, or for room)");
     }
     ui_label("  tokens  : "); ofmt_int(session_tokens()); emit(" this session");
     if (config_hoosh_compact_at() > 0) {

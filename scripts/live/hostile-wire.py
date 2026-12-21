@@ -116,6 +116,12 @@ RAW['gzip']=b'HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n
 def blockwrap(b): return wrap(b,b'application/json')
 B={}
 def badd(n,o): B[n]=o if isinstance(o,bytes) else J(o)
+def since(j):
+    """The messages after the operator's last one. Finished turns' tool results are in a request too (thoth 0.58.0), and say nothing about this turn."""
+    ms=j.get('messages',[]); at=0
+    for k,m in enumerate(ms):
+        if m.get('role')=='user' and not str(m.get('content')).startswith('[Earlier rounds of this turn'): at=k
+    return ms[at:]
 M=lambda **k: {"choices":[{"message":dict({"role":"assistant"},**k),"finish_reason":"stop"}]}
 BTC=lambda *t: M(content=None,tool_calls=list(t))
 c=lambda i,n='read_file',a='{"path":"a.txt"}': {"id":i,"type":"function","function":{"name":n,"arguments":a}}
@@ -183,11 +189,11 @@ def one(c):
             idx=int(k.group(1)); nm,cm,cc,_=ALL[idx]
             print('REQ',idx,nm,'ok' if ok else 'BADREQ',len(body),flush=True)
             if not ok: print('BADBODY',idx,body[-120:],flush=True)
-            for tm in j.get('messages',[]):
+            for tm in since(j):
                 if tm.get('role')=='tool': print('RESULT',idx,nm,json.dumps(tm.get('content'))[:400],flush=True)
             if cm=='x': return cc(c)
             if cm=='tool':
-                if any(m.get('role')=='tool' for m in j.get('messages',[])):
+                if any(m.get('role')=='tool' for m in since(j)):
                     c.sendall(wrap(sse([D(content="final")]))); return
                 c.sendall(wrap(sse([TC(index=0,id='call_1',function=FN(cc[0],cc[1]))]))); return
         if tool_dump and ok and any(m.get('role')=='tool' for m in j.get('messages',[])):
@@ -196,7 +202,7 @@ def one(c):
                 if m.get('tool_calls'): ids+= [t.get('id') for t in m['tool_calls']]
                 if m.get('role')=='tool': res.append(m.get('tool_call_id'))
             print('PAIR',cur_name,'echo',len(ids),[(i or '')[:24] for i in ids][:6],'results',len(res),[(r or '')[:24] for r in res][:6],'lens',[len(i or '') for i in ids][:3],[len(r or '') for r in res][:3],flush=True)
-        tool=any(m.get('role')=='tool' for m in j.get('messages',[]))
+        tool=any(m.get('role')=='tool' for m in since(j))
         if tool:
             r=(wrap(sse([D(content="final")])) if cm!='block' else blockwrap(J(M(content="final"))))
         elif cm=='raw': r=cc

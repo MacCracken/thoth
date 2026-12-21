@@ -4,6 +4,55 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-21
+
+**A turn's work stays.** After "fix the first bug", "now the second one" reached a model that had seen neither file: only your words and its last reply were kept. The calls it made and what they returned now stay with the reply and are sent again, and thoth knows how much its model can hold.
+
+**What changes for you:**
+
+- **The next turn knows what the last one read and did,** after a restart too, and after `/model`: Claude answers from a file GPT read, and the other way round.
+- **A long turn no longer ends when its results fill the room.** It stopped at 384 KB. The oldest results now make way, each leaving a line that says so, and the model reads again what it still needs. A turn can take as many rounds as `[hoosh].max_iters` allows.
+- **thoth fits a request to the model's window,** which it asks hoosh for. A 32K local model was sent more than it holds, and a 1M model got 76 KB of its conversation. Of a larger window 128K tokens are used, because every round pays for all of it: `[hoosh].context_tokens` changes that.
+- **A request refused as too long is made shorter and asked again,** whatever thoth took the window for.
+- **`/context` and the status bar count tokens of the whole request,** against what this model may be sent. They counted KiB of its text.
+- **The model reads what it said beside its calls.** "I'll check the tests first" was dropped the moment it called one.
+
+### Added
+
+- `[hoosh].context_tokens`: how much of the window one request may use.
+- `[hoosh].carry_tokens`: how much finished work a turn starts with. A third of the room by default. `0` keeps none, as before.
+
+### Fixed
+
+- **Two calls could have one id,** when a gateway counts from 0 in every round or sends none. A provider that checks refuses the whole conversation.
+- **A turn of more than 256 messages** was refused by hoosh, which takes no more. That was about 85 rounds of two calls.
+- **A round's results share the room.** Ten large files read at once no longer end the turn: each result has a fair part, a file says where to read on, and anything else keeps its two ends.
+- **Without streaming, words beside a tool call are shown.** They were discarded.
+- **A recap covers what a turn called,** and not only what it said.
+
+### Changed
+
+- `[session].file` holds the results of your tools as well, so parts of the files the model read, after `[redact]`. They are read back only if they are whole and in thoth's own form.
+- `scripts/live/stubhoosh.py` refuses what a strict provider would (a call with no result, an id used twice, too many messages, a window), and has `loop:`. `real-providers.py` has three scenarios: a follow-up, a switch of model, and a turn longer than its window.
+
+### Known
+
+- **A job that needs more at once than the model holds** depends on the model noting what it finds as it goes. In a test built to force that, Claude Haiku 5.5 read again both times, and GPT-5.4-mini gave a partial answer, and said so, in 1 run of 4.
+- **What is kept is paid for in every round** until hoosh caches prompts, the next step on the roadmap. In a session of three turns that came out even: 7 % fewer tokens than 0.57.0 on one model and 14 % more on another, with half the tool calls. `carry_tokens` is the dial.
+- **Old messages that are left out leave no trace** unless `[hoosh].summarize` is on. Results and calls go long before they do.
+- **hoosh takes 1 MB a request,** so about 300K tokens is the most any model can be sent.
+
+### Verified
+
+- 990 (gui) + 2761 (core) + 2537 (agent) + 1060 (tui) + 190 (render) = 7,538 assertions, 0 failures, on Linux with stdin closed and held open, under `qemu-aarch64` and on a Raspberry Pi. macOS passes natively (7,479).
+- **On real models** (Claude Haiku 5.5 and 4.5, GPT-5.4-mini, 4.1-mini and 4o-mini, through hoosh 2.12.5): a follow-up without a second reading, a file handed from one provider's model to the other's, a turn longer than its window, and a request both providers refused as too long, made shorter and answered. 0.57.0 fails the first on two of three models, and the second on all. 0.57.0's own additions passed too: a line far into a long file, a rename.
+- **On AGNOS** (1.57.20): ring 3, `--turn`, `--hostile` (211 runs, 0 flagged) and `--tui` (75 steps) pass.
+- Sessions against a gateway that refuses what a strict provider would: turns of 40 reads of 55 KB, 200 rounds over four turns, a 16K model, a window reported too large, a restart, `/retry`, `/fork`, with and without streaming. The TUI and the window were driven live.
+- The new code was broken on purpose in 33 ways. The tests caught 27, were strengthened, and now catch them all.
+- `hostile-wire.py` and `acp-drive.py` pass on Linux and macOS. Both looked for a tool result anywhere in a conversation, and look past the last question now.
+- **Seen once, not explained:** a Haiku stream went quiet for 90 s in a long turn. thoth ended the turn and said why. Five more runs of it did not stall.
+- **Not run:** Gemini, whose account has no credit, iron, and Windows past the build lane.
+
 ## [0.57.0] - 2026-12-21
 
 **Real files.** The model could not read past the first 64 KB of a file, search by pattern, change a name everywhere, or start a file in a new directory. It can now, so a job in an ordinary repository no longer stops on the size of its files.

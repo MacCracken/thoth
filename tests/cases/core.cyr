@@ -410,8 +410,7 @@ fn test_conversations() {
 # _hoosh_history_start uses, so context pressure is visible before it silently drops old turns.
 fn test_ctx_meter() {
     test_group("context-budget meter (hoosh.cyr, 0.19.0)");
-    assert_eq(hoosh_ctx_budget(), 77824, "with tools on, the budget is the loop's, 76 KiB");
-    assert_eq(agent_hist_cap(), AGENT_REQ_CAP - AGENT_WORK_CAP - AGENT_TOOLS_CAP, "...which is what the loop's buffers leave");
+    assert_eq(hoosh_ctx_budget(), ctx_bytes(), "with tools on, the budget is what the loop fits a request to (tests/cases/context.cyr)");
     var svt = _cfg_hoosh_tools;
     _cfg_hoosh_tools = 0;
     assert_eq(hoosh_ctx_budget(), 32768, "budget is HOOSH_REQ_CAP/8 = 32 KiB with tools off");
@@ -435,6 +434,8 @@ fn test_ctx_meter() {
     session_history_append("assistant", big, 20000);
     assert_eq(hoosh_ctx_bytes(), 40032, "two 20K messages = 40032 framed bytes (> 32K budget)");
     assert_eq(hoosh_ctx_evicted(), 1, "the oldest of two over-budget turns is evicted");
+    assert_eq(hoosh_ctx_k(), 13, "...about 13K tokens, at three bytes each");
+    assert_eq(hoosh_ctx_budget_k(), 11, "...of 11K");
     _cfg_hoosh_tools = 1;
     assert_eq(hoosh_ctx_evicted(), 0, "...and still sent when the loop sends them");
     _cfg_hoosh_tools = svt;

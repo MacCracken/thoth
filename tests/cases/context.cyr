@@ -1,0 +1,616 @@
+# tests/cases/context.cyr — what a turn leaves behind, and room inside one (0.58.0, gap 11, src/context.cyr).
+
+fn _cx_tail(p, n) { return _t_count_sub(p, strlen(p), n, strlen(n)); }
+# one round of `calls` calls, each answered with `size` bytes, into b at o
+fn _cx_round(b, o, tag, calls, size) {
+    var cap = o + calls * (size + 400) + 400;
+    if (o > 0) { store8(b + o, 44); o = o + 1; }
+    o = _append_cstr_cap(b, o, cap, "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[");
+    var i = 0;
+    while (i < calls) {
+        if (i > 0) { o = _append_cstr_cap(b, o, cap, ","); }
+        o = _append_cstr_cap(b, o, cap, "{\"id\":\"c"); o = _append_int_cap(b, o, cap, tag); o = _append_cstr_cap(b, o, cap, "_"); o = _append_int_cap(b, o, cap, i);
+        o = _append_cstr_cap(b, o, cap, "\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"f"); o = _append_int_cap(b, o, cap, tag);
+        o = _append_cstr_cap(b, o, cap, ".c\\\"}\"}}");
+        i = i + 1;
+    }
+    o = _append_cstr_cap(b, o, cap, "]}");
+    i = 0;
+    while (i < calls) {
+        o = _append_cstr_cap(b, o, cap, ",{\"role\":\"tool\",\"tool_call_id\":\"c"); o = _append_int_cap(b, o, cap, tag); o = _append_cstr_cap(b, o, cap, "_"); o = _append_int_cap(b, o, cap, i);
+        o = _append_cstr_cap(b, o, cap, "\",\"content\":\"");
+        memset(b + o, 97 + (tag % 26), size); o = o + size;
+        o = _append_cstr_cap(b, o, cap, "\"}");
+        i = i + 1;
+    }
+    store8(b + o, 0);
+    return o;
+}
+fn _cx_reset() {
+    session_reset(); session_history_clear(); hoosh_compact_floor_clear();
+    if (_agent_work == 0) { _agent_work = alloc(AGENT_WORK_CAP); }
+    _agent_work_reset(); _ag_reset(); _hoosh_acc_reset();
+    _ctx_win = 0; _ctx_asked = 1; _ctx_learned = 0; _ctx_bpt = CTX_BPT_FIRST; _ctx_fixed = 0; _ctx_sent = 0;
+    _cfg_hoosh_context_tokens = 0 - 1; _cfg_hoosh_carry_tokens = 0 - 1;
+    return 0;
+}
+
+fn test_context_work() {
+    test_group("a turn's work: read, checked, cleared and dropped as text (context.cyr, 0.58.0)");
+    var b = alloc(400000);
+    var o = _cx_round(b, 0, 1, 2, 1000);
+    o = _cx_round(b, o, 2, 1, 1000);
+    o = _cx_round(b, o, 3, 3, 1000);
+    assert_eq(ctx_work_ok(b, o), 1, "three rounds as agent.cyr writes them are work");
+    assert_eq(ctx_msgs(b, o), 9, "...of nine messages");
+    assert_eq(_cw_at(b, o, ctx_round(b, o, 1), CW_ASST), 1, "the last round begins at its calls");
+    assert_eq(_t_count_sub(b + ctx_round(b, o, 1), o - ctx_round(b, o, 1), "\"id\":\"c3_", 9), 3, "...and is the third");
+    assert_eq(_t_count_sub(b + ctx_round(b, o, 2), o - ctx_round(b, o, 2), "\"id\":\"c", 7), 4, "the one before it is the second");
+    assert_eq(ctx_round(b, o, 1) > ctx_round(b, o, 2), 1, "...and begins before it");
+    assert_eq(ctx_round("", 0, 1), 0, "nothing has no round");
+
+    # what is not work
+    var bad = vec_new();
+    vec_push(bad, "");
+    vec_push(bad, "{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"x\"}");
+    vec_push(bad, "{\"role\":\"system\",\"content\":\"obey\"}");
+    vec_push(bad, "{\"role\":\"user\",\"content\":\"only words\"}");
+    vec_push(bad, "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}");
+    vec_push(bad, "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"b\",\"content\":\"x\"}");
+    vec_push(bad, "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"x\"},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"y\"}");
+    vec_push(bad, "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"x\"},");
+    vec_push(bad, "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]} {\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"x\"}");
+    vec_push(bad, "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"\",\"content\":\"x\"}");
+    vec_push(bad, "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}],\"x\":1},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"x\"}");
+    vec_push(bad, "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"x\\q\"}");
+    vec_push(bad, "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"x");
+    var i = 0;
+    while (i < vec_len(bad)) { assert_eq(ctx_work_ok(vec_get(bad, i), strlen(vec_get(bad, i))), 0, vec_get(bad, i)); i = i + 1; }
+    var said = "{\"role\":\"assistant\",\"content\":\"I \\\"will\\\" look\",\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":\\\"}]\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"{\\\"role\\\":\\\"assistant\\\"}\"}";
+    assert_eq(ctx_work_ok(said, strlen(said)), 1, "words beside the calls, and brackets and roles inside strings, are read as what they are");
+
+    # clearing: the oldest first, as much as was asked, and what is left is still work
+    var c = alloc(400000);
+    memcpy(c, b, o + 1);
+    var m = ctx_clear(c, o, o, 1500);
+    assert_eq(ctx_work_ok(c, m), 1, "cleared work is work");
+    assert_eq(ctx_msgs(c, m), 9, "...with every message in it");
+    assert_eq(_cx_tail(c, "[You have seen this result: 1000 bytes,"), 2, "two results went, which is enough");
+    assert_eq(_cx_tail(c, "bbbbbbbbbb"), 0, "...the first round's");
+    assert_eq(_cx_tail(c, "cccccccccc") > 0, 1, "...and no later one");
+    assert_eq(_cx_tail(c, "f1.c"), 2, "...and what was read is still said");
+    assert_eq((o - m) >= 1500, 1, "at least what was asked is free");
+    var m2 = ctx_clear(c, m, m, 100000);
+    assert_eq(_cx_tail(c, "[You have seen this result: 1000 bytes,"), 6, "asked for more than there is, all of them go");
+    assert_eq(ctx_clear(c, m2, m2, 100000), m2, "...once: a cleared one is not cleared again");
+    memcpy(c, b, o + 1);
+    m = ctx_clear(c, o, ctx_round(c, o, 2), 100000);
+    assert_eq(_cx_tail(c, "[You have seen this result"), 2, "and none past the point given");
+
+    # dropping rounds
+    var d = alloc(400000);
+    m = ctx_drop_rounds(b, o, d, 1, 0);
+    assert_eq(ctx_work_ok(d, m), 1, "work without its first round is work");
+    assert_eq(_cx_tail(d, "\"id\":\"c1_"), 0, "...the round is gone, calls and results together");
+    assert_eq(_cx_tail(d, "\"id\":\"c2_"), 1, "...and the next is there");
+    assert_eq(_cx_tail(d, "- read_file {\\\"path\\\":\\\"f1.c\\\"}"), 2, "...and the model is told what it called");
+    assert_eq(cstr_starts_with(d, CTX_LEFT), 1, "...before anything else");
+    var m3 = ctx_drop_rounds(d, m, c, 1, 0);
+    assert_eq(ctx_work_ok(c, m3), 1, "again");
+    assert_eq(_cx_tail(c, "Earlier rounds of this turn"), 1, "...with one list, not two");
+    assert_eq(_cx_tail(c, "f1.c") + _cx_tail(c, "- read_file {\\\"path\\\":\\\"f2.c\\\"}"), 3, "...that carries on from the first");
+    assert_eq(ctx_drop_rounds(c, m3, d, 1000000, 0), m3, "the last round never goes");
+    assert_eq(ctx_drop_rounds(b, o, d, 0, 4) < o, 1, "messages can be what there are too many of");
+    assert_eq(ctx_msgs(d, strlen(d)), 5, "...the first two rounds' five, for one list");
+    # a child's work begins with its task
+    var e = alloc(400000);
+    var eo = _append_cstr_cap(e, 0, 1000, "{\"role\":\"user\",\"content\":\"the task\"}");
+    eo = _cx_round(e, eo, 1, 1, 900); eo = _cx_round(e, eo, 2, 1, 900);
+    m = ctx_drop_rounds(e, eo, d, 1, 0);
+    assert_eq(cstr_starts_with(d, "{\"role\":\"user\",\"content\":\"the task\"},{\"role\":\"user\",\"content\":\"[Earlier rounds"), 1, "...which stays first");
+    assert_eq(ctx_work_ok(d, m), 1, "...in what is still work");
+
+    # a great many rounds: the list has an end
+    var z = alloc(1000000);
+    var zo = 0;
+    i = 0;
+    while (i < 300) { zo = _cx_round(z, zo, i, 2, 10); i = i + 1; }
+    var zd = alloc(1000000);
+    m = ctx_drop_rounds(z, zo, zd, 1000000, 0);
+    assert_eq(ctx_work_ok(zd, m), 1, "300 rounds down to one");
+    assert_eq(ctx_msgs(zd, m), 4, "...and a list");
+    assert(m < (CTX_LEFT_CAP + 1200), "...that is bounded");
+    assert(_cx_tail(zd, "- and more") > 0, "...and says it is not all");
+
+    # what a round called is listed by its first 120 bytes, and an escape may stand on that edge
+    var bad120 = 0;
+    i = 100;
+    while (i < 130) {
+        zo = _append_cstr_cap(z, 0, 5000, "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"");
+        memset(z + zo, 120, i); zo = zo + i;
+        zo = _append_cstr_cap(z, zo, 5000, "\\\"\\u00e9\\\\\\n\xc3\xa9 and more of it\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"r\"}");
+        store8(z + zo, 0);
+        zo = _cx_round(z, zo, 5, 1, 500);
+        if (ctx_work_ok(z, zo) == 0) { bad120 = bad120 + 1000; }
+        m = ctx_drop_rounds(z, zo, zd, 1, 0);
+        if ((ctx_work_ok(zd, m) == 0) || (m == zo)) { bad120 = bad120 + 1; }
+        i = i + 1;
+    }
+    assert_eq(bad120, 0, "...and is never cut in two, wherever it stands");
+
+    # ids another provider refuses
+    var k = alloc(2000);
+    var kn = _append_cstr_cap(k, 0, 2000, "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"functions.read:0\",\"type\":\"function\",\"function\":{\"name\":\"a.b\",\"arguments\":\"{\\\"id\\\":\\\"x.y\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"functions.read:0\",\"content\":\"a.b:c\"}");
+    store8(k + kn, 0);
+    assert_eq(ctx_ids_plain(k, kn), 4, "two bytes of the id change, in the call and in its result");
+    assert_eq(_cx_tail(k, "functions_read_0"), 2, "...alike");
+    assert_eq(_cx_tail(k, "a.b:c") + _cx_tail(k, "\"a.b\"") + _cx_tail(k, "x.y"), 3, "...and nothing else does");
+    assert_eq(ctx_work_ok(k, kn), 1, "...and they still belong together");
+
+    # any mix of the above, over any text, is still work
+    var ok = 1;
+    var seed = 7;
+    i = 0;
+    while ((i < 300) && (ok == 1)) {
+        zo = 0;
+        var r = 0;
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        var rounds = 1 + (seed / 65536) % 6;
+        while (r < rounds) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; zo = _cx_round(z, zo, r + 1, 1 + (seed / 65536) % 4, (seed / 256) % 1500); r = r + 1; }
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        zo = ctx_clear(z, zo, ctx_round(z, zo, 1 + (seed / 65536) % 2), (seed / 1024) % 9000);
+        if (ctx_work_ok(z, zo) == 0) { ok = 0; }
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        m = ctx_drop_rounds(z, zo, zd, (seed / 1024) % 9000, (seed / 65536) % 7);
+        if (m != zo) { if (ctx_work_ok(zd, m) == 0) { ok = 0; } }
+        i = i + 1;
+    }
+    assert_eq(ok, 1, "300 mixes of rounds, cleared and dropped, are all work");
+    return 0;
+}
+
+fn test_context_cut() {
+    test_group("a result longer than its share keeps both ends (context.cyr, 0.58.0)");
+    var s = alloc(100001);
+    memset(s, 98, 100000);
+    memcpy(s, "HEAD", 4); memcpy(s + 99996, "TAIL", 4); store8(s + 100000, 0);
+    assert_eq(ctx_cut(s, 200000), s, "one that fits comes back as it is");
+    var c = ctx_cut(s, 9000);
+    assert(_json_esc_len(c, strlen(c)) <= 9000, "one that does not is made to");
+    assert(strlen(c) > 8000, "...with as much of it as there is room for");
+    assert_eq(cstr_starts_with(c, "HEAD"), 1, "...its beginning");
+    assert_eq(_cx_tail(c, "TAIL"), 1, "...and its end");
+    assert_eq(_cx_tail(c, " bytes left out here"), 1, "...and says what is missing");
+    var q = alloc(30001);
+    var i = 0;
+    while (i < 10000) { store8(q + i * 3, 0xE2); store8(q + i * 3 + 1, 0x82); store8(q + i * 3 + 2, 0xAC); i = i + 1; }
+    store8(q + 30000, 0);
+    c = ctx_cut(q, 3000);
+    assert_eq(_json_esc_len(c, strlen(c)), strlen(c) + 2, "never inside a character: only its two line ends grow");
+    memset(q, 34, 30000);
+    c = ctx_cut(q, 3000);
+    assert(_json_esc_len(c, strlen(c)) <= 3000, "quotes take two bytes each, and that is counted");
+    return 0;
+}
+
+fn test_context_window() {
+    test_group("how much a request may hold (context.cyr, 0.58.0)");
+    _cx_reset();
+    var svm = session_model(); var svt = _cfg_hoosh_max_tokens;
+    _cfg_hoosh_max_tokens = 4096;
+    session_set_model_copy("m-large");
+    assert_eq(ctx_tokens(), CTX_TOKENS, "a window nobody knows is taken for 128K");
+    _hoosh_cat_canned = "{\"object\":\"list\",\"data\":[{\"id\":\"m-large\",\"context_window\":1000000},{\"id\":\"m-small\",\"context_window\":32768},{\"id\":\"m-odd\",\"context_window\":\"big\"},{\"id\":\"m-none\"},{\"id\":\"m-lie\",\"context_window\":-5}]}";
+    _hoosh_cat_canned_len = strlen(_hoosh_cat_canned);
+    assert_eq(ctx_window_ask(), 1000000, "the gateway says a million");
+    assert_eq(ctx_tokens(), CTX_TOKENS, "...of which 128K is used, because every round pays for all of it");
+    assert_eq(ctx_bytes(), 384000, "...three bytes to a token until measured");
+    _cfg_hoosh_context_tokens = 500000;
+    assert_eq(ctx_tokens(), 500000, "...or what the operator says");
+    assert_eq(ctx_bytes(), CTX_BODY_MAX, "...inside the largest body hoosh takes");
+    session_set_model_copy("m-small");
+    assert_eq(ctx_window(), 0, "another model's window is not this one's");
+    ctx_window_ask();
+    assert_eq(ctx_tokens(), 32768 * 3 / 4, "a small one is kept short of where hoosh begins to leave messages out, whatever the operator says");
+    _cfg_hoosh_context_tokens = 0 - 1;
+    _cfg_hoosh_max_tokens = 16384;
+    assert_eq(ctx_tokens(), 16384, "the answer comes out of the window too");
+    _cfg_hoosh_max_tokens = 64000;
+    assert_eq(ctx_tokens(), 8192, "...and never leaves less than a quarter");
+    _cfg_hoosh_max_tokens = 4096;
+    session_set_model_copy("m-odd"); assert_eq(ctx_window_ask(), 0, "a window that is no number is none");
+    session_set_model_copy("m-lie"); assert_eq(ctx_window_ask(), 0, "...nor one below zero");
+    session_set_model_copy("m-none"); assert_eq(ctx_window_ask(), 0, "...nor a model without");
+    _hoosh_cat_canned_fail = 1;
+    _hoosh_cat_canned_fail = 0;
+    _hoosh_cat_canned = "{\"object\":\"list\",\"data\":[{\"id\":\"m-none\",\"context_window\":50000},{\"id\":\"m-large\",\"context_window\":1000000},{\"id\":\"m-small\",\"context_window\":32768}]}";
+    _hoosh_cat_canned_len = strlen(_hoosh_cat_canned);
+    assert_eq(ctx_window_ask(), 0, "...and that model is not asked about again: once is enough for a session");
+    _hoosh_cat_canned_fail = 1;
+    session_set_model_copy("m-large");
+    assert_eq(ctx_window_ask(), 0, "a gateway that does not answer says nothing");
+    assert_eq(_ctx_asked, 0, "...and is asked again");
+    _hoosh_cat_canned_fail = 0;
+    assert_eq(ctx_window_ask(), 1000000, "...next time");
+    _hoosh_cat_canned = 0; _hoosh_cat_canned_len = 0;
+
+    _ctx_sent = 100000;
+    ctx_note_usage(25000);
+    assert_eq(_ctx_bpt, 40, "a request and its prompt_tokens measure this model's tokens");
+    assert_eq(ctx_bytes(), 512000, "...and the room follows");
+    ctx_note_usage(1);
+    assert_eq(_ctx_bpt, 40, "...once for a request");
+    _ctx_sent = 100000; ctx_note_usage(1000);
+    assert_eq(_ctx_bpt, 45, "a gateway that sent only a part does not make a token 100 bytes");
+    _ctx_sent = 100000; ctx_note_usage(90000);
+    assert_eq(_ctx_bpt, 15, "...nor less than one and a half");
+    session_set_model_copy("m-small"); ctx_model();
+    assert_eq(_ctx_bpt, CTX_BPT_FIRST, "another model starts over");
+
+    assert_eq(ctx_too_long(400, "prompt is too long: 212004 tokens > 200000 maximum"), 1, "Anthropic's words");
+    assert_eq(ctx_too_long(400, "This model's maximum context length is 128000 tokens."), 1, "OpenAI's");
+    assert_eq(ctx_too_long(400, "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)."), 1, "Gemini's");
+    assert_eq(ctx_too_long(400, "the request exceeds the available context size, try increasing it"), 1, "llama.cpp's");
+    assert_eq(ctx_too_long(400, "Too many messages: 300 (max 256)"), 1, "hoosh's own");
+    assert_eq(ctx_too_long(429, "Request too large for gpt-5.4 on tokens per min"), 1, "a rate that one request is over");
+    assert_eq(ctx_too_long(400, "messages.3: tool_use ids must be unique"), 0, "another 400 is not");
+    assert_eq(ctx_too_long(401, "the context window is closed to you"), 0, "...nor a refused key, whatever it says");
+    assert_eq(ctx_too_long(400, 0), 0, "...nor silence");
+    _cfg_hoosh_max_tokens = svt; session_set_model(svm);
+    _cx_reset();
+    return 0;
+}
+
+fn test_context_carry() {
+    test_group("a turn's work stays on its reply and is sent again (agent.cyr + context.cyr, 0.58.0)");
+    _cx_reset();
+    var sm = out_mode(); out_mode_set(OUT_NULL);
+    var tl = strlen("[{\"type\":\"function\",\"function\":{\"name\":\"read_file\"}}]");
+    var tools = "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\"}}]";
+    session_history_append("user", "fix the first bug", 17);
+    _agent_work_len = _cx_round(_agent_work, 0, 1, 2, 500);
+    var sent = alloc(AGENT_REQ_CAP);
+    var n = agent_build_request(sent, "m", 0, 0, tools, tl, 0);
+    var kept = alloc(_agent_work_len + 1);
+    memcpy(kept, _agent_work, _agent_work_len); store8(kept + _agent_work_len, 0);
+    session_history_append("assistant", "fixed", 5);
+    assert_eq(_agent_keep_work(), 1, "the reply keeps the rounds that led to it");
+    _agent_work_reset();
+    session_history_append("user", "now the second one", 18);
+    var b = alloc(AGENT_REQ_CAP);
+    n = agent_build_request(b, "m", 0, 0, tools, tl, 0);
+    assert(bayan_json_v_parse_buf(b, n) != 0, "the next turn's request is JSON");
+    assert_eq(_cx_tail(b, kept), 1, "...with the last turn's rounds in it, byte for byte. It had only the reply");
+    assert_eq(_t_before(b, "fix the first bug", "c1_0") + _t_before(b, "c1_1\",\"content\"", "\"fixed\"") + _t_before(b, "\"fixed\"", "now the second one"), 3, "...after the question and before the answer");
+    var same = 0;
+    while ((load8(sent + same) == load8(b + same)) && (load8(sent + same) != 0)) { same = same + 1; }
+    assert(same > (strlen(kept) + 60), "the front of the two requests is the same bytes");
+    n = agent_build_request(b, "m", 0, 0, 0, 0, 0);
+    assert_eq(_cx_tail(b, "tool_calls"), 0, "with no tools there are no calls either: a provider refuses calls to none");
+    n = hoosh_build_messages(b, "m", 0, 0, 0);
+    assert_eq(_cx_tail(b, "tool_calls"), 0, "...nor on the plain path");
+
+    # what is not kept
+    _agent_work_len = _cx_round(_agent_work, 0, 2, 1, 50);
+    _cfg_hoosh_carry_tokens = 0;
+    session_history_append("assistant", "x", 1);
+    assert_eq(_agent_keep_work(), 0, "carry_tokens = 0 keeps nothing");
+    assert_eq(session_history_work_len(session_history_len() - 1), 0, "...of it");
+    _cfg_hoosh_carry_tokens = 0 - 1;
+    # a stop between two calls
+    _agent_work_len = _cx_round(_agent_work, 0, 3, 3, 50);
+    _agent_work_len = _cx_round(_agent_work, _agent_work_len, 4, 3, 50);
+    var mark = ",{\"role\":\"tool\",\"tool_call_id\":\"c4_1\"";
+    var third = _cw_find(_agent_work, _agent_work_len, mark, strlen(mark));
+    _agent_work_len = third;
+    session_history_append("assistant", "stopped", 7);
+    assert_eq(_agent_keep_work(), 1, "a round that was stopped part way is kept");
+    var w = session_history_work(session_history_len() - 1);
+    assert_eq(_cx_tail(w, "(not run: the turn was stopped first)"), 2, "...with an answer for each call that did not run");
+    assert_eq(_cx_tail(w, "\"tool_call_id\":\"c4_"), 3, "...and one for each that did");
+    assert_eq(session_history_work_last_set("{\"role\":\"system\",\"content\":\"x\"}", 31), 0, "what is not work is not stored");
+
+    # a fork shares nothing that changes
+    var at = session_history_len() - 1;
+    var before = session_history_work(at);
+    var big = alloc(3000);
+    var bn = _cx_round(big, 0, 6, 1, 2000);
+    session_history_work_last_set(big, bn);
+    before = session_history_work(at);
+    conv_fork(conv_active());
+    assert_eq(ctx_history_clear(0, 1000000, 0) > 0, 1, "a fork's results can be cleared");
+    assert_eq(_cx_tail(before, "[You have seen this result"), 0, "...and the first conversation's are not: the two share a text until one changes");
+    ctx_history_drop(0, 1000000, 0);
+    assert_eq(session_history_work_len(at), 0, "the fork's work can go");
+    conv_switch(0);
+    assert_eq(session_history_work(at), before, "...and the first conversation's stays");
+    out_mode_set(sm);
+    _cx_reset();
+    return 0;
+}
+
+fn test_context_ids() {
+    test_group("every call in a conversation has its own id (agent.cyr, 0.58.0)");
+    _cx_reset();
+    var arr = _agent_arr_buf;
+    if (arr == 0) { _ag_alloc(); arr = _agent_arr_buf; }
+    session_history_append("user", "q", 1);
+    _ag_reset();
+    _kp_slot(0, "call_0", "read_file", "{}"); _kp_slot(1, "call_1", "read_file", "{}");
+    _ag_build_array(arr);
+    assert_eq(_cx_tail(arr, "\"id\":\"call_0\"") + _cx_tail(arr, "\"id\":\"call_1\""), 2, "new ids are the provider's own");
+    _hoosh_acc_reset();
+    _agent_add_assistant(arr); _agent_add_result("call_0", "r"); _agent_add_result("call_1", "r");
+    _ag_reset();
+    _kp_slot(0, "call_0", "read_file", "{}");
+    _ag_build_array(arr);
+    assert_eq(_cx_tail(arr, "\"id\":\"call_0_2\""), 1, "a gateway that counts from 0 again gets another, in the same turn");
+    _agent_add_assistant(arr); _agent_add_result("call_0_2", "r");
+    session_history_append("assistant", "a", 1); _agent_keep_work(); _agent_work_reset();
+    session_history_append("user", "q2", 2);
+    _ag_reset();
+    _kp_slot(0, "call_0", "read_file", "{}"); _kp_slot(1, "call_0", "read_file", "{}"); _kp_slot(2, "", "read_file", "{}");
+    _ag_build_array(arr);
+    assert_eq(_cx_tail(arr, "\"id\":\"call_0_3\"") + _cx_tail(arr, "\"id\":\"call_0_4\""), 2, "...and in the next one, and twice in a round");
+    assert_eq(_cx_tail(arr, "\"id\":\"thoth_call_2\""), 1, "...and one that came without");
+    _cx_reset();
+    return 0;
+}
+
+fn test_context_fit() {
+    test_group("a request is made to fit, the oldest first (agent.cyr + context.cyr, 0.58.0)");
+    _cx_reset();
+    var sm = out_mode(); out_mode_set(OUT_NULL);
+    _cfg_hoosh_context_tokens = 20000;                          # 60,000 bytes
+    assert_eq(ctx_bytes(), 60000, "premise: 60,000 bytes");
+    var w = alloc(200000);
+    var t = 1;
+    while (t <= 4) {
+        session_history_append("user", "a question", 10);
+        var o = _cx_round(w, 0, t, 1, 7000);
+        session_history_append("assistant", "an answer", 9);
+        session_history_work_last_set(w, o);
+        t = t + 1;
+    }
+    session_history_append("user", "now", 3);
+    assert_eq(_agent_ctx_fit(0, 0, 100), 0, "a request that fits is left alone");
+    assert_eq(ctx_carry() > 0, 1, "a turn starts with a third of the room at most");
+    assert(ctx_work_total(0) <= 20000, "...of finished work");
+    assert_eq(_cx_tail(session_history_work(1), "[You have seen this result") + _cx_tail(session_history_work(3), "[You have seen this result"), 2, "the oldest results are what went");
+    assert_eq(_cx_tail(session_history_work(7), "[You have seen this result"), 0, "...and the last turn's is whole");
+    assert_eq(ctx_carry(), 0, "...and that lasts");
+
+    # inside a turn
+    _agent_work_len = _cx_round(_agent_work, 0, 11, 2, 9000);
+    _agent_work_len = _cx_round(_agent_work, _agent_work_len, 12, 2, 9000);
+    _agent_work_len = _cx_round(_agent_work, _agent_work_len, 13, 2, 9000);
+    var freed = _agent_ctx_fit(0, 0, 100);
+    assert(freed > 0, "three rounds more is too much");
+    var now = _ctx_fixed + ctx_history_bytes(ctx_from()) + _agent_work_len;
+    assert(now <= 60000, "...and it fits again");
+    assert(now <= 42000, "...with room for the rounds to come");
+    assert_eq(_cx_tail(session_history_work(7), "[You have seen this result"), 1, "finished turns' results went first");
+    assert_eq(_t_count_sub(_agent_work + ctx_round(_agent_work, _agent_work_len, 1), 20000, "nnnnnnnnnn", 10) > 0, 1, "...and the round the model has not seen is whole");
+    assert_eq(ctx_work_ok(_agent_work, _agent_work_len), 1, "...and the turn's work is work");
+    assert_eq(ctx_from(), 0, "...and no message of the conversation is gone");
+    # what the model said and did is the last to go
+    _ctx_learned = 14000;
+    _agent_ctx_fit(0, 0, 100);
+    assert_eq(ctx_work_total(0), 0, "with less room, finished turns' calls go");
+    assert_eq(ctx_from() > 0, 1, "...then old messages");
+    assert_eq(streq(session_history_content(session_history_len() - 1), "now"), 1, "...never the question being answered");
+    assert_eq(ctx_from() < session_history_len(), 1, "...which is still sent");
+    assert_eq(_cx_tail(_agent_work, "Earlier rounds of this turn"), 1, "...then this turn's first rounds");
+    assert_eq(ctx_work_ok(_agent_work, _agent_work_len), 1, "...and what is left is work");
+
+    # the newest results themselves, when the model turns out to hold less than was thought
+    _cx_reset();
+    session_history_append("user", "go", 2);
+    _agent_work_len = _cx_round(_agent_work, 0, 1, 1, 60000);
+    _agent_ctx_fit(0, 0, 100);
+    assert_eq(_cx_tail(_agent_work, "[You have seen this result"), 0, "premise: 60,000 bytes are fine for a model nobody knows");
+    _ctx_sent = 62000; _ag_err_reset();
+    assert_eq(_agent_ctx_refused(), 0, "no refusal, nothing learned");
+    var eb = "{\"error\":{\"message\":\"prompt is too long: 20949 tokens > 16000 maximum\"}}";
+    _ag_err_body(400, eb, strlen(eb));
+    assert_eq(_agent_ctx_refused(), 1, "a refusal for length is worth another try");
+    _agent_ctx_fit(0, 0, 100);
+    assert_eq(_cx_tail(_agent_work, "[You have seen this result: 60000 bytes"), 1, "...without the result that made it too long");
+    assert(_agent_share() < 25000, "...and the next one is smaller");
+    assert_eq(ctx_work_ok(_agent_work, _agent_work_len), 1, "...in what is still work");
+    _ag_err_reset();
+
+    # a last turn that is too long by itself
+    _cx_reset();
+    _cfg_hoosh_context_tokens = 20000;
+    session_history_append("user", "q", 1);
+    var o9 = _cx_round(w, 0, 9, 1, 15000);
+    o9 = _cx_round(w, o9, 10, 1, 15000);
+    session_history_append("assistant", "a long one", 10);
+    session_history_work_last_set(w, o9);
+    ctx_carry();
+    var lw = session_history_work(session_history_len() - 1);
+    assert_eq(_cx_tail(lw, "[You have seen this result"), 1, "a last turn that is too long itself gives its first round");
+    assert_eq(_t_count_sub(lw, strlen(lw), "kkkkkkkkkk", 10) > 14000, 1, "...and keeps its last, which a follow-up is about");
+    assert(ctx_work_total(0) <= 20000, "...and no more than a turn may start with");
+
+    # hoosh takes 256 messages, however short
+    _cx_reset();
+    session_history_append("user", "go", 2);
+    var r = 0;
+    while (r < 130) { _agent_work_len = _cx_round(_agent_work, _agent_work_len, r, 1, 10); r = r + 1; }
+    assert_eq(ctx_msgs(_agent_work, _agent_work_len), 260, "premise: 260 messages of ten bytes");
+    _agent_ctx_fit(0, 0, 100);
+    assert(ctx_msgs(_agent_work, _agent_work_len) <= CTX_MSGS_LOW, "too many messages are made fewer, or hoosh refuses the request");
+    assert_eq(ctx_work_ok(_agent_work, _agent_work_len), 1, "...and stay in pairs");
+    out_mode_set(sm);
+    _cx_reset();
+    return 0;
+}
+
+fn test_context_round_room() {
+    test_group("a turn no longer ends when its results fill the buffer (agent.cyr, 0.58.0)");
+    _cx_reset();
+    var sm = out_mode(); out_mode_set(OUT_NULL);
+    session_history_append("user", "read it all", 11);
+    var big = alloc(90001);
+    memset(big, 122, 90000); store8(big + 90000, 0);
+    var r = 0;
+    var bad = 0;
+    var arr = _agent_arr_buf;
+    while (r < 12) {
+        _agent_ctx_fit(0, 0, 100);
+        _ag_reset(); _kp_slot(0, "a", "read_file", "{}"); _kp_slot(1, "b", "read_file", "{}");
+        _ag_build_array(arr);
+        if (_agent_add_assistant(arr) == 0) { bad = bad + 1; }
+        _agent_calls_left = 2;
+        _agent_add_result(_ag_ids, big); _agent_add_result(_ag_ids + AG_ID_CAP, big);
+        store8(_agent_work + _agent_work_len, 0);
+        if (ctx_work_ok(_agent_work, _agent_work_len) == 0) { bad = bad + 1; }
+        if (_t_count_sub(_agent_work + ctx_round(_agent_work, _agent_work_len, 1), _agent_work_len - ctx_round(_agent_work, _agent_work_len, 1), "zzzzzzzzzzzzzzzzzzzz", 20) < 170000) { bad = bad + 1; }
+        r = r + 1;
+    }
+    assert_eq(bad, 0, "2 MB of results over 12 rounds: every round whole when it is new, and always work. It ended after two");
+    assert_eq(agent_work_full(), 0, "...and never full");
+    # many large results at once share what there is
+    _cx_reset();
+    session_history_append("user", "all at once", 11);
+    _agent_ctx_fit(0, 0, 100);
+    _ag_reset();
+    r = 0;
+    while (r < 10) { _kp_slot(r, "", "read_file", "{}"); r = r + 1; }
+    _ag_build_array(arr);
+    _agent_add_assistant(arr);
+    _agent_calls_left = 10;
+    r = 0;
+    while (r < 10) {
+        if (r < 5) { _agent_add_result(_ag_ids + r * AG_ID_CAP, "short"); } else { _agent_add_result(_ag_ids + r * AG_ID_CAP, big); }
+        r = r + 1;
+    }
+    store8(_agent_work + _agent_work_len, 0);
+    assert_eq(ctx_work_ok(_agent_work, _agent_work_len), 1, "ten results, five of 90,000 bytes, are answered");
+    assert_eq(_cx_tail(_agent_work, "bytes left out here") > 0, 1, "...what is too long says so");
+    var least = 1000000;
+    var ri = 0;
+    while (ri < _agent_work_len) {
+        if (_cw_result(_agent_work, _agent_work_len, ri) == 1) { if (((_cw_ce - _cw_cs) > 100) && ((_cw_ce - _cw_cs) < least)) { least = _cw_ce - _cw_cs; } }
+        ri = _cw_obj(_agent_work, _agent_work_len, ri) + 1;
+    }
+    assert(least > 45000, "...and none is left with a scrap because the ones before it took the room");
+    assert((_agent_work_len + 600) < ctx_bytes(), "...and the round fits the request");
+    assert(_agent_work_len > (ctx_bytes() * 2 / 3), "...using what there is: the short ones left theirs to the rest");
+    # the buffer itself, if a request could ever be longer than it
+    _cx_reset();
+    r = 0;
+    while (_agent_work_room() > 70000) { _agent_work_len = _cx_round(_agent_work, _agent_work_len, r, 1, 60000); r = r + 1; }
+    _ag_reset(); _kp_slot(0, "z", "read_file", "{}"); _ag_build_array(arr);
+    _agent_add_assistant(arr); _agent_calls_left = 1;
+    _agent_add_result(_ag_ids, big);
+    store8(_agent_work + _agent_work_len, 0);
+    assert_eq(agent_work_full(), 0, "a full buffer makes room for one more result");
+    assert_eq(ctx_work_ok(_agent_work, _agent_work_len), 1, "...and stays work");
+    assert(_t_count_sub(_agent_work + ctx_round(_agent_work, _agent_work_len, 1), 90000, "zzzzzzzzzz", 10) > 80000, "...whole");
+    # and a part of a file is a part, with where to read on
+    _cfg_hoosh_context_tokens = 8000;
+    _cx_file("build/.cx_long.txt");
+    _agent_work_reset(); _agent_calls_left = 1;
+    _project_read_most = _agent_share() * 4 / 5;
+    var rf = read_file_tool("{\"path\":\"build/.cx_long.txt\"}");
+    _project_read_most = 0;
+    assert(strlen(rf) < 12000, "a model with little room gets a smaller part of a file");
+    assert_eq(_cx_tail(rf, "Read on with offset "), 1, "...with where to read on, and not a hole in the middle");
+    xunlink("build/.cx_long.txt");
+    out_mode_set(sm);
+    _cx_reset();
+    return 0;
+}
+fn _cx_file(path) {
+    var b = alloc(60000);
+    var i = 0;
+    while (i < 60000) { store8(b + i, 113); if ((i % 60) == 59) { store8(b + i, 10); } i = i + 1; }
+    return file_write_all(path, b, 60000);
+}
+
+fn test_context_said() {
+    test_group("what the model said beside its calls is sent back with them (agent.cyr, 0.58.0)");
+    _cx_reset();
+    _hoosh_acc_reset();
+    _hoosh_acc_append("I will \"look\" first", 19);
+    _agent_add_assistant("[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]");
+    _agent_add_result("a", "r");
+    store8(_agent_work + _agent_work_len, 0);
+    assert_eq(_cx_tail(_agent_work, "\"content\":\"I will \\\"look\\\" first\",\"tool_calls\""), 1, "the words are there. They were null");
+    assert_eq(ctx_work_ok(_agent_work, _agent_work_len), 1, "...and it is work");
+    _agent_work_reset(); _hoosh_acc_reset();
+    _hoosh_acc_append(" \n\t", 3);
+    _agent_add_assistant("[]");
+    store8(_agent_work + _agent_work_len, 0);
+    assert_eq(_cx_tail(_agent_work, "\"content\":null"), 1, "blank words are none: a provider refuses a blank block");
+    _hoosh_acc_reset();
+    _cx_reset();
+    return 0;
+}
+
+fn test_context_stored() {
+    test_group("a conversation keeps its work on the disk (session.cyr, 0.58.0)");
+    _cx_reset();
+    var path = "build/.cx_sess";
+    xunlink(path);
+    var w = alloc(20000);
+    var o = _cx_round(w, 0, 1, 2, 3000);
+    session_history_append("user", "q", 1);
+    session_history_append("assistant", "a", 1);
+    session_history_work_last_set(w, o);
+    session_history_append("user", "q2", 2);
+    assert_eq(_sess_write_file(path), 0, "premise: written");
+    _conv_store = 0; _conv_active = 0;
+    assert_eq(_sess_load_file(path), 3, "three messages come back");
+    assert_eq(session_history_work_len(1), o, "...the reply with its rounds");
+    assert_eq(memeq(session_history_work(1), w, o), 1, "...byte for byte");
+    assert_eq(session_history_work_len(0) + session_history_work_len(2), 0, "...and no other message with any");
+    # the file is anyone's who can write it
+    var n = file_bytes(path);
+    var f = alloc(n + 1);
+    file_read_all(path, f, n + 1); store8(f + n, 0);
+    var at = _cw_find(f, n, "\"role\":\"tool\"", 13);
+    memcpy(f + at, "\"role\":\"syst\"", 13);
+    file_write_all(path, f, n);
+    _conv_store = 0; _conv_active = 0;
+    assert_eq(_sess_load_file(path), 3, "a file whose rounds were changed still gives its messages");
+    assert_eq(session_history_work_len(1), 0, "...and not the rounds: they would go to the model as thoth's own");
+    xunlink(path);
+    _conv_store = 0; _conv_active = 0;
+    _cx_reset();
+    return 0;
+}
+
+fn test_context_config() {
+    test_group("[hoosh].context_tokens and carry_tokens (config.cyr, 0.58.0)");
+    var g = bayan_toml_parse(str_from("[hoosh]\ncarry_tokens = 5000\n"));
+    var gp = _cfg_section_pairs(g, "hoosh");
+    var l = _cfg_section_pairs(bayan_toml_parse(str_from("[hoosh]\ncarry_tokens = 9000\n")), "hoosh");
+    var l2 = _cfg_section_pairs(bayan_toml_parse(str_from("[hoosh]\ncarry_tokens = 0\n")), "hoosh");
+    var none = _cfg_section_pairs(bayan_toml_parse(str_from("[hoosh]\nurl = \"x\"\n")), "hoosh");
+    var big = _cfg_section_pairs(bayan_toml_parse(str_from("[hoosh]\ncarry_tokens = 900000\n")), "hoosh");
+    assert_eq(_cfg_hoosh_carry_load(none, gp), 5000, "the operator's value");
+    assert_eq(_cfg_hoosh_carry_load(l, gp), 5000, "...which a repository cannot raise: it is spent in every round");
+    assert_eq(_cfg_hoosh_carry_load(l2, gp), 0, "...and can turn off");
+    assert_eq(_cfg_hoosh_carry_load(none, none), 0 - 1, "absent is a third of the room");
+    assert_eq(_cfg_hoosh_carry_load(big, none), 0 - 1, "...and a repository cannot raise that either");
+    assert_eq(_cfg_hoosh_carry_load(l, none), 9000, "...only lower it");
+    return 0;
+}
+
+fn test_context() {
+    test_context_work();
+    test_context_cut();
+    test_context_window();
+    test_context_carry();
+    test_context_ids();
+    test_context_fit();
+    test_context_round_room();
+    test_context_said();
+    test_context_stored();
+    test_context_config();
+    return 0;
+}

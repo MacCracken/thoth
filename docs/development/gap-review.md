@@ -166,19 +166,13 @@ identity lands at 2.6.x, which may be the better moment. Nothing is unsafe in th
 
 ## Found on 2026-12-20
 
-In the order they would change a day's work, apart from 1 to 9, which keep their numbers. None is scheduled.
+In the order they would change a day's work, apart from 1 to 9. Each keeps its number, so 11 is not used again. None is scheduled.
 
 ### 10 · Prompt caching — **confirmed-missing** (hoosh small to medium, thoth small)
 
 Anthropic caches a prefix only when the request marks it, and a cached read costs [a tenth of the input price](https://platform.claude.com/docs/en/build-with-claude/prompt-caching). hoosh 2.12.3 has no `cache_control` anywhere in its source, so an eight-round turn buys the same system prompt, tools, map and history eight times. This is the largest saving open to thoth, and it is the point the studies above agree on.
 
-hoosh's half is the marker and the counts. thoth's is a front that never moves: today mneme recall, a new recap and a changed project map each rewrite it between turns. Within a turn the front is already stable.
-
-### 11 · What a turn leaves behind, and room inside one — **confirmed-missing** (medium to large)
-
-The next turn sees the operator's words and the final reply only. Tool calls, their results and the text beside them are dropped (reproduced: after "fix the first bug", "now the second one" arrives with no trace of the file that was read), so the model reads everything again. A turn that stopped early is kept with a list of what it did; this is about one that finished.
-
-Inside a turn nothing is ever pruned: at 384 KB the turn ends. Nothing knows the model's window either, though hoosh publishes it, so a 32K local model can be sent far more than it holds, and a 1M model gets 76 KB of history. The order the evidence supports: cap each result, drop the oldest results first, summarize last.
+hoosh's half is the marker and the counts. thoth's is a front that never moves: today mneme recall, a new recap and a changed project map each rewrite it between turns, and past 40 messages the oldest is dropped at every one. Finished turns' work is sent again byte for byte, so the rest is stable. It is also sent in every round, so caching is worth more than it was.
 
 ### 12 · Read, search and edit — **partial** (small each)
 

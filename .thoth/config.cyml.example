@@ -62,7 +62,7 @@
 # ignored and named, like an authority key: [budget] and [pricing] are strictest-wins (0.52.6);
 # [project].read_roots and a repository's [project].vidya only narrow to your global roots; and (0.52.8)
 # [guard] and [redact] may only be turned ON, [subagent] only OFF, [hoosh].reasoning and
-# [hoosh].max_tokens only LOWERED; and (0.54.3) [hoosh].timeout_ms may only be SHORTENED, never lengthened or
+# [hoosh].max_tokens only LOWERED, as (0.58.0) context_tokens and carry_tokens are; and (0.54.3) [hoosh].timeout_ms may only be SHORTENED, never lengthened or
 # switched off, and [log].level may only add detail.
 #
 # Memory layers the same way: `~/.thoth/memory/` is read, then the project's `.thoth/memory/`, and both
@@ -128,10 +128,22 @@ model = "claude-haiku-5-5"
 # spend — raise it deliberately.
 # max_iters = 24
 
+# context_tokens — how much of the model's window one request may use (0.58.0): your
+# words, its replies, its tool calls and their results, and what thoth adds. Unset, it is
+# the model's own window, which hoosh knows, and at most 128000 tokens of a larger one:
+# every round pays for all of it. When a request comes to that, the oldest tool results are
+# cleared first, then old calls, then old messages. hoosh takes 1 MB, about 300000 tokens.
+# context_tokens = 200000
+
+# carry_tokens — of that, how much of finished turns' tool work a new turn starts with
+# (0.58.0). Unset, a third. The oldest results go first. 0 keeps none: a turn then sees your
+# words and its replies, and reads files again. A local layer may only lower either.
+# carry_tokens = 20000
+
 # compact_at — auto-compact each time the session has spent this many tokens since
 # the last compaction (0.40.0; it counts from the last one since 0.56.2).
 # Off by default. Summarizes the older turns into a recap and stops sending them,
-# announcing when it acts. A long stretch takes one small model call per 24 KB. A TOKEN threshold, deliberately: the byte budget below
+# announcing when it acts. A long stretch takes one small model call per 24 KB. A TOKEN threshold, deliberately: context_tokens
 # is about what fits in one request, this is about what the session has COST.
 # compact_at = 150000
 
@@ -202,7 +214,7 @@ model = "claude-haiku-5-5"
 #   [hoosh]
 #   max_tokens = 32768
 #
-# summarize — when the history no longer fits the request budget, spend a cheap
+# summarize — when old messages no longer fit the request, spend a cheap
 #   silent side-call to recap the turns being dropped instead of losing them.
 #   Off by default. Pairs with [hoosh].compact_at (a TOKEN threshold) and the
 #   manual /compact.
@@ -610,7 +622,8 @@ model = "claude-haiku-5-5"
 
 # The [session] table (0.24.2) persists the CONVERSATION HISTORY (the multi-turn messages —
 # your prompts AND the model's replies, each reply's model, cited sources and tool calls, and
-# since 0.48.0 the model's REASONING when it streamed any — the GUI's thinking fold) to a file,
+# since 0.48.0 the model's REASONING when it streamed any — the GUI's thinking fold — and since
+# 0.58.0 what each tool returned) to a file,
 # so a restart RESUMES where you left off. DISTINCT from [history].file (composer keystrokes)
 # and from the mneme memory seam (durable facts). Interactive-only (one-shot never persists);
 # the REPL, the TUI and (0.48.0) `thoth gui` all bind it. Off by default.
@@ -619,7 +632,8 @@ model = "claude-haiku-5-5"
 # has saved since. A conversation both went on with is kept twice, the second as `<title> (2)`.
 #
 # SECURITY — this writes the whole conversation in PLAINTEXT — the model's chain-of-thought
-# included, which can restate more of your prompt than the reply did — so it is MORE sensitive
+# included, which can restate more of your prompt than the reply did, and parts of the files the
+# model read, as [redact] left them — so it is MORE sensitive
 # than the input history. It is written mode 0600 (owner-only) on Linux, macOS and AGNOS, through a temp
 # file and a rename (an AGNOS before 1.57.18 creates it 0644). Keep it in
 # a directory only YOU can write; an unwritable path is announced and the session stays

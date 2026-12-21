@@ -266,6 +266,24 @@ fn _append_cstr_cap(dst, off, cap, s) {
     return off;
 }
 
+# _json_esc_len: the bytes `n` bytes of `s` take JSON-escaped, by the rule _json_escape_n_into_cap writes them with.
+fn _json_esc_len(s, sn) {
+    var n = 0;
+    var i = 0;
+    while (i < sn) {
+        var c = load8(s + i) & 255;
+        if ((c == 34) || (c == 92) || (c == 10) || (c == 13) || (c == 9)) { n = n + 2; i = i + 1; }
+        elif (c < 32) { n = n + 6; i = i + 1; }
+        elif (c >= 128) {
+            var sl = _json_utf8_len(s, i, sn);
+            if (sl == 0) { n = n + 6; i = i + 1; }    # \ufffd
+            else { n = n + sl; i = i + sl; }
+        }
+        else { n = n + 1; i = i + 1; }
+    }
+    return n;
+}
+
 # _json_escape_n_into_cap: the bounded JSON-escape core — escape src[0..src_len) into dst at
 # off, bounded to cap. A single source byte expands to at most 6 output bytes (\u00XX), so it
 # stops before any char whose worst-case expansion could reach `cap` - 1, guaranteeing the
@@ -536,40 +554,27 @@ fn _hoosh_history_start(cap) {
 }
 
 # --- context-budget meter (0.19.0) ----------------------------------------
-# hoosh keeps only the NEWEST tail of the conversation whose framed content bytes fit hoosh_ctx_cap()/8
-# (76 KiB in the agentic loop, 32 KiB on the plain path); older turns are silently EVICTED from each request (_hoosh_history_start). These PURE accessors
-# surface that so /state + the status bar can show context pressure before it bites — no new producer, just
-# thoth-owned data it already computes each turn.
-# hoosh_ctx_cap (0.56.3): the room the NEXT turn's path frames its history in. The meter read the plain path's for every turn, so with tools on, the
-# default, it turned red and /context said turns were dropped at 32 KiB when all of them were still being sent.
-fn hoosh_ctx_cap() { if (config_hoosh_tools() == 0) { return HOOSH_REQ_CAP; } return agent_hist_cap(); }
-var AGENT_HIST_CAP = 622592;    # AGENT_REQ_CAP less a full turn of tool work and the tool list (src/agent.cyr): the loop's room for history
-fn agent_hist_cap() { return AGENT_HIST_CAP; }
-fn hoosh_ctx_budget() { return hoosh_ctx_cap() / 8; }      # the eviction boundary in framed bytes
-
-# hoosh_ctx_bytes: total FRAMED history bytes — sum of content length + per-message framing over ALL
-# messages. Uses `strlen(content) + 16` to MATCH _hoosh_history_start EXACTLY (line-for-line), so the meter
-# predicts the real eviction boundary rather than an independent estimate: bytes-vs-budget IS the eviction
-# decision. History content is a C string (no interior NUL) — the same invariant the eviction budget and the
-# request serialization already rely on; an interior NUL would move the eviction boundary itself and the
-# meter would still mirror it.
+# The plain path keeps only the NEWEST tail of the conversation whose framed content fits 32 KiB; older turns are left out of each request
+# (_hoosh_history_start). These PURE accessors surface that so /state + the status bar can show context pressure before it bites.
+# 0.58.0: with tools on, the loop keeps finished turns' tool work and fits the whole request to the model's window (context.cyr), so the meter is of the
+# whole request, and it is in TOKENS on both paths: what a window is measured in.
+fn hoosh_ctx_budget() { if (config_hoosh_tools() == 0) { return HOOSH_REQ_CAP / 8; } return ctx_bytes(); }      # in bytes
+# hoosh_ctx_bytes: what the next request holds. On the plain path that is the framed history, by the sum _hoosh_history_start makes, so bytes against
+# budget IS its eviction decision.
 fn hoosh_ctx_bytes() {
+    if (config_hoosh_tools() == 1) { return _ctx_fixed + ctx_history_bytes(ctx_from()); }
     var n = session_history_len();
     var used = 0;
     var i = 0;
     while (i < n) { used = used + strlen(session_history_content(i)) + 16; i = i + 1; }
     return used;
 }
-
-# hoosh_ctx_evicted: how many OLDEST turns are currently dropped from a request (0 = the whole history
-# fits). == _hoosh_history_start (messages [0, start) are excluded from the request tail).
-fn hoosh_ctx_evicted() { return _hoosh_history_start(hoosh_ctx_cap()); }
-
-# hoosh_ctx_kib / hoosh_ctx_budget_kib (0.28.0): the used/budget context sizes rounded to KiB — the ONE
-# formula that the status bar + /state + the surface view-model previously each re-implemented inline. Now
-# single-sourced here with the byte producers (Stage B graft). +512 rounds to nearest KiB.
-fn hoosh_ctx_kib() { return (hoosh_ctx_bytes() + 512) / 1024; }
-fn hoosh_ctx_budget_kib() { return hoosh_ctx_budget() / 1024; }
+# hoosh_ctx_evicted: how many of the oldest messages the next request leaves out.
+fn hoosh_ctx_evicted() { if (config_hoosh_tools() == 0) { return _hoosh_history_start(HOOSH_REQ_CAP); } return ctx_from(); }
+# hoosh_ctx_k / hoosh_ctx_budget_k (0.28.0, tokens since 0.58.0): used and budget in thousands of tokens, estimated by the model's measured ratio. The ONE
+# formula the status bar, /state and the surface view-model share.
+fn hoosh_ctx_k() { return (ctx_as_tokens(hoosh_ctx_bytes()) + 500) / 1000; }
+fn hoosh_ctx_budget_k() { return (ctx_as_tokens(hoosh_ctx_budget()) + 500) / 1000; }
 
 # --- 0.36.4: the overflow-recap side-call -------------------------------------------------------------------------
 # ONE cheap, silent, non-streaming completion that recaps the oldest messages the framer can no longer fit. It is
@@ -680,6 +685,25 @@ var _hoosh_sum_span = 0;
 # success. A range is folded now a span at a time, each call given the recap so far and the messages after it, and `covers` moves
 # only to a message the last call read to its end. A call that fails leaves the coverage where the one before it put it, so the
 # caller can move the floor that far and no further.
+# _hoosh_sum_calls (0.58.0): what a reply's turn called, by name and argument, while there is room: a recap takes the place of the calls too, and it was
+# written from the words alone.
+fn _hoosh_sum_calls(b, off, cap, i) {
+    var n = session_history_tool_count(i);
+    var j = 0;
+    while (j < n) {
+        var nm = session_history_tool_name(i, j);
+        var ar = session_history_tool_args(i, j);
+        if ((nm != 0) && (ar != 0)) { if ((off + strlen(nm) + strlen(ar) + 32) < cap) {
+                off = _append_cstr_cap(b, off, cap, "\n(called ");
+                off = _append_cstr_cap(b, off, cap, nm);
+                off = _append_cstr_cap(b, off, cap, " ");
+                off = _append_cstr_cap(b, off, cap, ar);
+                off = _append_cstr_cap(b, off, cap, ")");
+            } }
+        j = j + 1;
+    }
+    return off;
+}
 fn _hoosh_recap_fold(target) {
     if (_hoosh_sum_span == 0) { _hoosh_sum_span = alloc(HOOSH_SUM_SPAN_CAP); }
     if (_hoosh_sum_span == 0) { _hoosh_sum_err = HOOSH_SUM_EMPTY; return session_recap_covers(); }
@@ -725,7 +749,7 @@ fn _hoosh_recap_fold(target) {
                     while ((at < clen) && ((load8(c + at) & 0xC0) == 0x80)) { at = at + 1; }
                     go = 0;
                 }
-                if (at >= clen) { off = _append_cstr_cap(b, off, cap, "\n"); i = i + 1; at = 0; }
+                if (at >= clen) { off = _hoosh_sum_calls(b, off, cap, i); off = _append_cstr_cap(b, off, cap, "\n"); i = i + 1; at = 0; }
             }
         }
         if (off > (cap - 1)) { off = cap - 1; }
@@ -736,10 +760,10 @@ fn _hoosh_recap_fold(target) {
     }
     return session_recap_covers();
 }
-fn hoosh_recap_ensure(hist_cap) {
+fn hoosh_recap_ensure(hist_cap) { return hoosh_recap_to(_hoosh_history_start(hist_cap)); }
+fn hoosh_recap_to(start) {
     if (config_hoosh_summarize() == 0) { return 0; }
     if (config_hoosh_history() == 0) { return 0; }
-    var start = _hoosh_history_start(hist_cap);
     if (start <= 0) { return 0; }                                  # nothing skipped -> nothing to recap
     var covers = session_recap_covers();
     if (covers == start) { return 0; }                             # cached recap already covers the skipped range
@@ -1208,6 +1232,7 @@ fn _hoosh_account_usage(v) {
     var tot = _hoosh_usage_field(v, "total_tokens");
     if (tot >= 0) { session_add_tokens(tot); }
     var p = _hoosh_usage_field(v, "prompt_tokens");
+    if (p > 0) { ctx_note_usage(p); }         # 0.58.0: what a token of this model's is in bytes
     var c = _hoosh_usage_field(v, "completion_tokens");
     if ((p < 0) && (c < 0)) { return 0; }     # no token breakdown -> nothing to price
     if (p < 0) { p = 0; }

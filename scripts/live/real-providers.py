@@ -21,7 +21,7 @@ def free_port():
 
 class Lab:
     def __init__(self, root, thoth, hoosh_url, model, name, extra=""):
-        self.dir = os.path.join(root, model, name); self.home = self.dir + "/home"; self.proj = self.dir + "/proj"; self.thoth = thoth
+        self.dir = os.path.join(root, model, name); self.home = self.dir + "/home"; self.proj = self.dir + "/proj"; self.thoth = thoth; self.model = model
         os.makedirs(self.home + "/.thoth"); os.makedirs(self.proj + "/src")
         self.put(self.home + "/.thoth/p.toml", '[agent."thoth"]\nallow = ["*"]\n')
         head, _, tail = extra.partition("--\n")          # keys of [hoosh] first, then whole tables
@@ -35,6 +35,11 @@ class Lab:
     def get(self, rel):
         try:
             with open(os.path.join(self.proj, rel), encoding="utf-8", errors="replace") as f: return f.read()
+        except OSError: return ""
+
+    def log(self):
+        try:
+            with open(self.dir + "/log", encoding="utf-8", errors="replace") as f: return f.read()
         except OSError: return ""
 
     def run(self, args, stdin=None):
@@ -53,6 +58,7 @@ def reply(r):
     return ""
 
 
+WORDS = ("heron", "basalt", "quince", "lantern", "sorrel", "gannet", "ochre", "thimble")
 BOTH = "What is the build word in README.md and the value of SECRET_NUMBER in the src folder? Use your tools. Answer with both."
 # name: (config, what to run, whether it worked)
 SCENARIOS = {
@@ -62,6 +68,16 @@ SCENARIOS = {
     "reasoning": ('reasoning = "high"', lambda l: l.run(["--events", BOTH]), lambda l, r: "heliotrope" in reply(r) and "7341" in reply(r)),
     "reasoning-max": ('reasoning = "max"', lambda l: l.run(["--json", "Reply with exactly the word: pong"]), lambda l, r: "pong" in r.stdout.lower()),
     "edit": ("", lambda l: l.run(["add in src/a.py is wrong. Fix it with the edit tool, then prove it with python3 through the shell tool."]), lambda l, r: "a + b" in l.get("src/a.py")),
+    # a turn's work stays (0.58.0): the second turn knows the file, another model does too, and a turn of more than the window holds ends in its answer
+    "follow-up": ("", lambda l: (l.put(l.proj + "/src/p.py", "def area(w, h):\n    return w + h\n"), l.put(l.proj + "/src/q.py", "def is_even(n):\n    return n % 2 == 1\n"),
+                                 l.run(["--tier=simple"], "Read src/p.py and src/q.py. Each has one bug. Fix only the one in src/p.py for now, and say what the other is.\nNow fix the other one.\n/quit\n"))[2],
+                  lambda l, r: "w * h" in l.get("src/p.py") and ("== 0" in l.get("src/q.py") or "not n % 2" in l.get("src/q.py")) and "read_file" not in r.stdout.split("Now fix the other one")[-1]),
+    "switch": ("", lambda l: l.run(["--tier=simple"], "Read src/b.py with your tool. Reply only: ok\n/model %s\nWhat number was in that file? Answer from what you have, with no tool.\n/quit\n" % ("gpt-5.4-mini" if l.model.startswith("claude") else "claude-haiku-5-5")),
+               lambda l, r: "7341" in r.stdout.split("/chat/completions")[-1]),
+    "long-turn": ("context_tokens = 16000\nmax_iters = 40", lambda l: ([l.put(l.proj + "/src/part%d.txt" % k, "filler line, of no interest to anyone at all\n" * (90 + 11 * k) + "CODE: %s\n" % w + "filler line, of no interest to anyone at all\n" * (170 - 11 * k)) for k, w in enumerate(WORDS, 1)],
+                  l.run(["--logs", l.dir + "/log", "Each of src/part1.txt to src/part8.txt has a line CODE: <word> somewhere in it. Read each file whole with read_file, one file a round. Then list the eight words in order."]))[1],
+                  # thoth's part is that the turn ends in an answer with nothing refused. Whether a small model reads again for all eight is its own
+                  lambda l, r: r.returncode == 0 and sum(w in r.stdout for w in WORDS) >= 2 and "context_fit" in l.log() and "context_refused" not in l.log()),
     "long-file": ("", lambda l: (l.put(l.proj + "/src/table.py", "".join("ROW_%d = %d  # one row of a long table, padded out\n" % (k, k * 7919 % 100003) for k in range(1, 4001))), l.run(["--events", "What is the value of the assignment on line 3210 of src/table.py? Answer with the number."]))[1], lambda l, r: str(3210 * 7919 % 100003) in reply(r)),
     "rename": ("", lambda l: (l.put(l.proj + "/src/c.py", "".join("def f%d(old_name):\n    return old_name + %d\n\n" % (k, k) for k in range(12))), l.run(["Rename old_name to new_name everywhere in src/c.py with the edit tool."]))[1], lambda l, r: "old_name" not in l.get("src/c.py") and l.get("src/c.py").count("new_name") == 24),
     "big-file": ("max_tokens = 16000", lambda l: l.run(["Create src/t.py holding a dict SQUARES of every integer from 0 to 499 to its square, one literal entry a line, written out, no loop. One create_file call."]), lambda l, r: l.get("src/t.py").count("\n") > 480),

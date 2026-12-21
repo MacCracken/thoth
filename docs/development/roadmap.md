@@ -101,12 +101,11 @@ unsure, patch.
 
 ## The bar for daily use
 
-The priority now is making thoth good enough at coding to be used for real work. Small jobs are practical today. Three steps are left, in order: the first two make a full day practical, and the third makes it pleasant.
-The gap numbers are [`gap-review.md`](gap-review.md)'s, which keeps the evidence. None has a version yet. Defects found on the way go to the [repair batches](#repair-batches), ahead of all three.
+The priority now is making thoth good enough at coding to be used for real work. Small jobs are practical today, and long ones run to their end. Two steps are left, in order: the first makes a full day affordable, and the second makes it pleasant.
+The gap numbers are [`gap-review.md`](gap-review.md)'s, which keeps the evidence. None has a version yet. Defects found on the way go to the [repair batches](#repair-batches), ahead of both.
 
-1. **It remembers what it just did** (gap 11). Tool work carries over between turns, and old output is dropped before a turn runs out of room.
-2. **It is affordable** (gap 10). Prompt caching in hoosh, and a request from thoth whose front does not change.
-3. **It can be seen and steered** (gaps 13 and 14). The diff before the approval, and a message queued while it works.
+1. **It is affordable** (gap 10). Prompt caching in hoosh, and a request from thoth whose front does not change. What still changes between turns is above them: recalled memory, the recap and the project map.
+2. **It can be seen and steered** (gaps 13 and 14). The diff before the approval, and a message queued while it works.
 
 **Met when** a week's work on one modest repository with good tests is done in thoth. Each time another harness is used instead, write down why: that list orders what comes next.
 
@@ -118,19 +117,19 @@ The gap numbers are [`gap-review.md`](gap-review.md)'s, which keeps the evidence
 
 | Version | Arc | Gate |
 |---|---|---|
-| 0.58.x | [**F13 — ACP server mode**](#058x--f13-acp-server-mode): its remaining cuts | none |
-| 0.59.x | [**F8 — the AGNOS window**](#059x--f8-the-agnos-window) | a stable setu contract |
-| 0.60.x | [**F9 — untrusted reads through the subagent context**](#060x--f9-untrusted-reads-through-the-subagent-context) | ruling: gap-review question 2 |
-| 0.61.x | [**F11 — git write operations through sit**](#061x--f11-git-write-operations-through-sit) | ruling: question 3 |
-| 0.62.x | [**F10 — image input**](#062x--f10-image-input) | hoosh's content parts |
-| 0.63.x | [**F12 — OS-enforced sandboxing and network egress**](#063x--f12-os-enforced-sandboxing-and-network-egress) | ruling: question 1 |
-| 0.64.x | [**F14 — OTLP export**](#064x--f14-otlp-export-of-the-audit-trail), then the v1.0 gates | none |
+| 0.59.x | [**F13 — ACP server mode**](#059x--f13-acp-server-mode): its remaining cuts | none |
+| 0.60.x | [**F8 — the AGNOS window**](#060x--f8-the-agnos-window) | a stable setu contract |
+| 0.61.x | [**F9 — untrusted reads through the subagent context**](#061x--f9-untrusted-reads-through-the-subagent-context) | ruling: gap-review question 2 |
+| 0.62.x | [**F11 — git write operations through sit**](#062x--f11-git-write-operations-through-sit) | ruling: question 3 |
+| 0.63.x | [**F10 — image input**](#063x--f10-image-input) | hoosh's content parts |
+| 0.64.x | [**F12 — OS-enforced sandboxing and network egress**](#064x--f12-os-enforced-sandboxing-and-network-egress) | ruling: question 1 |
+| 0.65.x | [**F14 — OTLP export**](#065x--f14-otlp-export-of-the-audit-trail), then the v1.0 gates | none |
 
 ### Repair batches
 
 None is scheduled. The next batch takes the number 23.
 
-### 0.58.x — F13: ACP server mode
+### 0.59.x — F13: ACP server mode
 
 `thoth acp` serves prompts, streaming, tool calls and permissions over stdio ([guide](../guides/acp.md), [ADR-0024](../adr/0024-acp-is-a-surface-not-a-second-loop.md)).
 The rest of the arc, in the order an editor feels it. **Gate:** none.
@@ -143,7 +142,7 @@ The rest of the arc, in the order an editor feels it. **Gate:** none.
 - **`usage_update`**: context use and cost, from the tally the status bar has.
 - **The editor's `fs/*` and `terminal/*`** last, if at all: the v2 preview (2026-11-20) removes them.
 
-### 0.59.x — F8: the AGNOS window
+### 0.60.x — F8: the AGNOS window
 
 The GUI's half of "AGNOS canonical", and the last part of thoth that runs only on Linux. Scope: the window seam behind a backend contract
 (the wait, the buffer, keys, pointer, configure, close), and an AGNOS backend over **setu** — aethersafha's client protocol, consumed as
@@ -164,30 +163,30 @@ What the backend must honour — aethersafha's written client contract
 bare F2/F3 are the client's but Ctrl chords stay the compositor's, so thoth's pane toggles need non-chord routes on AGNOS; the largest surface a
 client may attach is 960×540 (a buffer slot is 2 MB without a GPU carve-out), so thoth's 960×600 default does not fit.
 
-### 0.60.x — F9: untrusted reads through the subagent context
+### 0.61.x — F9: untrusted reads through the subagent context
 
 Route `@file` / `read_file` / `web_fetch` results through the subagent child context so retrieved text cannot instruct the main thread (gap 3).
 The machinery exists, and it is the largest safety delta thoth can deliver alone. **Gate:** gap-review question 2: a model round per `@file`, and a
 laundered summary is arguably a more persuasive injection vector than raw text. Ships opt-in (`[guard].isolate`) if at all.
 
-### 0.61.x — F11: git write operations through sit
+### 0.62.x — F11: git write operations through sit
 
 Stage, commit, branch and worktree from the agent, through sit's write surface behind `thoth_git_write` in t-ron (gap 7). It moves the read-only
 boundary. **Gate:** gap-review question 3. It goes ahead of F10 because this ruling is its only gate.
 
-### 0.62.x — F10: image input
+### 0.63.x — F10: image input
 
 A screenshot or an image path as a content part; the GUI can produce one from its own frame (gap 5), which few agents can do. **Gate:** hoosh must
 translate content parts per provider (the waiting table). thoth never translates provider shapes itself.
 
-### 0.63.x — F12: OS-enforced sandboxing and network egress
+### 0.64.x — F12: OS-enforced sandboxing and network egress
 
 `shell` and `[verify]` confined through kavach (gap 1), the largest safety delta overall. **Gate:** gap-review question 1, which is smaller than it was. kavach's interpreter blocklist sits in `sandbox_exec`;
 the confinement itself is an exported function, `confine_child_caps` in `[lib.confine]` (325 KB), and it needs no rootfs. agnosai has run host `sh` and `python` through it since 2.3.x
 ([its ADR 031](https://github.com/MacCracken/agnosai/blob/main/docs/adr/031-confine-the-process-and-python-tiers-in-agnosais-spawner.md)): the consumer forks, and the child calls it before it execs. The child gets NO_NEW_PRIVS, seccomp, a landlock
 allow-list and no capabilities, and its network can be denied, which is gap 2 for `shell`. What is left to rule is which host paths a command may see: a toolchain lives under `$HOME`. Linux only: it exits, closed, on AGNOS.
 
-### 0.64.x — F14: OTLP export of the audit trail
+### 0.65.x — F14: OTLP export of the audit trail
 
 Emit the libro chain to a collector under the OpenTelemetry GenAI conventions (gap 4). They are still marked development, and have no attribute for who allowed an action. The first cut is one `traceparent` header a turn: hoosh joins it since 2.10.3 and exports OTLP itself. **Gate:** none; low priority for an interactive TUI.
 
@@ -231,7 +230,8 @@ re-vendor patch with a line-anchored needle in `tests/cases/vendor.cyr`.
 | **hoosh** | multimodal content parts: `_build_anthropic_body_x` reads `content` as a string (`src/lib/provider.cyr:722`) and a plain `{role,content}` passes through verbatim, so an OpenAI-shaped `image_url` part is never translated to Anthropic `image` / Gemini `inline_data`; the per-model `vision` bit is there (the compiled table, and each live catalog entry's `capabilities.vision`) — the prerequisite for candidate F10 | hoosh **2.12.5** | none yet — thoth sends text only |
 | **hoosh** | an OpenAI **Responses API** path. Measured on the real API on 2026-12-20: gpt-6-astra, 6.1-sol, 6.2-sol, 6.2-astra and 6.3-astra take no tools on Chat Completions at all, and the rest from gpt-5.4 up take them only with reasoning off, which hoosh 2.12.5 asks for by itself. So thoth's loop cannot drive the first five, and runs the rest without reasoning | hoosh **2.12.5** | none: pick another model for agentic turns, or `[hoosh].tools = false` for a plain one |
 | **hoosh** | `reasoning_effort` on **Gemini and Ollama**: mapped to Anthropic thinking and forwarded to OpenAI-compatible reasoning models, but not to Gemini's `thinkingConfig` or Ollama's `think` | hoosh **2.12.5** | done — thoth sends `reasoning_effort`; the row lights up when hoosh maps it |
-| **hoosh** | **prompt caching**: it never sends `cache_control`, so Anthropic caches nothing and every round pays full price for the whole prefix (gap 10). Its roadmap has the counting half only: `cache_creation_input_tokens` / `cache_read_input_tokens` and the cached-input rates | hoosh **2.12.5** | none — thoth prices from `[pricing]`, which has no cache rate either |
+| **hoosh** | **prompt caching**: it never sends `cache_control`, so Anthropic caches nothing and every round pays full price for the whole prefix (gap 10). It matters more since 0.58.0, which sends finished work again. Its roadmap has the counting half only: `cache_creation_input_tokens` / `cache_read_input_tokens` and the cached-input rates | hoosh **2.12.5** | none — thoth prices from `[pricing]`, which has no cache rate either |
+| **hoosh** | past 80 % of a model's window, by its own estimate, it leaves the oldest messages out and says nothing, and it can part a tool call from its result (`compact_messages_a`). Seen on the real APIs on 2026-12-21, with a window reported too large: Anthropic and OpenAI both refuse what is left, for an orphaned result that no client sent. It should begin at a message that is no result | hoosh **2.12.5** | done: thoth stays under three quarters of the window |
 | **hoosh** | on AGNOS it serves one request at a time (no threads, below), and it learns that a client has left a silent stream only when it writes its next keep-alive, up to 15 s later. So the turn after an Esc on a silent reply waits for that. (After a flowing one it is agnos's closed connections, below.) Everywhere, those seconds are a worker and the provider's time spent for nobody. Looking at the client's socket in the idle turn would end both | hoosh **2.12.5** | done: Esc returns to the composer at once, and the next turn waits in its turn |
 | **sit** | `_status_blob_differs` inflates every tracked blob, 84% of a probe in zlib; `.git/index` stat data would spare it. `sit_repo_close` returns nothing to the heap | sit **1.13.5** | done: the walk runs in a child, and sankoch 2.10.2 took it from 9.4 s to 1.9 s over 4,454 files |
 | **puka** | no size on its child's terminal (its wrapper shipped in cyrius 6.7.22, and puka plans it for 0.8.6), and a line discipline a child cannot step out of, so Esc, the arrows and the Ctrl keys never reach a program. thoth takes a size to mean keys, so the two must land together: a sized, cooked puka would give a TUI with none of them | puka **0.7.3** | done: an unsized end keeps the line REPL, and `--tui` runs a real puka window |

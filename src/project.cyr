@@ -945,6 +945,7 @@ fn project_last_ok() { return _project_last_ok; }
 # agent.cyr. A call names its first line and how many it wants. The answer is whole lines, at most 64 KB of them, and unless it is the whole file it
 # ends by saying which lines these are, of how many, and where to go on. The file is read through in one pass, a chunk at a time, so its size costs
 # time and not memory.
+var _project_read_most = 0;      # 0.58.0: what the round has room for, when that is less than the cap; 0 for the cap. agent.cyr sets it for the call
 var _prw_len = 0;                # bytes in _project_read_buf
 var _prw_last = 0;               # the last line in it
 var _prw_total = 0;              # lines in the file
@@ -961,7 +962,10 @@ fn _project_read_window(fp, from, count) {
     var fd = file_open(fp, O_RDONLY, 0);
     if (fd < 0) { return 0 - 1; }
     var until = from + count;                             # the first line not wanted
-    var limit = PROJECT_READ_CAP - PROJECT_READ_ROOM;
+    var most = PROJECT_READ_CAP;
+    if ((_project_read_most > 0) && (_project_read_most < most)) { most = _project_read_most; }
+    if (most < 1024) { most = 1024; }
+    var limit = most - PROJECT_READ_ROOM;
     var line = 1;
     var n = 0;                                            # bytes taken
     var full = 0;
@@ -983,7 +987,7 @@ fn _project_read_window(fp, from, count) {
                 if ((line >= from) && (line < until)) { _prw_nul = 1; }
             }
             if ((line >= from) && (line < until) && (full == 0)) {
-                if (n < (PROJECT_READ_CAP - 1)) {
+                if (n < (most - 1)) {
                     store8(_project_read_buf + n, b);
                     n = n + 1;
                     if ((b == 10) && (n <= limit)) { kept = n; kept_line = line; }

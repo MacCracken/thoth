@@ -1949,11 +1949,9 @@ fn test_project_map_role() {
     assert_eq(_t_before(big, "Project map", "xxxxxxxx"), 1, "...and precedes the history");
     assert_eq(_t_before(big, "Project map", "\"role\":\"system\""), 0, "...and no system message follows it");
     assert(bayan_json_v_parse_buf(big, l1) != 0, "...and the body parses");
-    var ahist = AGENT_REQ_CAP - AGENT_WORK_CAP - AGENT_TOOLS_CAP;
-    n = 0;
-    while ((_hoosh_history_start(ahist) == 0) && (n < SESS_HIST_MAX)) { session_history_append("user", blob, 4096); n = n + 1; }
-    start = _hoosh_history_start(ahist);
-    assert(start > 0, "premise: the agentic budget is past too");
+    hoosh_compact_floor_set(2);
+    start = ctx_from();
+    assert_eq(start, 2, "premise: the loop leaves messages out too");
     session_set_recap("RECAPMARK", start);
     var abig = alloc(AGENT_REQ_CAP);
     agent_build_request(abig, "m", "SYS", "MEM", 0, 0, 0);
