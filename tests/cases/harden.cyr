@@ -113,6 +113,7 @@ fn test_harden_jail() {
     ckpt_reset();
     _hd_sh("rm -f build/.thoth_hd/new; printf x > build/.thoth_hd/new");
     assert_eq(ckpt_capture_new("build/.thoth_hd/new", 42), 1, "a new file's checkpoint is taken though the file exists by then");
+    ckpt_wrote("x", 1);
     assert_eq(ckpt_restore_one(0), 1, "...and its undo");
     assert_eq(file_exists("build/.thoth_hd/new"), 0, "...removes it (it left an empty file)");
     ckpt_reset();
@@ -311,7 +312,8 @@ fn test_harden_rounds() {
     assert(_ag_arr_over > 0, "...the calls that did not fit are counted");
     var v = bayan_json_v_parse_buf(_agent_arr_buf, rl);
     assert(v != 0, "...and what is there is valid JSON, whole calls only (it was cut mid-string)");
-    if (v != 0) { assert_eq(agent_tc_count(v) + _ag_arr_over, 32, "...none lost silently"); }
+    if (v != 0) { assert_eq(agent_tc_count(v), 32, "...none lost: the ones with no room go back with no arguments, and are answered (0.56.2)"); }
+    assert_eq(ag_refused_count(), _ag_arr_over, "...each of those knows why");
     _ag_reset();
 
     test_group("the blocking path runs what it echoes (W-6, agent.cyr)");
@@ -433,7 +435,7 @@ fn test_harden_rounds() {
 }
 
 fn test_harden_redact() {
-    test_group("a tool result is scanned in windows, so its cost is linear (W-7, redact.cyr)");
+    test_group("a tool result is scanned in one pass, so its cost is linear (W-7, redact.cyr)");
     redact_reset();
     var n = 60000;
     var run = alloc(n + 1);
@@ -460,9 +462,29 @@ fn test_harden_redact() {
     o = _append_cstr_cap(lines, o, n + 100, key);
     store8(lines + o, 0);
     r = redact_tool_result(lines);
-    assert(_ui_contains(r, "abcdefghijklmnop") == 0, "...and one past the first window");
+    assert(_ui_contains(r, "abcdefghijklmnop") == 0, "...and one far into a long text");
     assert(_ui_contains(r, "plain line of text") == 1, "...with the rest of the text intact");
     assert(strlen(r) < (o + 16), "...and whole");
+    # 0.56.2: a key that lies across what was a window's edge, and a text past what was the scanner's limit
+    var hid = 0;
+    var off = 1980;
+    while (off < 2070) {
+        var q = 0;
+        while (q < off) { store8(run + q, 120); q = q + 1; }
+        store8(run + off - 1, 10);
+        q = _append_cstr_cap(run, off, n, "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789\n");
+        store8(run + q, 0);
+        if (_ui_contains(redact_tool_result(run), "0123456789") == 1) { hid = hid + 1; }
+        off = off + 1;
+    }
+    assert_eq(hid, 0, "a key is caught wherever it lies");
+    var big = alloc(1500128);
+    memset(big, 120, 1500000);
+    store8(big + 1499999, 32);
+    _append_cstr_cap(big, 1500000, 1500120, key);
+    r = redact_tool_result(big);
+    assert(_ui_contains(r + 1499000, "abcdefghijklmnop") == 0, "a text of any size is scanned");
+    assert(redact_tool_result(r) == r, "...and what comes back is clean");
     redact_reset();
 
     test_group("the display's scan is not repeated, and nothing else skips one (M-6, agent.cyr)");

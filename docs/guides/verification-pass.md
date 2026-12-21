@@ -129,7 +129,7 @@ The Pi drops off the network mid-`rsync`, and a half-synced tree fails with fals
 Use the pinned toolchain through a private `CYRIUS_HOME`. Non-interactive SSH on `ecb` has no cyrius on `PATH`, and the private home leaves its own `~/.cyrius/current` alone:
 
 ```bash
-ssh ecb 'export CYRIUS_HOME=/tmp/cyrius-pin-6718 PATH=/tmp/cyrius-pin-6718/bin:$PATH; cd thoth-verify && mkdir -p build && cyrius build src/main.cyr build/thoth && python3 -I scripts/live/hostile-wire.py build/thoth'
+ssh ecb 'export CYRIUS_HOME=/tmp/cyrius-pin-6724 PATH=/tmp/cyrius-pin-6724/bin:$PATH; cd thoth-verify && mkdir -p build && cyrius build src/main.cyr build/thoth && python3 -I scripts/live/hostile-wire.py build/thoth'
 ```
 
 `ecb` cannot reach GitHub, so `cyrius install` and `cyriusly install` both fail there. If `/tmp/cyrius-pin-<version>` is gone, ship the toolchain from this machine:
@@ -140,7 +140,7 @@ ssh ecb 'export CYRIUS_HOME=/tmp/cyrius-pin-6718 PATH=/tmp/cyrius-pin-6718/bin:$
 4. Build the private home:
 
    ```bash
-   ssh ecb 'V=6.7.18; P=/tmp/cyrius-pin-6718; mkdir -p $P; ln -s ~/.cyrius/versions/$V/bin $P/bin; ln -s ~/.cyrius/versions $P/versions; echo $V > $P/current'
+   ssh ecb 'V=6.7.24; P=/tmp/cyrius-pin-6724; mkdir -p $P; ln -sfn ~/.cyrius/versions/$V/bin $P/bin; ln -sfn ~/.cyrius/versions $P/versions; echo $V > $P/current'
    ```
 
 The stock wrapper runs `$CYRIUS_HOME/bin/cycc`, not the pinned one. Pointing `CYRIUS_HOME` at `~/.cyrius` runs whatever `current` is, and the errors look like source faults (`expected identifier, got reserved keyword 'f64_le'`). Pointing it at a version directory looks for `versions/<V>/versions/<V>/lib`.
@@ -238,7 +238,7 @@ never replaced:
 
 The same copy shape runs any other `--agnos` binary, through `agnos/scripts/smoke/basestack-run-smoke.sh ELF EXPECT NAME`.
 
-agnos refuses to build its kernel when the default toolchain is not its pin, and every lane then ends in a SKIP. Give the run a private home at the pin, and leave `~/.cyrius/current` alone:
+agnos refuses to build its kernel when the default toolchain is not its own pin (6.7.18 at 1.57.20), and every lane then ends in a SKIP. Give the run a private home at agnos's pin, and leave `~/.cyrius/current` alone. thoth still builds with its own: the wrapper takes each manifest's pin from the same `versions`.
 
 ```bash
 P=/var/tmp/cyrius-pin-6718; mkdir -p $P; ln -sfn ~/.cyrius/versions/6.7.18/bin $P/bin; ln -sfn ~/.cyrius/versions $P/versions; echo 6.7.18 > $P/current

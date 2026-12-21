@@ -48,6 +48,10 @@ Grep each removed name against `src/`. Read the added names too: a pin bump deli
 - `file_write_all` stopped returning a partial count, so `rc < len` branches went dead and the suite stayed green. Grep for them whenever a writer changes.
 - `bayan_toml_parse` stopped ending the process and returned 0, which made a vanished authority config silent. When an error path gets gentler, re-read its callers: an unchecked return was safe only while the crash stood in front of it.
 
+- sandhi 1.14.1 ended a refused stream as an error that carries its status, where it had been a clean end with one. thoth tested the error first, so its "ask again for the reason" path was dead and a 429 read as "is the gateway up?". The suite stayed green because its fake
+  gateway still answered the old way. **When a dep's contract moves, change the fake to the new one first and watch it fail.**
+- bayan 1.11.2 began refusing a raw line break inside a JSON string. Local models write them, and their edits would have stopped working with no change in thoth.
+
 **Check the dep's `docs/development/issues/archived/`,** not only your own filing. Two limitations thoth carried as open had been fixed below the pin it was already on.
 
 ## The bump
@@ -63,7 +67,7 @@ Grep each removed name against `src/`. Read the added names too: a pin bump deli
    P=~/.cyrius/versions/$(grep '^cyrius = ' cyrius.cyml | cut -d'"' -f2)/lib; for f in $P/*.cyr; do cmp -s "$f" "lib/$(basename $f)" || echo "DIFFERS: $(basename $f)"; done
    ```
 
-   For an offender, remove it from `lib/` and sync again. `lib sync` never deletes, so repo-local files survive.
+   For an offender, remove it from `lib/` and sync again. `lib sync` never deletes, so repo-local files survive, and so does a module the floor retired (`lib/agnosys.cyr`, at 6.7.24): list what `lib/` has that the pin does not, remove it, and re-lock with `cyrius deps --lock`.
 3. **Run every suite before touching source,** on x86_64 and as aarch64 binaries under `qemu-aarch64` (the build line is in `verification-pass.md`, V-4). A wrong native syscall number builds without a warning and fails only there. Several assertions off by exactly one usually mean a single extra element, not several bugs.
 
 `cyrius build` itself re-resolves `[deps]` and rewrites `lib/`, so expect an A/B baseline build to dirty the tree.

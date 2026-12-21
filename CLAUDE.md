@@ -102,7 +102,7 @@ cyrius test                          # run [build].test + tests/*.tcyr
 
 - `roadmap.md` is forward-only: a shipped item is removed at release, not marked closed. No "closed at", "last re-run", "batch N shipped". Renumber ranks and cross-doc references when an item leaves
 - `cyrius.cyml` comments say only what a maintainer needs to edit it. No version, date or milestone stamps
-- `state.md`'s version log is append-only: a sweep corrects the current-state block and never rewrites a dated entry
+- `state.md` is a short snapshot, rewritten in place, and holds five things: the current version in a line or two; what works on each platform and when that was last checked; toolchain and dependency versions; known gaps, pointing to the roadmap for detail; what is in progress now. No version log: history goes in `CHANGELOG.md`, and only there
 - [`docs/doc-health.md`](docs/doc-health.md) records every doc touched
 
 ## Scaffolding

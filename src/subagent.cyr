@@ -60,6 +60,7 @@ var _sub_names = 0;
 var _sub_args = 0;
 var _sub_args_len = 0;
 var _sub_seen = 0;
+var _sub_refused = 0;
 var _sub_answer = 0;             # the bounded copy handed back to the parent
 # 0.43.2: the child's OWN memory-recall storage. A child calls the same memory_context(task) the
 # parent did, and that writes THREE pieces of shared state — see the swap set below.
@@ -180,6 +181,7 @@ fn _sub_alloc() {
     _sub_args = alloc(AGENT_MAX_CALLS * AG_ARGS_CAP);
     _sub_args_len = alloc(AGENT_MAX_CALLS * 8);
     _sub_seen = alloc(AGENT_MAX_CALLS);
+    _sub_refused = alloc(AGENT_MAX_CALLS);
     _sub_answer = alloc(SUB_ANSWER_CAP);
     _sub_cite_buf = alloc(CITE_BUF_CAP);
     _sub_cite_ptrs = alloc(CITE_MAX * 2 * 8);
@@ -199,6 +201,7 @@ fn _sub_alloc() {
     if (_sub_args == 0) { return 0; }
     if (_sub_args_len == 0) { return 0; }
     if (_sub_seen == 0) { return 0; }
+    if (_sub_refused == 0) { return 0; }
     if (_sub_answer == 0) { return 0; }
     if (_sub_cite_buf == 0) { return 0; }
     if (_sub_cite_ptrs == 0) { return 0; }
@@ -242,6 +245,7 @@ var _sv_cite_n = 0; var _sv_cite_off = 0; var _sv_cite_buf = 0; var _sv_cite_ptr
 var _sv_cite_search_id = 0; var _sv_cite_fb_note_id = 0;
 var _sv_recall = 0;
 var _sv_work_full = 0;      # 0.44.3: the parent's over-cap flag — a tool round WRITES it, so it swaps
+var _sv_refused = 0; var _sv_refused_n = 0;   # 0.56.2: which of the parent's calls will not run. Its loop reads them after the child returns
 var _sv_finish = 0;         # 0.52.8 (audit A5): how the provider ended the round — a child round WRITES it now, so it swaps
 
 # _sub_enter: point every round-scoped buffer at the child's storage.
@@ -254,6 +258,7 @@ fn _sub_enter() {
     _sv_arr = _agent_arr_buf;
     _sv_ids = _ag_ids; _sv_names = _ag_names; _sv_args = _ag_args;
     _sv_args_len = _ag_args_len; _sv_seen = _ag_seen; _sv_max = _ag_max;
+    _sv_refused = _ag_refused; _sv_refused_n = _ag_refused_n;
     _sv_round_kind = _agent_round_kind; _sv_round_raw = _agent_round_raw; _sv_round_val = _agent_round_val;
     _sv_round_n = _agent_round_n;       _sv_round_status = _agent_round_status;
     _sv_roundlog_cur = _roundlog_cur;   _sv_roundlog_total = _roundlog_total;
@@ -278,6 +283,7 @@ fn _sub_enter() {
     _agent_arr_buf = _sub_arr;
     _ag_ids = _sub_ids; _ag_names = _sub_names; _ag_args = _sub_args;
     _ag_args_len = _sub_args_len; _ag_seen = _sub_seen; _ag_max = 0;
+    _ag_refused = _sub_refused; _ag_refused_n = 0;
     # CLOSE the parent's round for the duration. With no round open, roundlog_add_call is a no-op
     # (its only guard is `_roundlog_cur != 0`), so the child's calls neither pollute nor evict the
     # parent's. The child's tool activity is still fully visible — it goes to the t-ron/libro audit
@@ -304,6 +310,7 @@ fn _sub_exit() {
     _agent_arr_buf = _sv_arr;
     _ag_ids = _sv_ids; _ag_names = _sv_names; _ag_args = _sv_args;
     _ag_args_len = _sv_args_len; _ag_seen = _sv_seen; _ag_max = _sv_max;
+    _ag_refused = _sv_refused; _ag_refused_n = _sv_refused_n;
     _agent_round_kind = _sv_round_kind; _agent_round_raw = _sv_round_raw; _agent_round_val = _sv_round_val;
     _agent_round_n = _sv_round_n;       _agent_round_status = _sv_round_status;
     _roundlog_cur = _sv_roundlog_cur;   _roundlog_total = _sv_roundlog_total;

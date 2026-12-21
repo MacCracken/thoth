@@ -686,7 +686,7 @@ fn test_agent() {
     assert_eq(ag_over_cap(), 0, "the over-cap flag clears per round");
 
     # Arguments that overflow AG_ARGS_CAP are CUT, so what is left is not parseable JSON. Emitting it
-    # invoked a tool with a fabricated argument set; now the slot is dropped and named.
+    # invoked a tool with a fabricated argument set. 0.56.2: the call goes back with none, and its result says why.
     _ag_reset();
     var big = alloc(AG_ARGS_CAP + 512);
     var bo = _append_cstr_cap(big, 0, AG_ARGS_CAP + 512, "{\"index\":0,\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"");
@@ -698,7 +698,8 @@ fn test_agent() {
     assert_eq(ag_oversize(), 1, "arguments past AG_ARGS_CAP are flagged");
     var abo[1024];
     _ag_build_array(&abo);
-    assert(streq(&abo, "[]"), "a slot with CUT arguments is never emitted (it would not be valid JSON)");
+    assert(streq(&abo, "[{\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}}]") == 1, "a call with CUT arguments is echoed with none of them");
+    assert(_ui_contains(ag_refused_text(0), "over 131071 bytes") == 1, "...and its result names the limit");
 
     # 0.44.4 — THE NAME CAP IS SHARED BY BOTH EXECUTORS, BY CONSTRUCTION.
     # 0.44.3 gave the PARALLEL path a tool-name guard (t-ron copies the name into its audit ring
@@ -2930,9 +2931,9 @@ fn test_project() {
     assert_eq(hooks_pre_tool("shell", "l1\nl2"), 1, "a newline in THOTH_ARGS reaches the hook as a newline (it used to become a space)");
     _cfg_hook_pre_tool = "test \"$THOTH_TOOL\" = \"we\\\"ird\"";
     assert_eq(hooks_pre_tool("we\"ird", "{}"), 1, "a double quote in THOTH_TOOL reaches the hook as itself");
-    # (c) the child's environment is ONLY the facts (no inherited PATH — the shell's own default, as before)
-    _cfg_hook_pre_tool = "test -z \"$HOME\"";
-    assert_eq(hooks_pre_tool("shell", "{}"), 1, "the hook does not inherit thoth's environment (HOME is unset in it)");
+    # (c) the child's environment is child_env's list and the facts, not thoth's own (0.56.2; it was the facts alone)
+    _cfg_hook_pre_tool = "test \"$TERM\" = dumb && test -z \"$OLDPWD$CYRIUS_HOME$THOTH_T_NOT_PASSED\"";
+    assert_eq(hooks_pre_tool("shell", "{}"), 1, "a hook gets the named list and nothing else of thoth's environment");
     # (d) the truncation flag: a value past the scratch is clamped and announced, one within it is not
     var huge = alloc(HOOK_ENV_CAP + 1024);
     var hi = 0;
@@ -2941,7 +2942,9 @@ fn test_project() {
     _cfg_hook_pre_tool = "test \"$THOTH_ARGS_TRUNCATED\" = 1";
     assert_eq(hooks_pre_tool("edit", huge), 1, "a THOTH_ARGS past the environment scratch is clamped and THOTH_ARGS_TRUNCATED=1 is set");
     _cfg_hook_pre_tool = "test -z \"$THOTH_ARGS_TRUNCATED\"";
-    assert_eq(hooks_pre_tool("edit", big_args), 1, "...while a THOTH_ARGS at AGENT_ARGS_MAX arrives whole, no flag");
+    store8(big_args + (HOOK_ENV_CAP - 4096), 0);
+    assert_eq(hooks_pre_tool("edit", big_args), 1, "...while one the scratch has room for arrives whole, no flag");
+    store8(big_args + (HOOK_ENV_CAP - 4096), 0x61);
     # (e) 0.52.6 (audit F3): a tool name past the scratch — post_tool runs for a call the name check refused, with the
     # full name — is cut at AGENT_NAME_MAX and flagged, and THOTH_ARGS still arrives (the name used to fill the whole
     # scratch, and the next envp pointer landed one byte past it: execve exported the heap there, THOTH_ARGS was lost)
@@ -3089,26 +3092,32 @@ fn test_project() {
     var crb = alloc(256);
     var crn = file_read_all(cpf, crb, 255); store8(crb + crn, 0);
     assert(streq(crb, "CLOBBERED") == 1, "the file really was changed");
+    assert_eq(ckpt_restore_one(0), CKPT_CHANGED, "bytes thoth has not said it wrote are not undone (0.56.2)");
+    ckpt_wrote(cmut, strlen(cmut));
     assert_eq(ckpt_restore_one(0), 1, "restore reports success");
+    assert_eq(ckpt_count(), 0, "...and the entry is spent");
     crn = file_read_all(cpf, crb, 255); store8(crb + crn, 0);
     assert(streq(crb, "original contents") == 1, "the ORIGINAL bytes came back");
     # a file that did not exist: the undo is a DELETE, not a restore
     var cpnew = "_thoth_ckpt_new.txt";
     xunlink(cpnew);
     assert_eq(ckpt_capture(cpnew, 8), 1, "capture of a not-yet-existing file succeeds");
-    assert_eq(ckpt_snap_at(1), 0 - 1, "...and records snapshot -1 (did not exist)");
+    assert_eq(ckpt_snap_at(0), 0 - 1, "...and records snapshot -1 (did not exist)");
     var cnb = "brand new";
     file_write_atomic(cpnew, cnb, strlen(cnb));
+    ckpt_wrote(cnb, strlen(cnb));
     assert_eq(file_exists(cpnew), 1, "the new file exists");
-    assert_eq(ckpt_restore_one(1), 1, "restore of a created file succeeds");
+    assert_eq(ckpt_restore_one(0), 1, "restore of a created file succeeds");
     assert_eq(file_exists(cpnew), 0, "...and the undo REMOVED it, rather than restoring nothing");
     # turn-scoped restore: two writes to one file in one turn must land on the OLDEST snapshot
     ckpt_reset();
     file_write_atomic(cpf, "v1", 2);
     ckpt_capture(cpf, 9);
     file_write_atomic(cpf, "v2", 2);
+    ckpt_wrote("v2", 2);
     ckpt_capture(cpf, 9);
     file_write_atomic(cpf, "v3", 2);
+    ckpt_wrote("v3", 2);
     assert_eq(ckpt_last_turn(), 9, "last turn reported");
     assert_eq(ckpt_restore_turn(9), 2, "both checkpoints from the turn are restored");
     crn = file_read_all(cpf, crb, 255); store8(crb + crn, 0);
@@ -3989,8 +3998,10 @@ fn test_par_post_tool_whole() {
     while (i < 300) { store8(e + i, 0xC3); store8(e + i + 1, 0xA9); i = i + 2; }
     store8(e + 300, 0);
     hooks_post_tool(e, "{}");
-    var tv = load64(&_hook_envp + 8);
-    assert_eq(cstr_starts_with(tv, "THOTH_TOOL="), 1, "premise: envp[1] is THOTH_TOOL");
+    var ti = 0;
+    while (load64(&_hook_envp + ti * 8) != 0) { if (cstr_starts_with(load64(&_hook_envp + ti * 8), "THOTH_TOOL=") == 1) { break; } ti = ti + 1; }
+    var tv = load64(&_hook_envp + ti * 8);
+    assert(tv != 0, "premise: THOTH_TOOL is in the block");
     var last = load8(tv + strlen(tv) - 1) & 255;
     assert_eq(((last & 0xC0) == 0xC0), 0, "THOTH_TOOL cut at 255 bytes ends on a whole character (a dangling 0xC3, 0.52.7)");
     _cfg_daimon_url = sv_daimon; _cfg_hook_post_tool = sv_post; _cfg_hook_pre_tool = sv_pre;

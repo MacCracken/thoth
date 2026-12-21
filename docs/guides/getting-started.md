@@ -77,7 +77,7 @@ removed). Both drive the same dispatch loop. The prompt below is shown as `{(o> 
 {(o> /reload             re-read .thoth/config.cyml mid-session (hot fields apply)
 {(o> /context            the context window — what this turn will carry, and what is being dropped
 {(o> /compact            summarize the conversation so far to reclaim context
-{(o> /rewind [n]         undo the model's file writes from a checkpoint (the write tools' undo)
+{(o> /rewind [n|last]    undo the model's file writes, one or a turn at a time; a file changed since is left alone
 {(o> /fork               branch the current conversation into a new one from this point
 {(o> /grants [clear]     the session's authorization grants (an 'a' at a confirm prompt); clear revokes them — read roots are listed by a bare /allow
 {(o> /resources          list the MCP resources daimon's hosts expose

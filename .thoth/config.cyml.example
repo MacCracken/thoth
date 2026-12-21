@@ -40,6 +40,7 @@
 #     [log].file / [history].file / [session].file                 unjailed paths thoth writes/truncates
 #     [history].size                                               how much of that file survives (0.52.6)
 #     [memory].enabled                                             the ungated memory injection (0.52.6)
+#     [shell].env                                                  which of your variables a command may read (0.56.2)
 #     [toolpin].enabled / file / durable                           the rug-pull defence and its trust record (0.51.0)
 #
 # The reason is blunt: a `git clone` reproduces `<repo>/.thoth/config.cyml`, so before this a repository
@@ -126,9 +127,10 @@ model = "claude-haiku-5-5"
 # spend — raise it deliberately.
 # max_iters = 24
 
-# compact_at — auto-compact once the session's token total crosses this (0.40.0).
+# compact_at — auto-compact each time the session has spent this many tokens since
+# the last compaction (0.40.0; it counts from the last one since 0.56.2).
 # Off by default. Summarizes the older turns into a recap and stops sending them,
-# announcing when it acts. A TOKEN threshold, deliberately: the byte budget below
+# announcing when it acts. A long stretch takes one small model call per 24 KB. A TOKEN threshold, deliberately: the byte budget below
 # is about what fits in one request, this is about what the session has COST.
 # compact_at = 150000
 
@@ -380,6 +382,7 @@ model = "claude-haiku-5-5"
 # 0.53.3 each run is authorized under the reserved name `thoth_verify`: a policy
 # allows it or the confirm asks, and one-shot with neither does not run it. Esc stops a running check (0.52.0): the result
 # says INTERRUPTED and the change stays UNVERIFIED; /state reads "last interrupted", not FAILED.
+# It runs with your PATH and HOME (0.56.2; see [shell].env for the list and for more).
 # [verify]
 # command = "cyrius test"       # double-quoted; see the [hooks] quoting note below
 # timeout_ms = 120000
@@ -394,10 +397,11 @@ model = "claude-haiku-5-5"
 # Event facts arrive in the ENVIRONMENT — THOTH_EVENT, THOTH_TOOL, THOTH_ARGS —
 # never spliced into your command, because a tool name is text the MODEL chose.
 # 0.45.6: they are the hook's environment BLOCK (byte for byte — a quote or a
-# newline in the arguments arrives as itself), the command runs untouched, and
-# the hook's environment holds ONLY these facts (no PATH inherited — the shell's
-# own default, as before). THOTH_ARGS_TRUNCATED=1 is set if the arguments had
-# to be clamped. Read them quoted: "$THOTH_ARGS".
+# newline in the arguments arrives as itself), and the command runs untouched.
+# Beside them a hook gets what every command does (0.56.2): your PATH, HOME and
+# the few names listed under [shell].env, never thoth's whole environment.
+# THOTH_ARGS_TRUNCATED=1 is set if the arguments had to be clamped (past about
+# 120 KB). Read them quoted: "$THOTH_ARGS".
 #
 # A pre_tool hook is a deterministic, code-enforced deny a prompt cannot argue
 # with. It can only ever DENY: it runs alongside the t-ron gate, so the strictest
@@ -610,6 +614,9 @@ model = "claude-haiku-5-5"
 # and from the mneme memory seam (durable facts). Interactive-only (one-shot never persists);
 # the REPL, the TUI and (0.48.0) `thoth gui` all bind it. Off by default.
 #
+# Two thoths may share one file (0.56.2): a save takes a lock (`<file>.lock`, left beside it) and folds in what the other
+# has saved since. A conversation both went on with is kept twice, the second as `<title> (2)`.
+#
 # SECURITY — this writes the whole conversation in PLAINTEXT — the model's chain-of-thought
 # included, which can restate more of your prompt than the reply did — so it is MORE sensitive
 # than the input history. It is written mode 0600 (owner-only) on POSIX, through a temp file and a
@@ -760,6 +767,11 @@ model = "claude-haiku-5-5"
 #                the result naming the operator's stop; the same bound governs a captured /run.
 #   max_output — max bytes of captured output surfaced to the model; more is truncated with a marker
 #                (default 65536 = 64 KiB; clamped to 1048576). Binary NUL bytes are scrubbed to spaces.
+#   env        — names of environment variables a command gets besides the ones it always does (0.56.2). GLOBAL-ONLY.
+#                Every command thoth runs (this tool, /run, [verify], [hooks]) gets your PATH, HOME, USER, LOGNAME, SHELL,
+#                LANG, LC_ALL, LC_CTYPE, TZ and TMPDIR, and a TERM. Nothing else of thoth's environment goes with it, because
+#                that can hold provider keys and the model writes the command. Name what your toolchain needs:
+#                CARGO_HOME, GOPATH, JAVA_HOME. A name here is readable by anything the model runs.
 #
 # [shell] deny / allow are optional glob guardrails, checked LOCALLY and BEFORE t-ron (so a deny-list
 # holds even with no policy). The canonical form is a TOML array of glob strings under [shell]:
@@ -769,8 +781,7 @@ model = "claude-haiku-5-5"
 # must match one). These are a COARSE convenience speed-bump against obvious footguns, NOT a sandbox —
 # a shell can cd / chain / base64-decode around a string glob. Real containment is: default-off, your
 # trust decision to enable, the t-ron policy, and running thoth itself under OS-level confinement.
-# Residual limit (documented, not faked): the capture temp file lives in world-writable /tmp
-# (O_CREAT|O_EXCL, which defeats a pre-planted file or symlink; created 0600 since 0.39.0). A command that exceeds the timeout is killed by PROCESS
+# Output is captured through a pipe (0.53.3); no file is written. A command that exceeds the timeout is killed by PROCESS
 # GROUP (0.20.1: kill(-pgid, SIGKILL)), so a backgrounded child dies with the shell.
 #
 # Back-compat: the legacy `[shell.deny]`/`[shell.allow]` SECTION form (each line `label = "glob"`, the
@@ -783,6 +794,7 @@ model = "claude-haiku-5-5"
 # max_output = 65536
 # deny       = ["*rm -rf*", "* | sh", "*curl*|*sh"]
 # allow      = ["git *", "cyrius *", "ls*"]
+# env        = ["CARGO_HOME", "GOPATH"]
 #
 # Legacy section form (used only when the array key above is absent):
 # [shell.deny]

@@ -3,7 +3,7 @@
 #
 # agnosai is a full multi-agent orchestration engine — 111 modules, a 37,595-line `dist/agnosai.cyr`.
 # thoth vendors NONE of that. It takes exactly one lean profile, `[lib.guard]` (agnosai 2.0.7+), about
-# 1,400 lines: the output filter, the prompt guard, and the case, UTF-8 and log helpers they use. That supplies the
+# 1,700 lines: the output filter, the prompt guard, and the case, UTF-8 and log helpers they use. That supplies the
 # secret/PII scanner and redactor behind thoth's `[redact]` surface (0.40.0, T1-3).
 #
 # ⚠ WHY A PROFILE AND NOT THE FULL BUNDLE. Two independent reasons, both measured:
@@ -25,10 +25,10 @@
 # `cyrius.cyml [deps].stdlib` gained `unicode` at 0.40.0. Its other leaves (alloc/io/str/string/vec/
 # sakshi) were already declared.
 #
-# Usage: ./scripts/sync-agnosai.sh [tag]   (default: 2.8.6)
+# Usage: ./scripts/sync-agnosai.sh [tag]   (default: 2.8.7)
 set -euo pipefail
 
-TAG="${1:-2.8.6}"
+TAG="${1:-2.8.7}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="$REPO_ROOT/src/vendor/agnosai-guard.cyr"
 

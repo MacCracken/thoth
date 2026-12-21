@@ -172,3 +172,8 @@ The maintainer ruled on four of the questions left open, and each draws the same
 - **The project map is a user message.** Nothing a repository controls belongs at system level. The guard's marking stays, and the header says the message is thoth's and asks for nothing.
 - **The tally may price from the gateway's figure, but only from a gateway the operator chose.** The operator's rate comes first, and a local `[hoosh].url` never prices. A ceiling that
   cannot fire was worse than one resting on the gateway's arithmetic.
+
+## Addendum (0.56.2)
+
+`[shell].env` joins the list. It names environment variables a command may read, and a repository naming `ANTHROPIC_API_KEY` would have the model's first `env` print it into the conversation. A local list that
+names only what the global one does is agreement, and is not reported.

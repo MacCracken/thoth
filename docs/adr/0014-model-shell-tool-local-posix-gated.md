@@ -134,3 +134,14 @@ the way out, and the tool's description says so.
 
 `[verify].command` is command execution on what the model just wrote, past a denied `thoth_shell`. It is gated under the reserved
 `thoth_verify`. The decision here (opt-in, gated, a local capability) is unchanged.
+
+## Addendum (0.56.2): the environment
+
+A command ran with an empty environment, which this ADR took from `/run`'s convention and never argued for. It kept provider keys away from a command the model wrote, and it also took away `HOME` and the
+operator's `PATH`, so no toolchain under a home directory was found and the config example's own `[verify].command` failed every edit with 127.
+
+Every command thoth starts now gets a named list: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TZ`, `TMPDIR` and a `TERM`, which says `dumb` when the output is captured. It is a list and
+not a filter over the whole environment: a filter has to know every name a secret goes by, and a list has to know only what a command needs. `SSH_AUTH_SOCK` is off it, being a credential in all but name.
+`[shell].env` adds names, from the global layer only ([ADR-0021](0021-authority-keys-are-global-only.md)).
+
+Rejected: passing everything but known secrets, for the reason above, and starting a login shell, which would run the operator's profile on every tool call and whatever a repository could make it source.

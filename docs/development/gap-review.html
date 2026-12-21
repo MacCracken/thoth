@@ -224,7 +224,7 @@
       <div class="meta">
         <span>companion to roadmap.md</span>
         <span>Tiers 1&ndash;3 shipped in 0.40.0 / 0.41.0 / 0.42.0</span>
-        <span>current as of 0.56.1</span>
+        <span>current as of 0.56.2</span>
       </div>
     </header>
 
@@ -236,7 +236,7 @@
     </div>
     <p>Every candidate gap was checked against thoth&rsquo;s own source <em>before</em> being called missing, and against current upstream docs rather than recalled ones. Where thoth is ahead of the field, that is said too &mdash; this is a gap review, not a case for rewriting things that work.</p>
 
-    <p>The 2026-12-20 pass read the field, thoth&rsquo;s source and its siblings again, on 0.56.1. What it found wrong in thoth was run against the real binary before it was written down: those are repair batches 20 to 22 on the roadmap. The gaps are 10 to 24 below.</p>
+    <p>The 2026-12-20 pass read the field, thoth&rsquo;s source and its siblings again, on 0.56.1. What it found wrong in thoth was run against the real binary before it was written down. The worst of it was repaired in 0.56.2, and the rest is batch 21 on the roadmap. The gaps are 10 to 24 below.</p>
 
     <h2 id="field"><span class="num">December 2026</span>Where the field is</h2>
     <ul class="plain">
@@ -332,13 +332,13 @@
 
     <div class="rec" style="--tier: var(--crit)">
       <div class="rec-head"><span class="rec-id">11</span><h3>What a turn leaves behind, and room inside one <span style="font-weight:400">(medium to large)</span></h3><span class="chip c-missing">missing</span></div>
-      <p>The next turn sees the operator&rsquo;s words and the final reply only. Tool calls, their results and the text beside them are dropped (reproduced: after &ldquo;fix the first bug&rdquo;, &ldquo;now the second one&rdquo; arrives with no trace of the file that was read), so the model reads everything again. Batch 20 keeps a turn that failed; this is about a turn that worked.</p>
+      <p>The next turn sees the operator&rsquo;s words and the final reply only. Tool calls, their results and the text beside them are dropped (reproduced: after &ldquo;fix the first bug&rdquo;, &ldquo;now the second one&rdquo; arrives with no trace of the file that was read), so the model reads everything again. A turn that stopped early is kept with a list of what it did; this is about one that finished.</p>
       <p>Inside a turn nothing is ever pruned: at 384 KB the turn ends. Nothing knows the model&rsquo;s window either, though hoosh publishes it, so a 32K local model can be sent far more than it holds, and a 1M model gets 76 KB of history. The order the evidence supports: cap each result, drop the oldest results first, summarize last.</p>
     </div>
 
     <div class="rec" style="--tier: var(--crit)">
       <div class="rec-head"><span class="rec-id">12</span><h3>Read, search and edit <span style="font-weight:400">(small each)</span></h3><span class="chip c-partial">partial</span></div>
-      <p><code>read_file</code> returns the first 64 KB with no offset, so the model cannot read most of thoth&rsquo;s own <code>agent.cyr</code>. <code>search</code> is literal, ignores <code>.gitignore</code>, and matches a glob on the file name alone, so <code>src/**/*.ts</code> answers &ldquo;no matches&rdquo; (reproduced). <code>edit</code> makes one replacement a call, <code>create_file</code> cannot make a directory, and nothing moves or deletes. <code>[verify]</code> runs after every write, so a five-file change runs the suite five times on broken states.</p>
+      <p><code>read_file</code> returns the first 64 KB with no offset, so the model cannot read most of thoth&rsquo;s own <code>agent.cyr</code>. <code>search</code> is literal, ignores <code>.gitignore</code>, and matches a glob on the file name alone, so <code>src/**/*.ts</code> answers &ldquo;no matches&rdquo; (reproduced). <code>edit</code> makes one replacement a call, <code>create_file</code> cannot make a directory, and nothing moves or deletes. <code>[verify]</code> runs after every write, so a five-file change runs the suite five times on broken states. A reply&rsquo;s ceiling is 4,096 tokens unless <code>[hoosh].max_tokens</code> says otherwise, about 16 KB, so a longer new file takes a <code>create_file</code> and then edits.</p>
       <p>Worth having: a line range, a regular expression, path globs, <code>replace_all</code>, parent directories, and verification once a round.</p>
     </div>
 
@@ -396,7 +396,7 @@
 
     <div class="rec" style="--tier: var(--lapis)">
       <div class="rec-head"><span class="rec-id">23</span><h3>The bhava mood loop <span style="font-weight:400">(medium, after question 6)</span></h3><span class="chip c-missing">missing</span></div>
-      <p>bhava 3.1.3 is in Cyrius, so nothing upstream holds this now. Tried in a scratch copy of 0.56.1: <code>dist/bhava.cyr</code> (1.5 MB of source) builds on x86_64, aarch64 and AGNOS once <code>log_init</code> is renamed in thoth, because bhava needs the stdlib&rsquo;s <code>log</code>, which has one too. It adds 826 KB to the binary, or 224 KB with dead code removed.</p>
+      <p>bhava 3.1.3 is in Cyrius, so nothing upstream holds this now. Tried in a scratch copy of 0.56.1, on cyrius 6.7.18: <code>dist/bhava.cyr</code> (1.5 MB of source) builds on x86_64, aarch64 and AGNOS once <code>log_init</code> is renamed in thoth, because bhava needs the stdlib&rsquo;s <code>log</code>, which has one too. It adds 826 KB to the binary, or 224 KB with dead code removed.</p>
       <p>The loop is two calls: <code>bhv_apply_sentiment_feedback</code> moves a mood that decays over minutes, and <code>bhv_compose_mood_prompt</code> writes one of twelve fixed lines. An angry message gave &ldquo;Be terse and impatient. Cut to the point. Tolerate no fluff.&rdquo;, and a plain bug report stayed calm. Those lines steer the work as well as the voice. The line must go last in the request, or it breaks the prefix gap 10 needs.</p>
       <p>There is no working behaviour to copy: SecureYeoman&rsquo;s loop reads the assistant&rsquo;s own reply, and its bhava binding has returned null since the native module went. A <code>[lib.mood]</code> profile in bhava would spare the rename and most of the source. agnosai takes the personality half only.</p>
     </div>

@@ -62,7 +62,7 @@ var HOOSH_ACC_CAP = 65536;         # the first allocation
 var HOOSH_ACC_MAX = 4194304;       # 4 MiB
 var _hoosh_reply_gen = 0;          # 0.54.2: moves when the reply buffer starts over, for what holds a position in it (the window's index)
 fn hoosh_reply_gen() { return _hoosh_reply_gen; }
-fn _hoosh_acc_reset() { _hoosh_reply_gen = _hoosh_reply_gen + 1; _hoosh_acc_len = 0; _hoosh_acc_cut = 0; _hoosh_resp_bad = 0; net_stall_clear(); _reason_acc_reset(); _hoosh_finish = HOOSH_FIN_NONE; return 0; }   # 0.35.2: reasoning resets with the reply (turn start + each round); 0.52.7: so does the finish reason
+fn _hoosh_acc_reset() { _hoosh_reply_gen = _hoosh_reply_gen + 1; _hoosh_acc_len = 0; _hoosh_acc_cut = 0; _hoosh_resp_bad = 0; _hoosh_bad_frames = 0; _hoosh_cut = 0; net_stall_clear(); _reason_acc_reset(); _hoosh_finish = HOOSH_FIN_NONE; return 0; }   # 0.35.2: reasoning resets with the reply (turn start + each round); 0.52.7: so does the finish reason
 
 # hoosh_last_reply / _len (0.11.0): the most recent turn's full assistant text and
 # its byte length (the blocking path copies the parsed content here, streaming
@@ -328,34 +328,6 @@ fn _json_escape_n_into_cap(dst, off, cap, src, src_len) {
     return off;
 }
 
-# _json_utf8_len: the length of the well-formed UTF-8 sequence at src[i], 0 if there is none (RFC 3629: no overlongs, no
-# surrogates, nothing past U+10FFFF). Pure.
-fn _json_utf8_len(src, i, n) {
-    var b = load8(src + i) & 255;
-    var want = 0;
-    var lo = 128;
-    var hi = 191;
-    if ((b >= 0xC2) && (b <= 0xDF)) { want = 2; }
-    elif ((b >= 0xE0) && (b <= 0xEF)) {
-        want = 3;
-        if (b == 0xE0) { lo = 0xA0; }
-        if (b == 0xED) { hi = 0x9F; }
-    } elif ((b >= 0xF0) && (b <= 0xF4)) {
-        want = 4;
-        if (b == 0xF0) { lo = 0x90; }
-        if (b == 0xF4) { hi = 0x8F; }
-    } else { return 0; }
-    if ((i + want) > n) { return 0; }
-    var c = load8(src + i + 1) & 255;
-    if ((c < lo) || (c > hi)) { return 0; }
-    var k = 2;
-    while (k < want) {
-        c = load8(src + i + k) & 255;
-        if ((c < 128) || (c > 191)) { return 0; }
-        k = k + 1;
-    }
-    return want;
-}
 
 # _json_escape_into_cap: the NUL-terminated wrapper (escape up to the first 0 byte) for untrusted (model/MCP)
 # cstrings. Delegates to the length-bounded core `_json_escape_n_into_cap` at strlen(src). Pure. (0.37.0: this is
@@ -541,6 +513,7 @@ var _hoosh_compact_floor = 0;
 fn hoosh_compact_floor() { return _hoosh_compact_floor; }
 fn hoosh_compact_floor_set(n) { if (n < 0) { n = 0; } _hoosh_compact_floor = n; return 0; }
 fn hoosh_compact_floor_clear() { _hoosh_compact_floor = 0; return 0; }
+fn hoosh_compact_floor_shift() { if (_hoosh_compact_floor > 0) { _hoosh_compact_floor = _hoosh_compact_floor - 1; } return 0; }   # 0.56.2: the oldest message is gone, so every index is one less
 
 fn _hoosh_history_start(cap) {
     var n = session_history_len();
@@ -599,13 +572,14 @@ fn hoosh_ctx_budget_kib() { return hoosh_ctx_budget() / 1024; }
 # into the user's reply), session history, the reply sink / mdhl / feed, or intr. It shares only the write-once
 # url/auth caches and uses its OWN request buffer — _hoosh_req holds the turn's serialized request. Shaped after
 # hoosh_catalog_fetch (silent, data-returning, one error global). Usage IS accounted: the user really spent it.
-var HOOSH_SUM_REQ_CAP = 32768;      # own buffer — NEVER _hoosh_req
+var HOOSH_SUM_REQ_CAP = 163840;     # own buffer — NEVER _hoosh_req. 0.56.2: a whole HOOSH_SUM_SPAN_CAP at six bytes escaped for one
 var HOOSH_SUM_MAX_TOKENS = 400;     # a recap is short; NOT HOOSH_MAX_TOKENS (4096)
 var HOOSH_SUM_OK = 0;
 var HOOSH_SUM_TRANSPORT = 1;
 var HOOSH_SUM_HTTP = 2;
 var HOOSH_SUM_EMPTY = 3;
 var HOOSH_SUM_STOPPED = 4;
+var HOOSH_SUM_BUDGET = 5;
 var _hoosh_sum_req = 0;
 var _hoosh_sum_err = 0;
 fn hoosh_recap_err() { return _hoosh_sum_err; }
@@ -619,6 +593,7 @@ fn hoosh_recap_err_msg(code) {
     if (code == HOOSH_SUM_HTTP) { return "the gateway returned an HTTP error"; }
     if (code == HOOSH_SUM_EMPTY) { return "the gateway returned no recap text"; }
     if (code == HOOSH_SUM_STOPPED) { return "stopped by the operator"; }
+    if (code == HOOSH_SUM_BUDGET) { return "the [budget] ceiling was reached"; }
     return "no recap was produced";
 }
 var HOOSH_SUM_SYS = "You compress conversation history. Reply with a terse third-person recap of the exchange below: decisions made, facts established, and open threads. No preamble, no markdown, under 150 words.";
@@ -688,8 +663,74 @@ fn hoosh_recap_call(span) {
 # than re-reading the whole history. No-op unless [hoosh].summarize is on AND the framer is actually skipping. On
 # any failure the recap is left as-is: an honest gap, never a faked one.
 var COMPACT_AUTO_KEEP = 8;          # 0.40.0 (T1-5): messages the auto-trigger keeps verbatim
-var HOOSH_SUM_SPAN_CAP = 12288;
+var HOOSH_SUM_SPAN_CAP = 24576;     # one call's worth of conversation, about 6k tokens
+var HOOSH_SUM_MSG_HEAD = 49152;     # a message longer than head + tail is read at both ends, with a mark between
+var HOOSH_SUM_MSG_TAIL = 16384;
 var _hoosh_sum_span = 0;
+
+# _hoosh_recap_fold (0.56.2): bring the recap forward to cover [0, target), and return what it covers when done.
+#
+# ⚠ THE RECAP USED TO COVER WHAT IT HAD NOT READ. The span was one 12 KB buffer that stopped taking text when full, and the recap was
+# then recorded as covering every message asked for: /compact over 48 KB summarized the first 12, dropped the rest and reported
+# success. A range is folded now a span at a time, each call given the recap so far and the messages after it, and `covers` moves
+# only to a message the last call read to its end. A call that fails leaves the coverage where the one before it put it, so the
+# caller can move the floor that far and no further.
+fn _hoosh_recap_fold(target) {
+    if (_hoosh_sum_span == 0) { _hoosh_sum_span = alloc(HOOSH_SUM_SPAN_CAP); }
+    if (_hoosh_sum_span == 0) { _hoosh_sum_err = HOOSH_SUM_EMPTY; return session_recap_covers(); }
+    var b = _hoosh_sum_span;
+    var cap = HOOSH_SUM_SPAN_CAP;
+    var rec = session_recap();
+    var i = session_recap_covers();
+    var at = 0;                                                    # how far into message `i` the last span got
+    while (i < target) {
+        if (budget_status() != BUDGET_OK) { _hoosh_sum_err = HOOSH_SUM_BUDGET; return session_recap_covers(); }   # each call is spend: rule 1, check before it
+        var off = 0;
+        if (rec != 0) {
+            off = _append_cstr_cap(b, off, cap, "Earlier recap:\n");
+            off = _append_cstr_cap(b, off, cap / 3, rec);           # a recap is short; one that is not must leave room to go on
+            off = _append_cstr_cap(b, off, cap, "\n\nNewer exchange:\n");
+        }
+        var took = 0;
+        var go = 1;
+        while ((go == 1) && (i < target)) {
+            var c = session_history_content(i);
+            var clen = strlen(c);
+            var end = clen;
+            if ((clen > (HOOSH_SUM_MSG_HEAD + HOOSH_SUM_MSG_TAIL)) && (at < HOOSH_SUM_MSG_HEAD)) { end = HOOSH_SUM_MSG_HEAD; }
+            var room = cap - 1 - off - 64;                          # 64: the role line and the mark
+            if (((end - at) > room) && (took == 1)) { go = 0; }     # it starts the next span whole
+            else {
+                off = _append_cstr_cap(b, off, cap, session_history_role(i));
+                if (at > 0) { off = _append_cstr_cap(b, off, cap, " (continued)"); }
+                off = _append_cstr_cap(b, off, cap, ": ");
+                var take = end - at;
+                if (take > room) {
+                    take = room;
+                    while ((take > 1) && ((load8(c + at + take) & 0xC0) == 0x80)) { take = take - 1; }   # never inside a character
+                    go = 0;
+                }
+                memcpy(b + off, c + at, take);
+                off = off + take;
+                at = at + take;
+                took = 1;
+                if ((at == HOOSH_SUM_MSG_HEAD) && (end < clen)) {
+                    off = _append_cstr_cap(b, off, cap, " [... the middle is left out ...] ");
+                    at = clen - HOOSH_SUM_MSG_TAIL;
+                    while ((at < clen) && ((load8(c + at) & 0xC0) == 0x80)) { at = at + 1; }
+                    go = 0;
+                }
+                if (at >= clen) { off = _append_cstr_cap(b, off, cap, "\n"); i = i + 1; at = 0; }
+            }
+        }
+        if (off > (cap - 1)) { off = cap - 1; }
+        store8(b + off, 0);
+        rec = hoosh_recap_call(b);
+        if (rec == 0) { return session_recap_covers(); }
+        if (at == 0) { session_set_recap(rec, i); }                 # mid-message: not covered until it has been read to its end
+    }
+    return session_recap_covers();
+}
 fn hoosh_recap_ensure(hist_cap) {
     if (config_hoosh_summarize() == 0) { return 0; }
     if (config_hoosh_history() == 0) { return 0; }
@@ -697,28 +738,8 @@ fn hoosh_recap_ensure(hist_cap) {
     if (start <= 0) { return 0; }                                  # nothing skipped -> nothing to recap
     var covers = session_recap_covers();
     if (covers == start) { return 0; }                             # cached recap already covers the skipped range
-    if (covers > start) { session_recap_clear(); covers = 0; }     # the tail shrank (rewind) -> re-derive
-    if (_hoosh_sum_span == 0) { _hoosh_sum_span = alloc(HOOSH_SUM_SPAN_CAP); }
-    var cap = HOOSH_SUM_SPAN_CAP;
-    var off = 0;
-    var prev = session_recap();
-    if (prev != 0) {
-        off = _append_cstr_cap(_hoosh_sum_span, off, cap, "Earlier recap:\n");
-        off = _append_cstr_cap(_hoosh_sum_span, off, cap, prev);
-        off = _append_cstr_cap(_hoosh_sum_span, off, cap, "\n\nNewer exchange:\n");
-    }
-    var i = covers;
-    while (i < start) {
-        off = _append_cstr_cap(_hoosh_sum_span, off, cap, session_history_role(i));
-        off = _append_cstr_cap(_hoosh_sum_span, off, cap, ": ");
-        off = _append_cstr_cap(_hoosh_sum_span, off, cap, session_history_content(i));
-        off = _append_cstr_cap(_hoosh_sum_span, off, cap, "\n");
-        i = i + 1;
-    }
-    store8(_hoosh_sum_span + off, 0);
-    var rec = hoosh_recap_call(_hoosh_sum_span);
-    if (rec == 0) { return 0; }                                    # degrade: keep what we had; the gap stays honest
-    session_set_recap(rec, start);
+    if (covers > start) { session_recap_clear(); }                 # the tail shrank (rewind) -> re-derive
+    _hoosh_recap_fold(start);                                      # short of `start` on a failure: the gap stays honest
     return 0;
 }
 
@@ -730,8 +751,9 @@ fn hoosh_recap_ensure(hist_cap) {
 # trigger: build the span, get one cheap recap, set the floor so the framer really does stop sending those
 # messages.
 #
-# Returns the number of messages compacted, 0 if there was nothing to do, or -1 if the recap call failed —
-# and on failure the floor is NOT moved. That ordering is the whole safety property: moving the floor
+# Returns the number of messages compacted, 0 if there was nothing to do, or -1 if no recap arrived. The floor
+# moves only as far as the recap reached (0.56.2: a call that fails part way leaves the rest being sent, and
+# hoosh_recap_err says why). That ordering is the whole safety property: moving the floor
 # first would drop history whose summary never arrived, silently losing the conversation. Degrade to
 # "nothing happened", never to "gone, and unsummarised".
 fn hoosh_compact_now(keep) {
@@ -745,39 +767,25 @@ fn hoosh_compact_now(keep) {
         hoosh_compact_floor_set(target);
         return 0;
     }
-    if (_hoosh_sum_span == 0) { _hoosh_sum_span = alloc(HOOSH_SUM_SPAN_CAP); }
-    if (_hoosh_sum_span == 0) { return 0 - 1; }
-    var cap = HOOSH_SUM_SPAN_CAP;
-    var off = 0;
-    var prev = session_recap();
-    if ((prev != 0) && (covers > 0)) {                             # fold incrementally, exactly as the auto path does
-        off = _append_cstr_cap(_hoosh_sum_span, off, cap, "Earlier recap:\n");
-        off = _append_cstr_cap(_hoosh_sum_span, off, cap, prev);
-        off = _append_cstr_cap(_hoosh_sum_span, off, cap, "\n\nNewer exchange:\n");
-    } else { covers = 0; }
-    var i = covers;
-    while (i < target) {
-        off = _append_cstr_cap(_hoosh_sum_span, off, cap, session_history_role(i));
-        off = _append_cstr_cap(_hoosh_sum_span, off, cap, ": ");
-        off = _append_cstr_cap(_hoosh_sum_span, off, cap, session_history_content(i));
-        off = _append_cstr_cap(_hoosh_sum_span, off, cap, "\n");
-        i = i + 1;
-    }
-    store8(_hoosh_sum_span + off, 0);
-    var rec = hoosh_recap_call(_hoosh_sum_span);
-    if (rec == 0) { return 0 - 1; }                                # recap failed -> floor UNMOVED, nothing lost
-    session_set_recap(rec, target);
-    hoosh_compact_floor_set(target);
-    return target - covers;
+    _hoosh_sum_err = HOOSH_SUM_OK;
+    var got = _hoosh_recap_fold(target);
+    if (got <= covers) { return 0 - 1; }                           # no recap arrived -> floor UNMOVED, nothing lost
+    if (got > _hoosh_compact_floor) { hoosh_compact_floor_set(got); }
+    _hoosh_compact_mark = session_tokens();
+    return got - covers;
 }
 
 # hoosh_compact_auto: the [hoosh].compact_at token trigger (0.40.0, T1-5). Called after a completed turn.
 # Silent no-op when unset or under the threshold. Announces when it acts — a conversation quietly losing
 # its older turns is exactly the surprise thoth's honest-degradation rule exists to prevent.
+# ⚠ 0.56.2: it tested the session's running total, which never falls, so from the first crossing on EVERY turn bought a recap: 14 turns, 10
+# of them. It counts from the last compaction now, so it acts each time another `compact_at` tokens have been spent.
+var _hoosh_compact_mark = 0;
+fn hoosh_compact_mark_clear() { _hoosh_compact_mark = 0; return 0; }   # /reset: the total it was measured from is gone
 fn hoosh_compact_auto() {
     var at = config_hoosh_compact_at();
     if (at <= 0) { return 0; }
-    if (session_tokens() < at) { return 0; }
+    if ((session_tokens() - _hoosh_compact_mark) < at) { return 0; }
     var n = session_history_len();
     if (n <= COMPACT_AUTO_KEEP) { return 0; }
     if ((n - COMPACT_AUTO_KEEP) <= session_recap_covers()) { return 0; }   # already compacted this far
@@ -787,27 +795,33 @@ fn hoosh_compact_auto() {
         ui_emit(ROLE_MUTED, "  [auto-compact skipped: the [budget] ceiling is reached — nothing summarized, nothing dropped]"); oprintln("");
         return 0;
     }
+    _hoosh_compact_mark = session_tokens();      # whatever comes of it: a gateway that fails recaps is not asked again next turn
     ui_emit(ROLE_MUTED, "  [auto-compact: "); ofmt_int(session_tokens());
     ui_emit(ROLE_MUTED, " tokens past [hoosh].compact_at — summarizing older turns]"); oprintln("");
     var done = hoosh_compact_now(COMPACT_AUTO_KEEP);
     if (done < 0) {
         ui_emit(ROLE_MUTED, "  [auto-compact failed: "); emit(hoosh_recap_err_msg(hoosh_recap_err()));
         ui_emit(ROLE_MUTED, " — nothing dropped]"); oprintln("");
+    } elif (hoosh_recap_err() != HOOSH_SUM_OK) {
+        ui_emit(ROLE_MUTED, "  [auto-compact stopped part way: "); emit(hoosh_recap_err_msg(hoosh_recap_err()));
+        ui_emit(ROLE_MUTED, " — the rest is still sent]"); oprintln("");
     }
     return 0;
 }
 
-# _hoosh_emit_recap: emit the overflow recap as a system message when one covers EXACTLY the range this framer is
-# skipping (`start`). Returns the new offset; `wrote` handling is the caller's. 0.36.4.
+# _hoosh_emit_recap: emit the overflow recap as a system message when it describes nothing this request still sends
+# (`start` is the first message it does send). Returns the new offset; `wrote` handling is the caller's. 0.36.4.
+# ⚠ 0.56.2: it had to cover EXACTLY the skipped range, so a recap dropped out for good as soon as anything else moved the start: the
+# 40-message cap, which shifts every index, or the byte budget passing the point /compact set. Its messages were gone from the
+# request by then, so the conversation lost them in silence. A recap short of the start is sent now, and says there is a gap.
 fn _hoosh_emit_recap(dst, off, cap, start, wrote) {
-    if (start <= 0) { return off; }
-    if (session_recap_covers() != start) { return off; }
+    if (_hoosh_has_recap(start) == 0) { return off; }
     var recap = session_recap();
-    if (recap == 0) { return off; }
     if (wrote == 1) { off = _append_cstr_cap(dst, off, cap, ","); }
     off = _append_cstr_cap(dst, off, cap, "{\"role\":\"system\",\"content\":\"");
     off = _json_escape_into_cap(dst, off, cap, "[earlier conversation, summarized] ");
     off = _json_escape_into_cap(dst, off, cap, recap);
+    if (session_recap_covers() < start) { off = _json_escape_into_cap(dst, off, cap, " [some messages after this summary are not shown]"); }
     off = _append_cstr_cap(dst, off, cap, "\"}");
     return off;
 }
@@ -827,9 +841,8 @@ fn _hoosh_emit_map(dst, off, cap, wrote) {
 }
 fn _hoosh_has_map() { var m = project_map_current(); if (m == 0) { return 0; } if (load8(m) == 0) { return 0; } return 1; }
 fn _hoosh_has_recap(start) {
-    if (start <= 0) { return 0; }
-    if (session_recap_covers() != start) { return 0; }
     if (session_recap() == 0) { return 0; }
+    if (session_recap_covers() > start) { return 0; }          # it would repeat messages the request still carries
     return 1;
 }
 
@@ -2292,9 +2305,24 @@ var _hoosh_frame_arena = 0;
 var _hoosh_stream_arena = 0;
 fn _hoosh_frame_parse(data) {
     if (_hoosh_frame_arena == 0) { _hoosh_frame_arena = arena_allocator_growable(16384); }
-    if (_hoosh_frame_arena == 0) { return bayan_json_v_parse_buf(data, strlen(data)); }
+    if (_hoosh_frame_arena == 0) { return json_parse_mended_a(default_alloc(), data, strlen(data)); }
     reset_via(_hoosh_frame_arena);
-    return bayan_json_v_parse_buf_a(_hoosh_frame_arena, data, strlen(data));
+    var v = json_parse_mended_a(_hoosh_frame_arena, data, strlen(data));   # 0.56.2: one raw byte in a delta cost the delta
+    if (v == 0) {
+        _hoosh_bad_frames = _hoosh_bad_frames + 1;
+        if (_hoosh_bad_frames == 1) { log_begin("frame_unreadable"); log_kv_int("bytes", strlen(data)); log_kv_str("why", bayan_json_last_error()); log_commit(SK_WARN); }
+    }
+    return v;
+}
+# _hoosh_bad_frames: frames of this reply nothing could read, and so text it is missing. Said once, where the reply ends.
+var _hoosh_bad_frames = 0;
+fn hoosh_bad_frames_note() {
+    if (_hoosh_bad_frames == 0) { return 0; }
+    note_emit_int(_hoosh_bad_frames);
+    note_emit_role(ROLE_RED, " part(s) of this reply could not be read");
+    note_println(" — the gateway sent text that is not JSON");
+    _hoosh_bad_frames = 0;
+    return 1;
 }
 # _hoosh_stream_post: the POST both streaming turn paths make. No arena: the global heap, as before.
 fn _hoosh_stream_post(url, h, req, len, cb, ctx) {
@@ -2522,27 +2550,44 @@ fn _hoosh_stream_turn(url, h, len, model) {
         log_begin("stream_stalled"); log_kv_int("timeout_ms", config_hoosh_timeout_ms()); log_commit(SK_WARN);
         return 0 - 1;
     }
+    # 0.56.2: the status first. From sandhi 1.14.1 a refused stream ends as an error AND carries its status, so a 429 read as "is the
+    # gateway up?" and the second try below never happened.
+    var status = sandhi_stream_status(sr);
+    if (status >= 400) { return status; }            # 0.54.1: hoosh_send asks once more without streaming, for the body
     if (serr != SANDHI_OK) {
         if (emitted > 0) { oprintln(""); }
+        if (hoosh_stream_cut_note(serr, emitted) == 1) { return 0 - 1; }
         var ename = sandhi_err_kind_name(serr);
         emit("  hoosh stream error: "); oprintln(ename);
         emit("  endpoint "); emit(url);
         oprintln(" unreachable or interrupted — is the gateway up? (degraded, not faked)");
         return 0 - 1;
     }
-    var status = sandhi_stream_status(sr);
-    if (status >= 400) { return status; }            # 0.54.1: hoosh_send asks once more without streaming, for the body
     if ((status < 200) || (status >= 300)) {
         emit("  hoosh returned HTTP "); ofmt_int(status); oprintln("");
         oprintln("  (error body not surfaced in stream mode; set [hoosh].stream=false to see it)");
         return status;
     }
+    hoosh_bad_frames_note();
     if (emitted > 0) { oprintln(""); return 0; }
     # 0.52.7: a refusal is an ANSWER (HTTP 200, the provider said no), not a broken stream — say what it was, and
     # do not report a transport failure (rc < 0 marks the gateway DOWN on the status bar).
     if (hoosh_finish_note() == 1) { return 0; }
     oprintln("  hoosh: stream completed but no content was parsed.");
     return 0 - 1;
+}
+
+# hoosh_stream_cut_note (0.56.2): 1, and said, when the stream broke off in the middle of the reply. sandhi used to call that a clean end, so half an
+# answer was kept as a whole one. `had` is what had arrived.
+var _hoosh_cut = 0;            # 1 once this round's stream broke off part way
+fn hoosh_stream_was_cut() { return _hoosh_cut; }
+fn hoosh_cut_text() { return "the reply was cut off: the gateway closed the stream before its end"; }
+fn hoosh_stream_cut_note(serr, had) {
+    if ((serr != SANDHI_ERR_PROTOCOL) || (had <= 0)) { return 0; }
+    _hoosh_cut = 1;
+    emit("  "); emit(hoosh_cut_text()); oprintln(". What arrived is kept.");
+    log_begin("stream_cut"); log_kv_int("turn", session_turns()); log_commit(SK_WARN);
+    return 1;
 }
 
 # _hoosh_blocking_turn: the blocking branch of a turn. One POST, wait for the
@@ -2662,6 +2707,13 @@ fn hoosh_send(prompt) {
             reasonlog_record(session_turns(), hoosh_last_reason(), hoosh_last_reason_len());   # 0.35.3: persist reasoning for the landed fold
             sess_persist_save();          # 0.24.2: mirror to [session].file if resume is active
             grounding_emit();             # 0.32.4: is the reply grounded in the recalled sources? (silent if no recall)
+        } elif ((rc != 0) && (_hoosh_acc_len > 0)) {
+            var kwhy = "the gateway stopped answering";
+            if (hoosh_stream_was_cut() == 1) { kwhy = "the gateway closed the stream part way"; }
+            elif (net_stalled() == 1) { kwhy = "the provider went quiet"; }
+            session_keep_partial(_hoosh_acc, _hoosh_acc_len, kwhy);   # 0.56.2: what the operator read is what the model knows it said
+            reasonlog_record(session_turns(), hoosh_last_reason(), hoosh_last_reason_len());
+            sess_persist_save();
         } else {
             session_history_pop_last();   # roll back the unanswered user turn
         }

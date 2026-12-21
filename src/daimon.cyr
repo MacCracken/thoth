@@ -18,7 +18,7 @@
 # daimon_list_tools / daimon_call do I/O.
 
 var _daimon_req = 0;
-var DAIMON_REQ_CAP = 32768;
+var DAIMON_REQ_CAP = 147456;     # 0.56.2: a call at AGENT_ARGS_MAX and its frame, from 32 KiB
 var _daimon_tools_url = 0;   # cached base + /v1/mcp/tools
 var _daimon_call_url = 0;    # cached base + /v1/mcp/call
 var DAIMON_TOOLS_PATH = "/v1/mcp/tools";
@@ -142,7 +142,7 @@ fn daimon_args_refused(args_json) {
 # content[].text as a Str, or 0 if absent/wrong shape. Pure — unit-tested.
 # Shape consumed: {"content":[{"type":"text","text":"..."}],"isError":...}
 fn daimon_extract_text(body, body_len) {
-    var v = bayan_json_v_parse_buf(body, body_len);
+    var v = json_parse_mended_a(default_alloc(), body, body_len);
     if (v == 0) { return 0; }
     var content = bayan_json_v_obj_get_by_cstr(v, "content");
     if (content == 0) { return 0; }
@@ -156,7 +156,7 @@ fn daimon_extract_text(body, body_len) {
 # daimon_extract_is_error: the isError flag of a tool-result body. Returns 1
 # (error), 0 (success), or -1 when the field is absent/unparseable. Pure.
 fn daimon_extract_is_error(body, body_len) {
-    var v = bayan_json_v_parse_buf(body, body_len);
+    var v = json_parse_mended_a(default_alloc(), body, body_len);
     if (v == 0) { return 0 - 1; }
     var ie = bayan_json_v_obj_get_by_cstr(v, "isError");
     if (ie == 0) { return 0 - 1; }
@@ -339,6 +339,8 @@ fn daimon_invoke_is_error() { return _daimon_last_is_error; }
 # (0.31.5), for a non-2xx response whose body carries no MCP text — so the model sees a concrete failure reason.
 var _daimon_httperr_buf = 0;
 fn _daimon_http_err(status) {
+    # 0.56.2: daimon 2.5.6 takes 64 KiB a request and answers a larger one with no body. A call may be 128 KiB now, so its reason is one the model can act on.
+    if (status == 413) { return "(tool call not run: the tool host does not take a request that large. Send less in one call)"; }
     # 80 B: the ~40-byte prefix + fmt_int_buf's fixed 24-byte scratch would exactly fill 64 (zero headroom — a
     # longer prefix would OOB, the _edit_puti class of bug); 80 keeps a safe margin.
     if (_daimon_httperr_buf == 0) { _daimon_httperr_buf = alloc(80); }
@@ -449,7 +451,7 @@ fn daimon_tools_value() {
     if ((status < 200) || (status >= 300)) { return 0; }
     var body = sandhi_http_body(r);
     var blen = sandhi_http_body_len(r);
-    var v = bayan_json_v_parse_buf(body, blen);
+    var v = json_parse_mended_a(default_alloc(), body, blen);
     if (v == 0) { return 0; }
     _daimon_pins_read(v);
     return bayan_json_v_obj_get_by_cstr(v, "tools");

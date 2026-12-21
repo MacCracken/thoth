@@ -33,16 +33,16 @@ include "src/vendor/darshana.cyr"
 # no stdlib module of its own and no collision with darshana's ANSI. thoth authors only
 # the phase->SGR glue in ui.cyr, which is why this must precede it. See scripts/sync-anuenue.sh.
 include "src/vendor/anuenue.cyr"
-# agnosai (2.8.6 [lib.guard] profile) — the secret/PII scanner + redactor behind [redact] (0.40.0, T1-3).
-# TWO modules, ~530 lines: agnosai's units + output_filter. NOT the orchestration engine — thoth consumes
+# agnosai (2.8.7 [lib.guard] profile) — the secret/PII scanner + redactor behind [redact] (0.40.0, T1-3).
+# The output filter, the prompt guard and their helpers. NOT the orchestration engine — thoth consumes
 # hoosh for inference and daimon for tools, and agnosai's own llm/ layer names thoth's hoosh.cyr as its
 # reference implementation. The profile was published upstream at thoth's request rather than the two
 # files being hand-copied, so this stays one source of truth. See scripts/sync-agnosai.sh.
 include "src/vendor/agnosai-guard.cyr"
-# sit (1.13.0 read profile) — .git/ read-mode: branch/status/diff on real git +
+# sit (1.13.5 read profile) — .git/ read-mode: branch/status/diff on real git +
 # .sit repos, no shell-out (0.13.0 git producer). Consumed via the read-only
-# sit_repo_* API only (its command layer is dead here). sankoch (2.8.9 zlib
-# PROFILE, `dist/sankoch-zlib.cyr` — 53 globals, tracks current sankoch) supplies
+# sit_repo_* API only (its command layer is dead here). sankoch (2.10.2 zlib
+# PROFILE, `dist/sankoch-zlib.cyr`) supplies
 # the git-object inflate the bundle references bare. Only sit's entry_hash/ann_new
 # are renamed on sync (vs libro/bote), and its `include "lib/sankoch.cyr"` is dropped (the stdlib's full bundle
 # would land on top of this profile); the old sankoch-2.2.5 pin, the _stream_grow
@@ -261,6 +261,7 @@ fn main() {
     hooks_session_start();
     if (tui_active() == 1) {
         tui_loop();
+        sess_persist_finish();
         hooks_session_end();
         if (tui_term_sig() != 0) { return 128 + tui_term_sig(); }   # 0.54.1 (S-11): a signal ended the session
     } else {
@@ -277,6 +278,7 @@ fn main() {
             else { ui_emit(ROLE_FAINT, "input history: cannot write "); emit_clean_line(config_path_display(hpath)); ui_emit(ROLE_FAINT, " — not persisted (in-memory only)"); oprintln(""); }
         }
         repl_loop();
+        sess_persist_finish();
         hooks_session_end();
         println("scribe out.");
     }

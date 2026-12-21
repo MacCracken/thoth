@@ -557,6 +557,7 @@ fn file_is_regular(path) {
     #endif
     #endif
     #ifdef CYRIUS_TARGET_WIN
+    if (is_dir(str_from(path)) == 1) { return 0; }       # 0.56.2: file_exists answers for a directory there from cyrius 6.7.20
     return file_exists(path);
     #endif
     #ifdef CYRIUS_TARGET_AGNOS
@@ -648,6 +649,256 @@ fn atomic_tmp_commit(fd, path) {
     file_close(fd);
     if (ok == 1) { if (file_rename(_atomic_tmp, path) < 0) { ok = 0; } }
     if (ok == 0) { xunlink(_atomic_tmp); return 0 - 1; }
+    return 0;
+}
+
+# _json_utf8_len: the length of the well-formed UTF-8 sequence at src[i], 0 if there is none (RFC 3629: no overlongs, no
+# surrogates, nothing past U+10FFFF). Pure.
+fn _json_utf8_len(src, i, n) {
+    var b = load8(src + i) & 255;
+    var want = 0;
+    var lo = 128;
+    var hi = 191;
+    if ((b >= 0xC2) && (b <= 0xDF)) { want = 2; }
+    elif ((b >= 0xE0) && (b <= 0xEF)) {
+        want = 3;
+        if (b == 0xE0) { lo = 0xA0; }
+        if (b == 0xED) { hi = 0x9F; }
+    } elif ((b >= 0xF0) && (b <= 0xF4)) {
+        want = 4;
+        if (b == 0xF0) { lo = 0x90; }
+        if (b == 0xF4) { hi = 0x8F; }
+    } else { return 0; }
+    if ((i + want) > n) { return 0; }
+    var c = load8(src + i + 1) & 255;
+    if ((c < lo) || (c > hi)) { return 0; }
+    var k = 2;
+    while (k < want) {
+        c = load8(src + i + k) & 255;
+        if ((c < 128) || (c > 191)) { return 0; }
+        k = k + 1;
+    }
+    return want;
+}
+
+# json_mend_a (0.56.2): a copy of the `n` bytes at `p` with what a sloppy writer leaves raw inside a string written as JSON has it: a line break
+# or a tab becomes its escape, and a byte that is not UTF-8 becomes U+FFFD. Its length goes to `outn`. 0 when there was nothing to mend.
+# Nothing outside a string is touched, so text that is broken in any other way stays broken.
+#
+# Local models write a file's text into `content` with real line breaks in it. The parser took that until bayan 1.11.2; since then
+# one such byte refuses the whole document, and the model was told its edit was not valid JSON for a file it had written correctly.
+fn json_mend_a(a, p, n, outn) {
+    var pass = 0;
+    var out = 0;
+    var o = 0;
+    while (pass < 2) {                                 # the first pass sizes, the second writes
+        var in_s = 0;
+        var fixes = 0;
+        var i = 0;
+        o = 0;
+        while (i < n) {
+            var c = load8(p + i) & 255;
+            var esc = 0;                               # the escape to write in its place: a letter, or 1 for \u00XX, 2 for \ufffd
+            var sl = 1;
+            if (in_s == 1) {
+                if ((c == 92) && ((i + 1) < n) && ((load8(p + i + 1) & 255) >= 32) && ((load8(p + i + 1) & 255) < 128)) { sl = 2; }
+                elif (c == 34) { in_s = 0; }
+                elif (c == 10) { esc = 110; }
+                elif (c == 13) { esc = 114; }
+                elif (c == 9) { esc = 116; }
+                elif (c < 32) { esc = 1; }
+                elif (c >= 128) { sl = _json_utf8_len(p, i, n); if (sl == 0) { sl = 1; esc = 2; } }
+            } elif (c == 34) { in_s = 1; }
+            if (esc == 0) {
+                if (pass == 1) { memcpy(out + o, p + i, sl); }
+                o = o + sl;
+            } else {
+                fixes = fixes + 1;
+                if (pass == 1) {
+                    store8(out + o, 92);
+                    if (esc > 2) { store8(out + o + 1, esc); }
+                    elif (esc == 2) { memcpy(out + o + 1, "ufffd", 5); }
+                    else {
+                        memcpy(out + o + 1, "u00", 3);
+                        store8(out + o + 4, 48 + (c >> 4));
+                        var lo = c & 15;
+                        if (lo < 10) { store8(out + o + 5, 48 + lo); } else { store8(out + o + 5, 87 + lo); }
+                    }
+                }
+                if (esc > 2) { o = o + 2; } else { o = o + 6; }
+            }
+            i = i + sl;
+        }
+        if (pass == 0) {
+            if (fixes == 0) { return 0; }
+            out = alloc_via(a, o + 1);
+            if (out == 0) { return 0; }
+        }
+        pass = pass + 1;
+    }
+    store8(out + o, 0);
+    store64(outn, o);
+    return out;
+}
+# json_parse_mended_a: the value the text holds, mended first if it will not parse as it stands. 0 as the parser answers it.
+fn json_parse_mended_a(a, p, n) {
+    var v = bayan_json_v_parse_buf_a(a, p, n);
+    if (v != 0) { return v; }
+    var mn = 0;
+    var m = json_mend_a(a, p, n, &mn);
+    if (m == 0) { return 0; }
+    return bayan_json_v_parse_buf_a(a, m, mn);
+}
+
+# A strict JSON reader for one question: may the model's argument text be repeated inside a frame, or sent back to a gateway, as it
+# stands? The parser is the wrong judge. It is forgiving about what follows a value and about control bytes in a string, and either would let a model write outside rawInput,
+# or cost the editor a frame it cannot parse.
+var JSON_SCAN_DEPTH = 64;
+var _json_sc_p = 0;
+var _json_sc_n = 0;
+var _json_sc_i = 0;
+fn _json_sc_cur() {
+    if (_json_sc_i >= _json_sc_n) { return 0 - 1; }
+    return load8(_json_sc_p + _json_sc_i);
+}
+fn _json_sc_ws() {
+    var c = _json_sc_cur();
+    while ((c == 32) || (c == 9) || (c == 10) || (c == 13)) {
+        _json_sc_i = _json_sc_i + 1;
+        c = _json_sc_cur();
+    }
+    return 0;
+}
+fn _json_sc_digits() {
+    var from = _json_sc_i;
+    var c = _json_sc_cur();
+    while ((c >= 48) && (c <= 57)) {
+        _json_sc_i = _json_sc_i + 1;
+        c = _json_sc_cur();
+    }
+    if (_json_sc_i > from) { return 1; }
+    return 0;
+}
+fn _json_sc_hex4() {
+    var k = 0;
+    while (k < 4) {
+        var c = _json_sc_cur();
+        var ok = 0;
+        if ((c >= 48) && (c <= 57)) { ok = 1; }
+        if ((c >= 65) && (c <= 70)) { ok = 1; }
+        if ((c >= 97) && (c <= 102)) { ok = 1; }
+        if (ok == 0) { return 0; }
+        _json_sc_i = _json_sc_i + 1;
+        k = k + 1;
+    }
+    return 1;
+}
+fn _json_sc_str() {
+    _json_sc_i = _json_sc_i + 1;
+    while (_json_sc_i < _json_sc_n) {
+        var c = _json_sc_cur();
+        if (c < 32) { return 0; }
+        if (c == 34) { _json_sc_i = _json_sc_i + 1; return 1; }
+        if (c == 92) {
+            _json_sc_i = _json_sc_i + 1;
+            var e = _json_sc_cur();
+            _json_sc_i = _json_sc_i + 1;
+            if (e == 117) {
+                if (_json_sc_hex4() == 0) { return 0; }
+            } elif ((e != 34) && (e != 92) && (e != 47) && (e != 98) && (e != 102) && (e != 110) && (e != 114) && (e != 116)) {
+                return 0;
+            }
+        } elif (c < 128) {
+            _json_sc_i = _json_sc_i + 1;
+        } else {
+            var u = _json_utf8_len(_json_sc_p, _json_sc_i, _json_sc_n);
+            if (u == 0) { return 0; }
+            _json_sc_i = _json_sc_i + u;
+        }
+    }
+    return 0;
+}
+fn _json_sc_lit(w) {
+    var n = strlen(w);
+    if ((_json_sc_i + n) > _json_sc_n) { return 0; }
+    if (memeq(_json_sc_p + _json_sc_i, w, n) == 0) { return 0; }
+    _json_sc_i = _json_sc_i + n;
+    return 1;
+}
+fn _json_sc_num() {
+    if (_json_sc_cur() == 45) { _json_sc_i = _json_sc_i + 1; }
+    if (_json_sc_cur() == 48) { _json_sc_i = _json_sc_i + 1; }
+    elif (_json_sc_digits() == 0) { return 0; }
+    if (_json_sc_cur() == 46) {
+        _json_sc_i = _json_sc_i + 1;
+        if (_json_sc_digits() == 0) { return 0; }
+    }
+    var c = _json_sc_cur();
+    if ((c == 69) || (c == 101)) {
+        _json_sc_i = _json_sc_i + 1;
+        c = _json_sc_cur();
+        if ((c == 43) || (c == 45)) { _json_sc_i = _json_sc_i + 1; }
+        if (_json_sc_digits() == 0) { return 0; }
+    }
+    return 1;
+}
+fn _json_sc_val(depth) {
+    if (depth > JSON_SCAN_DEPTH) { return 0; }
+    _json_sc_ws();
+    var c = _json_sc_cur();
+    if (c == 34) { return _json_sc_str(); }
+    if (c == 123) { return _json_sc_obj(depth); }
+    if (c == 91) { return _json_sc_arr(depth); }
+    if (c == 116) { return _json_sc_lit("true"); }
+    if (c == 102) { return _json_sc_lit("false"); }
+    if (c == 110) { return _json_sc_lit("null"); }
+    if ((c == 45) || ((c >= 48) && (c <= 57))) { return _json_sc_num(); }
+    return 0;
+}
+fn _json_sc_obj(depth) {
+    _json_sc_i = _json_sc_i + 1;
+    _json_sc_ws();
+    if (_json_sc_cur() == 125) { _json_sc_i = _json_sc_i + 1; return 1; }
+    while (_json_sc_i < _json_sc_n) {
+        _json_sc_ws();
+        if (_json_sc_cur() != 34) { return 0; }
+        if (_json_sc_str() == 0) { return 0; }
+        _json_sc_ws();
+        if (_json_sc_cur() != 58) { return 0; }
+        _json_sc_i = _json_sc_i + 1;
+        if (_json_sc_val(depth + 1) == 0) { return 0; }
+        _json_sc_ws();
+        var c = _json_sc_cur();
+        _json_sc_i = _json_sc_i + 1;
+        if (c == 125) { return 1; }
+        if (c != 44) { return 0; }
+    }
+    return 0;
+}
+fn _json_sc_arr(depth) {
+    _json_sc_i = _json_sc_i + 1;
+    _json_sc_ws();
+    if (_json_sc_cur() == 93) { _json_sc_i = _json_sc_i + 1; return 1; }
+    while (_json_sc_i < _json_sc_n) {
+        if (_json_sc_val(depth + 1) == 0) { return 0; }
+        _json_sc_ws();
+        var c = _json_sc_cur();
+        _json_sc_i = _json_sc_i + 1;
+        if (c == 93) { return 1; }
+        if (c != 44) { return 0; }
+    }
+    return 0;
+}
+# json_is_object: 1 when these `n` bytes are exactly one well-formed JSON object and nothing else.
+fn json_is_object(p, n) {
+    _json_sc_p = p;
+    _json_sc_n = n;
+    _json_sc_i = 0;
+    _json_sc_ws();
+    if (_json_sc_cur() != 123) { return 0; }
+    if (_json_sc_val(0) == 0) { return 0; }
+    _json_sc_ws();
+    if (_json_sc_i == _json_sc_n) { return 1; }
     return 0;
 }
 

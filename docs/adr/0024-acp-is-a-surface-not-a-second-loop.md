@@ -34,7 +34,7 @@ Three facts shaped the design:
   Esc. Any other request in that window is refused under its own id. Nothing can start a second turn. A wait outside a turn reads nothing, so a
   reload's probe cannot start another message.
 - **Model arguments go out as an object only if a strict reader says so.** rawInput is the one place thoth splices model text instead of
-  escaping it, so the judge is `_acp_json_is_object`, written for this and not the parser: bayan is forgiving about what follows a value and
+  escaping it, so the judge is `json_is_object`, written for this and not the parser: bayan is forgiving about what follows a value and
   about control bytes in a string. Anything else goes as a string.
 - **A session's directory is its own.** `cwd` becomes the working directory, the project config is re-read under the rule that a project may
   only tighten, and memory and the model's project label follow it. thoth never moved directory before this, so each cache that assumed so has

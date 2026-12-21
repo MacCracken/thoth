@@ -522,7 +522,9 @@ fn _ntr_fake(j) {
     var a = load64(j + NJ_ARENA);
     if (load64(j + NJ_KIND) == NET_STREAM) {
         _ntr_stream = _ntr_stream + 1;
-        return _sandhi_stream_result_a(a, 429, 0, SANDHI_OK, 0);
+        # 0.56.2: as sandhi ends one from 1.14.1, an error that carries the status. This fake said SANDHI_OK, the old contract, and so the
+        # suite stayed green over a refusal that had begun to read as "is the gateway up?".
+        return _sandhi_stream_result_a(a, 429, 0, SANDHI_ERR_REMOTE, 0);
     }
     _ntr_post = _ntr_post + 1;
     var body = "{\"error\":{\"message\":\"token budget exceeded\"}}";
@@ -586,6 +588,51 @@ fn test_net_refused_stream() {
     assert_eq(rc, 429, "it reports the status");
     assert_eq(_ntr_feed_has("token budget exceeded"), 1, "...and the gateway's words");
     assert_eq(session_history_len(), hist0, "the unanswered turn is rolled back");
+    _cfg_hoosh_url = sv_url;
+    _nt_disarm();
+    out_mode_set(sv_mode); feed_init();
+    return 0;
+}
+
+# test_net_cut_stream (0.56.2): a stream that breaks off in the middle of a reply. sandhi called that a clean end until 1.14.1, so half an answer was
+# kept as a whole one; now it is an error, and what arrived is kept and marked.
+fn _ntc_fake(j) {
+    var a = load64(j + NJ_ARENA);
+    if (load64(j + NJ_KIND) != NET_STREAM) { return 0; }
+    _hoosh_acc_append("half an ans", 11);
+    store64(_agent_cell_or(load64(j + NJ_CTX)), 11);
+    return _sandhi_stream_result_a(a, 200, 1, SANDHI_ERR_PROTOCOL, 0);
+}
+fn _agent_cell_or(p) { if (p != 0) { return p; } if (_agent_cell == 0) { _agent_cell = alloc(8); } return _agent_cell; }
+fn test_net_cut_stream() {
+    test_group("a reply cut off in transit is kept and says so (hoosh.cyr, agent.cyr, 0.56.2)");
+    var sv_mode = out_mode(); out_mode_set(OUT_RING); feed_init();
+    if (_agent_req == 0) { _agent_req = alloc(AGENT_REQ_CAP); }
+    if (_hoosh_acc == 0) { _hoosh_acc = alloc(HOOSH_ACC_CAP); }
+    if (_hoosh_req == 0) { _hoosh_req = alloc(HOOSH_REQ_CAP); }
+    var sv_url = _cfg_hoosh_url;
+    if (sv_url == 0) { _cfg_hoosh_url = "http://127.0.0.1:9"; }
+    _nt_arm(0);
+    net_do_set(&_ntc_fake);
+    intr_reset(); _hoosh_acc_reset(); _ag_reset();
+    _agent_iter_stream("m", 0, 0, 0, 0);
+    assert_eq(_agent_round_kind, 2, "the round did not end well");
+    assert_eq(_ntr_feed_has("the reply was cut off"), 1, "...and says how");
+    assert_eq(_ntr_feed_has("PROTOCOL"), 0, "...not by the transport's name for it");
+    assert_eq(hoosh_stream_was_cut(), 1, "...the window can say it too");
+    var h0 = _hoosh_health;
+    _hoosh_health = HOOSH_HEALTH_UP;
+    _agent_round_health(2);
+    assert_eq(_hoosh_health, HOOSH_HEALTH_UP, "...and a gateway that had answered is not called down");
+    _hoosh_health = h0;
+    feed_init();
+    session_reset(); session_history_clear();
+    session_bump_turn();
+    var rc = hoosh_send("a plain turn");
+    assert(rc != 0, "a plain turn reports it");
+    assert_eq(session_history_len(), 2, "...and keeps the prompt with what arrived");
+    assert(_ui_contains(session_history_content(1), "half an ans\n\n[This reply broke off here:") == 1, "...marked as broken off");
+    session_reset(); session_history_clear();
     _cfg_hoosh_url = sv_url;
     _nt_disarm();
     out_mode_set(sv_mode); feed_init();
@@ -802,6 +849,7 @@ fn test_netwait() {
     test_net_left_calls();
     test_net_child_stop();
     test_net_refused_stream();
+    test_net_cut_stream();
     test_net_stall();
     test_net_stall_callers();
     test_net_probe();

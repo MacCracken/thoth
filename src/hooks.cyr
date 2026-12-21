@@ -64,9 +64,9 @@ var HOOK_OUT_CAP = 4096;        # hook output shown/captured; a hook that talks 
 # config is. (HOOK_CMD_CAP went with the composed command at 0.45.6.)
 
 var _hook_buf = 0;
-var HOOK_ENV_CAP = 20480;       # 0.45.6: the `KEY=value` strings' scratch — holds THOTH_ARGS at AGENT_ARGS_MAX (16383) whole
+var HOOK_ENV_CAP = 122880;      # 0.45.6: the `KEY=value` strings' scratch. 0.56.2: under the 128 KiB Linux takes as one string, so the largest calls arrive cut and flagged
 var _hook_env = 0;              # alloc(HOOK_ENV_CAP): the strings, each NUL-terminated
-var _hook_envp[48];             # up to 6 cstr pointers + the NUL terminator (56 B; 0.52.6 added THOTH_TOOL_TRUNCATED) — a module-scope array is 48 i64 slots
+var _hook_envp[48];             # CHILD_ENV_SLOTS: child_env's list, up to 6 event facts and the NUL — a module-scope array is 48 i64 slots
 var _hook_fired = 0;            # hooks run this session (for /state)
 var _hook_blocked = 0;          # pre_tool denials this session
 var _hook_last_clamped = 0;     # the last _hook_env_put could not fit its value in full (THOTH_ARGS past the scratch)
@@ -126,6 +126,9 @@ fn _hook_run_cut(cmd, event, tool, args, args_cut) {
     # the environment block: KEY=value strings back to back in the scratch, their pointers in _hook_envp
     var off = 0;
     var nenv = 0;
+    #ifndef CYRIUS_TARGET_WIN
+    nenv = child_env_copy(&_hook_envp);                # 0.56.2: a hook is a command too, and `prettier` was not found by one
+    #endif
     store64(&_hook_envp + nenv * 8, _hook_env + off); nenv = nenv + 1;
     off = _hook_env_put(_hook_env, off, HOOK_ENV_CAP, "THOTH_EVENT", event);
     store64(&_hook_envp + nenv * 8, _hook_env + off); nenv = nenv + 1;

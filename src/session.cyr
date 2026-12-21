@@ -60,16 +60,20 @@ var _sess_cost_unpriced = 0;
 # thread. There is always an ACTIVE conversation; the session_history_* ops below operate on it, so every consumer
 # (agent / hoosh / persistence / GUI) is unchanged. The switching COMMANDS + multi-conversation persistence land in
 # 0.33.1 — today one conversation is active and persists as before (the store is the foundation). A conversation
-# (40): [id@0, title@8 (cstr, 0 = untitled), created@16 (epoch s), updated@24 (epoch s), msgs@32 (vec of msg ptrs)].
+# (88): [id@0, title@8 (cstr, 0 = untitled), created@16 (epoch s), updated@24 (epoch s), msgs@32 (vec of msg ptrs), dropped@40, recap@48,
+# covers@56, uid@64 (cstr, 0 = none yet), base@72 (what it was when the store last held it, 0 = never), all below].
 var _conv_store = 0;         # vec of conversation ptrs, lazily created
 var _conv_active = 0;        # index of the active conversation
 var _sess_rewind_snap = 0;   # 0.34.0: /retry-/edit rewind snapshot (removed message ptrs) for a possible restore
 var _sess_rewind_title = 0;  # 0.34.0: the active conversation's title at rewind time, reverted on a restore
 var _conv_next_id = 1;       # monotonic conversation id
 var SESS_HIST_MAX = 40;      # max messages kept per conversation (oldest dropped)
+var CONV_SZ = 88;
 
 fn _conv_alloc(title) {
-    var c = alloc(64);
+    var c = alloc(CONV_SZ);
+    store64(c + 64, 0);
+    store64(c + 72, 0);
     store64(c, _conv_next_id); _conv_next_id = _conv_next_id + 1;
     store64(c + 8, title);
     var now = clock_epoch_secs();
@@ -121,6 +125,7 @@ fn _conv_note_dropped(i) {
     store64(_conv_at(i) + 40, load64(_conv_at(i) + 40) + 1);
     var cov = load64(_conv_at(i) + 56);
     if (cov > 0) { store64(_conv_at(i) + 56, cov - 1); }
+    if (i == _conv_active) { hoosh_compact_floor_shift(); }      # 0.56.2: the floor is an index too, and stayed put
     return 0;
 }
 # session_history_dropped: the ACTIVE conversation's destructive-drop count (0 = the record is complete).
@@ -214,6 +219,8 @@ fn conv_delete(i) {
     if (conv_count() <= 1) { return 0; }
     if (i < 0) { return 0; }
     if (i >= conv_count()) { return 0; }
+    _sess_tomb_add(_conv_at(i));                                      # 0.56.2: another thoth's save must not bring it back
+    if (_conv_active == i) { hoosh_compact_floor_clear(); }           # 0.56.2: the floor was this conversation's, and held back the next one's oldest messages
     vec_remove(_conv_store, i);
     if (_conv_active > i) { _conv_active = _conv_active - 1; }        # the active shifted left
     if (_conv_active >= conv_count()) { _conv_active = conv_count() - 1; }   # was pointing past the end
@@ -274,7 +281,9 @@ fn conv_dup_title(s) {
 fn conv_load_begin() { _conv_store = vec_new(); _conv_active = 0; _conv_next_id = 1; return 0; }
 fn conv_load_add(title) {
     if (_conv_store == 0) { _conv_store = vec_new(); }
-    var c = alloc(64);           # 0.36.4: MUST match _conv_alloc — a loaded conv is read by the same accessors
+    var c = alloc(CONV_SZ);      # 0.36.4: MUST match _conv_alloc — a loaded conv is read by the same accessors
+    store64(c + 64, 0);
+    store64(c + 72, 0);
     store64(c, _conv_next_id); _conv_next_id = _conv_next_id + 1;
     store64(c + 8, title);
     var now = clock_epoch_secs();
@@ -298,6 +307,10 @@ fn session_total_messages() {
 }
 
 fn session_reset() {
+    if (_conv_store != 0) {                                  # 0.56.2: each is deleted here, so a merge must not bring it back
+        var ri = 0;
+        while (ri < vec_len(_conv_store)) { _sess_tomb_add(vec_get(_conv_store, ri)); ri = ri + 1; }
+    }
     _sess_turns = 0;
     _sess_model = 0;
     _conv_store = 0;         # drop ALL conversations (a fresh default one is created on next use)
@@ -306,6 +319,7 @@ fn session_reset() {
     _sess_rewind_snap = 0;   # 0.34.0: drop any pending /retry-/edit rewind snapshot
     _sess_tokens = 0;
     _sess_tokens_seen = 0;
+    hoosh_compact_mark_clear();
     _sess_cost_micro = 0;
     _sess_cost_seen = 0;
     _sess_cost_unpriced = 0;
@@ -688,7 +702,9 @@ fn session_rewind_to_last_user() {
     while (vec_len(v) > idx) { vec_remove(v, vec_len(v) - 1); }
     _sess_rewind_snap = snap;
     _sess_rewind_title = conv_title(_conv_active);   # snapshot the title too — a failed re-run's append could auto-title an untitled conv; restore reverts it
-    session_recap_clear();                   # 0.36.4: the recap may describe messages this rewind just un-said
+    # 0.36.4: the recap may describe messages this rewind just un-said. 0.56.2: only then, and the floor goes with it: cleared alone it left
+    # the messages under the floor unsent and unsummarized, so /retry after /compact lost them.
+    if (idx < session_recap_covers()) { session_recap_clear(); hoosh_compact_floor_clear(); }
     conv_touch(_conv_active);                # the active conversation mutated — bump its updated-at
     return content;
 }
@@ -720,10 +736,48 @@ fn session_rewind_restore() {
     return 1;
 }
 
+# session_unfinished_mark / session_unfinished (0.56.2): the turn whose reply is not one: agent.cyr's stand-in for a turn that ran
+# tools and stopped before an answer.
+var _sess_unfinished = 0 - 1;
+fn session_unfinished_mark(turn) { _sess_unfinished = turn; return 0; }
+fn session_unfinished(turn) { if (turn == _sess_unfinished) { return 1; } return 0; }
+
+# session_keep_partial (0.56.2): a reply that broke off, kept with a mark that says so, or the model reads half an answer as one it finished.
+fn session_keep_partial(text, len, why) {
+    var cap = len + strlen(why) + 64;
+    var b = alloc(cap);
+    if (b == 0) { session_history_append("assistant", text, len); return 0; }
+    memcpy(b, text, len);
+    var o = _append_cstr_cap(b, len, cap, "\n\n[This reply broke off here: ");
+    o = _append_cstr_cap(b, o, cap, why);
+    o = _append_cstr_cap(b, o, cap, "]");
+    store8(b + o, 0);
+    session_history_append("assistant", b, o);
+    session_unfinished_mark(session_turns());
+    return 0;
+}
+
 # session_rewind_settle (0.34.0): call after a rewound turn re-runs. If a fresh assistant reply landed for `turn`,
 # the re-run recorded a replacement exchange -> COMMIT the rewind (drop the snapshot). Otherwise RESTORE the
 # snapshotted prior exchange (messages AND title) so nothing is lost. Returns 1 if it restored.
+# 0.56.2: a re-run that stopped before an answer replaces nothing, and it did do its work. The old exchange goes back
+# and the new one stays after it.
 fn session_rewind_settle(turn) {
+    if ((session_unfinished(turn) == 1) && (_sess_rewind_snap != 0)) {
+        var v = _sess_hist_vec();
+        var at = vec_len(v);
+        while ((at > 0) && (load64(vec_get(v, at - 1) + 16) == turn)) { at = at - 1; }
+        var mine = vec_new();
+        var k = at;
+        while (k < vec_len(v)) { vec_push(mine, vec_get(v, k)); k = k + 1; }
+        while (vec_len(v) > at) { vec_remove(v, vec_len(v) - 1); }
+        session_rewind_restore();
+        k = 0;
+        while (k < vec_len(mine)) { vec_push(v, vec_get(mine, k)); k = k + 1; }
+        while (vec_len(v) > SESS_HIST_MAX) { vec_remove(v, 0); _conv_note_dropped(_conv_active); }
+        sess_persist_save();
+        return 1;
+    }
     if (session_history_last_is_reply_for(turn) == 1) { _sess_rewind_snap = 0; return 0; }
     return session_rewind_restore();
 }
@@ -734,6 +788,7 @@ fn session_history_clear() {
     _conv_ensure();
     store64(_conv_at(_conv_active) + 32, vec_new());
     session_recap_clear();   # 0.36.4: the recap described messages that no longer exist
+    hoosh_compact_floor_clear();   # 0.56.2: and so did the floor, which then held back the next prompt itself
     return 0;
 }
 
@@ -928,6 +983,7 @@ fn _sess_write_file(path) {
         if (file_write(fd, _sess_hdr_buf, h2) != h2) { ok = 0 - 1; }
         if (tlen > 0) { if (file_write(fd, title, tlen) != tlen) { ok = 0 - 1; } }
         if (file_write(fd, "\n", 1) != 1) { ok = 0 - 1; }
+        if (_sess_write_uid(fd, _conv_uid(_conv_at(ci))) < 0) { ok = 0 - 1; }   # 0.56.2
         var msgs = conv_msgs(ci);
         var mn = vec_len(msgs);
         var mi = 0;
@@ -958,6 +1014,290 @@ fn _sess_write_file(path) {
     }
     if (ok < 0) { return atomic_tmp_abort(fd); }
     return atomic_tmp_commit(fd, path);
+}
+
+# --- one store, several thoths (0.56.2) ---
+#
+# The store is written whole from what this process holds. Two thoths on one [session].file therefore erased each other: the last to
+# finish a turn put back its own picture, and the other's conversations were gone. A save now takes a lock beside the store, and
+# when somebody else has written since this process last did, reads the store again and folds the two together:
+#   * a conversation only they have is added, and one they deleted goes, unless it changed here or is the one on screen;
+#   * one that changed on one side only takes that side;
+#   * one that changed on BOTH is kept twice. Theirs keeps the name, and ours goes on as `<name> (2)`. Two replies to one point cannot be
+#     put in an order that either operator saw, and dropping either is the fault this repairs.
+# What a conversation IS cannot be its place in the file or its title, so each carries an id, in a UID frame older thoths skip. "Changed" is
+# asked of the text: a digest of the title and messages against the one taken when the store last held it. Every path that edits a
+# conversation would otherwise have to remember to say so.
+var SESS_LOCK_MS = 2000;
+var SESS_ST_INO = 8;           # st_ino: the floor names no offset for it, and it is 8 on every target that has this stat
+var _sess_tombs = 0;           # vec of {uid, base}: conversations deleted here since the last save
+var _sess_stamp_ino = 0 - 1;   # what the store's file was when this process last read or wrote it
+var _sess_stamp_size = 0 - 1;
+var _sess_stamp_ns = 0 - 1;
+var _sess_busy = 0;            # 1 when the last save could not get the lock: nothing is lost, the next one carries it
+
+# _sess_mix: fold `n` bytes at `p` into `h`, eight at a time.
+fn _sess_mix(h, p, n) {
+    var i = 0;
+    while ((i + 8) <= n) { h = (h ^ load64(p + i)) * 0x100000001B3; h = h ^ (h >> 29); i = i + 8; }
+    while (i < n) { h = (h ^ (load8(p + i) & 255)) * 0x100000001B3; i = i + 1; }
+    h = (h ^ n) * 0x100000001B3;
+    return h ^ (h >> 31);
+}
+fn _conv_sig(c) {
+    var h = 0x4F1BCDC8;
+    if (load64(c + 8) != 0) { h = _sess_mix(h, load64(c + 8), strlen(load64(c + 8))); }
+    var v = load64(c + 32);
+    var i = 0;
+    while (i < vec_len(v)) {
+        var m = vec_get(v, i);
+        h = _sess_mix(h, load64(m), strlen(load64(m)));
+        h = _sess_mix(h, load64(m + 8), strlen(load64(m + 8)));
+        i = i + 1;
+    }
+    if (h == 0) { h = 1; }
+    return h;
+}
+fn _sess_hex16(h) {
+    var b = alloc(17);
+    if (b == 0) { return "0"; }
+    var i = 0;
+    while (i < 16) {
+        var d = (h >> (i * 4)) & 15;
+        if (d < 10) { store8(b + i, 48 + d); } else { store8(b + i, 87 + d); }
+        i = i + 1;
+    }
+    store8(b + 16, 0);
+    return b;
+}
+fn _conv_uid(c) {
+    if (load64(c + 64) != 0) { return load64(c + 64); }
+    var r[8];
+    store64(&r, 0);
+    if (random_bytes(&r, 8) < 0) { store64(&r, clock_now_ns() ^ (sys_getpid() << 40)); }
+    store64(c + 64, _sess_hex16(load64(&r)));
+    return load64(c + 64);
+}
+# _sess_uids_derive: ids for a store written before 0.56.2. From its own text, so two thoths that open the same old file agree on them.
+fn _sess_uids_derive() {
+    var i = 0;
+    while (i < conv_count()) {
+        var c = _conv_at(i);
+        if (load64(c + 64) == 0) {
+            var h = _sess_mix(0x51ED270B, "thoth", 5) + i;
+            if (load64(c + 8) != 0) { h = _sess_mix(h, load64(c + 8), strlen(load64(c + 8))); }
+            if (vec_len(load64(c + 32)) > 0) { var m = vec_get(load64(c + 32), 0); h = _sess_mix(h, load64(m + 8), strlen(load64(m + 8))); }
+            store64(c + 64, _sess_hex16(h));
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+fn _sess_write_uid(fd, uid) {
+    var n = strlen(uid);
+    var h = 0;
+    store8(_sess_hdr_buf, 85); store8(_sess_hdr_buf + 1, 73); store8(_sess_hdr_buf + 2, 68); h = 3;   # "UID"
+    store8(_sess_hdr_buf + h, 9); h = h + 1;
+    h = _sess_uint_into(_sess_hdr_buf, h, n);
+    store8(_sess_hdr_buf + h, 10); h = h + 1;
+    if (file_write(fd, _sess_hdr_buf, h) != h) { return 0 - 1; }
+    if (file_write(fd, uid, n) != n) { return 0 - 1; }
+    if (file_write(fd, "\n", 1) != 1) { return 0 - 1; }
+    return 0;
+}
+# _sess_load_uid: the id of the conversation just added. Hex digits only: the file is an untrusted door.
+fn _sess_load_uid(p, num) {
+    if ((num < 1) || (num > 32) || (conv_count() == 0)) { return 0; }
+    var i = 0;
+    while (i < num) {
+        var c = load8(_sess_read_buf + p + i) & 255;
+        if (((c < 48) || (c > 57)) && ((c < 97) || (c > 102))) { return 0; }
+        i = i + 1;
+    }
+    store64(_conv_at(_conv_active) + 64, _sess_dup_bytes(_sess_read_buf + p, num));
+    return 1;
+}
+fn _sess_tomb_add(c) {
+    if ((_sess_path == 0) || (load64(c + 72) == 0)) { return 0; }      # never stored: there is nothing to keep away
+    if (_sess_tombs == 0) { _sess_tombs = vec_new(); }
+    var t = alloc(16);
+    if ((_sess_tombs == 0) || (t == 0)) { return 0; }
+    store64(t, _conv_uid(c));
+    store64(t + 8, load64(c + 72));
+    vec_push(_sess_tombs, t);
+    return 1;
+}
+# _sess_synced: the store holds exactly what this process does.
+fn _sess_synced() {
+    var i = 0;
+    while (i < conv_count()) { var c = _conv_at(i); _conv_uid(c); store64(c + 72, _conv_sig(c)); i = i + 1; }
+    _sess_tombs = 0;
+    return 0;
+}
+# _sess_stamp: note which file the store is now. _sess_stamp_same: 1 when it is still that one. Every save makes a new file, so the inode alone
+# nearly answers it. A target with no such stat reads the file and answers by its bytes: "changed" costs a merge, and a merge loads every
+# message again onto a heap that never frees.
+fn _sess_digest(path, out) {
+    var fd = file_open(path, O_RDONLY | O_NOFOLLOW, 0);
+    if (fd < 0) { return 0; }
+    var b[4096];
+    var h = 0x2545F491;
+    var total = 0;
+    var got = file_read(fd, &b, 4096);
+    while (got > 0) { h = _sess_mix(h, &b, got); total = total + got; got = file_read(fd, &b, 4096); }
+    file_close(fd);
+    store64(out, h); store64(out + 8, total); store64(out + 16, 0);
+    return 1;
+}
+fn _sess_stat(path, out) {
+    store64(out, 0 - 1); store64(out + 8, 0 - 1); store64(out + 16, 0 - 1);
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    var st[256];
+    if (sys_stat(path, &st) != 0) { return 0; }
+    store64(out, load64(&st + SESS_ST_INO));
+    store64(out + 8, load64(&st + STAT_SIZE));
+    store64(out + 16, load64(&st + STAT_MTIME) * 1000000000 + load64(&st + STAT_MTIME + 8));
+    return 1;
+    #endif
+    #endif
+    return _sess_digest(path, out);
+}
+fn _sess_stamp(path) {
+    var s[24];
+    _sess_stat(path, &s);
+    _sess_stamp_ino = load64(&s); _sess_stamp_size = load64(&s + 8); _sess_stamp_ns = load64(&s + 16);
+    return 0;
+}
+fn _sess_stamp_same(path) {
+    var s[24];
+    if (_sess_stat(path, &s) == 0) { return 0; }
+    if ((load64(&s) != _sess_stamp_ino) || (load64(&s + 8) != _sess_stamp_size) || (load64(&s + 16) != _sess_stamp_ns)) { return 0; }
+    return 1;
+}
+# _sess_lock: the descriptor that holds `<store>.lock`, -1 where there is no lock to be had (the save goes on, as it always did), -2 when another
+# thoth held it for SESS_LOCK_MS. The lock is the open file's, so a thoth that dies lets go of it, and the file itself is never removed:
+# removing it would let two processes hold two locks of one name.
+var _sess_lock_of = 0;         # the path _sess_lock_name was made from
+var _sess_lock_name = 0;
+fn _sess_lock(path) {
+    if (_sess_lock_of != path) {
+        var n = strlen(path);
+        _sess_lock_name = alloc(n + 6);
+        if (_sess_lock_name == 0) { _sess_lock_of = 0; return 0 - 1; }
+        memcpy(_sess_lock_name, path, n);
+        memcpy(_sess_lock_name + n, ".lock", 6);
+        _sess_lock_of = path;
+    }
+    var lp = _sess_lock_name;
+    var fd = file_open(lp, O_RDWR | O_CREAT | O_NOFOLLOW, SESS_MODE);
+    if (fd < 0) { return 0 - 1; }
+    var t0 = clock_now_ms();
+    while (1 == 1) {
+        var r = xflock(fd, LOCK_EX | 4);                                 # 4: LOCK_NB
+        if (r == 0) { return fd; }
+        if ((r != (0 - 11)) && (r != (0 - 35))) { file_close(fd); return 0 - 1; }   # EWOULDBLOCK is 11 on Linux and 35 on Darwin; anything else is no lock here
+        if ((clock_now_ms() - t0) >= SESS_LOCK_MS) { file_close(fd); return 0 - 2; }
+        sleep_ms(10);
+    }
+    return 0 - 1;
+}
+fn _sess_find_uid(store, uid) {
+    if (store == 0) { return 0 - 1; }
+    var i = 0;
+    while (i < vec_len(store)) {
+        var u = load64(vec_get(store, i) + 64);
+        if (u != 0) { if (streq(u, uid) == 1) { return i; } }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+# _sess_tombed: 1 when this conversation was deleted here and nobody has added to it since.
+fn _sess_tombed(uid, sig) {
+    if (_sess_tombs == 0) { return 0; }
+    var i = 0;
+    while (i < vec_len(_sess_tombs)) {
+        var t = vec_get(_sess_tombs, i);
+        if ((streq(load64(t), uid) == 1) && (load64(t + 8) == sig)) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+# _sess_merge: fold the store on disk into this process's. 0, or -1 when it cannot be read whole, and then nothing may be written over it.
+fn _sess_merge(path) {
+    var mine = _conv_store; var act = _conv_active; var nid = _conv_next_id;
+    var turns = _sess_turns; var floor = hoosh_compact_floor();
+    _conv_store = 0; _conv_active = 0;
+    _sess_turns = 0;                                                     # a loaded message is no part of the turn in force
+    _sess_load_file(path);
+    var bad = _sess_load_bad;
+    if (_sess_load_overflow == 1) { bad = SESS_BAD_READ; }
+    if ((bad == 0) && (_conv_store != 0)) { _sess_uids_derive(); }
+    var theirs = _conv_store;
+    _conv_store = mine; _conv_active = act; _conv_next_id = nid;
+    _sess_turns = turns; hoosh_compact_floor_set(floor);
+    if (bad != 0) { return 0 - 1; }
+    _conv_ensure();
+    var i = 0;
+    var tn = 0;
+    if (theirs != 0) { tn = vec_len(theirs); }
+    while (i < tn) {
+        var t = vec_get(theirs, i);
+        var ts = _conv_sig(t);
+        var at = _sess_find_uid(_conv_store, load64(t + 64));
+        if (at < 0) {
+            var blank = 0;
+            if ((vec_len(load64(t + 32)) == 0) && (load64(t + 8) == 0)) { blank = 1; }   # a fresh thoth's empty first conversation
+            if ((blank == 0) && (_sess_tombed(load64(t + 64), ts) == 0)) {
+                store64(t, _conv_next_id); _conv_next_id = _conv_next_id + 1;
+                vec_push(_conv_store, t);
+            }
+        } else {
+            var o = vec_get(_conv_store, at);
+            var os = _conv_sig(o);
+            if ((ts != os) && (ts != load64(o + 72))) {
+                if (os == load64(o + 72)) {                              # theirs moved on, ours did not
+                    store64(o + 8, load64(t + 8));
+                    store64(o + 32, load64(t + 32));
+                    store64(o + 40, load64(t + 40));
+                    store64(o + 48, 0); store64(o + 56, 0);
+                    if (at == _conv_active) { hoosh_compact_floor_clear(); }
+                } else {                                                 # both did
+                    store64(o + 64, 0);
+                    store64(o + 72, 0);
+                    store64(o + 8, _sess_second_title(load64(o + 8)));
+                    store64(t, _conv_next_id); _conv_next_id = _conv_next_id + 1;
+                    vec_push(_conv_store, t);
+                    note_emit("  another thoth went on with this conversation too. Yours is now \""); note_emit(load64(o + 8)); note_println("\", and theirs keeps the name");
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (theirs == 0) { return 0; }                                       # no store at all: someone removed the file, not the conversations
+    i = 0;
+    while (i < vec_len(_conv_store)) {                                   # what they deleted
+        var c = vec_get(_conv_store, i);
+        var gone = 0;
+        if ((load64(c + 72) != 0) && (i != _conv_active) && (vec_len(_conv_store) > 1)) {
+            if ((_sess_find_uid(theirs, _conv_uid(c)) < 0) && (_conv_sig(c) == load64(c + 72))) { gone = 1; }
+        }
+        if (gone == 1) { vec_remove(_conv_store, i); if (_conv_active > i) { _conv_active = _conv_active - 1; } }
+        else { i = i + 1; }
+    }
+    return 0;
+}
+# _sess_second_title: `<title> (2)`, inside what a stored title may hold.
+fn _sess_second_title(t) {
+    var n = 0;
+    if (t == 0) { t = "conversation"; }
+    n = strlen(t);
+    if (n > (CONV_TITLE_STORE_MAX - 4)) { n = CONV_TITLE_STORE_MAX - 4; while ((n > 0) && ((load8(t + n) & 0xC0) == 0x80)) { n = n - 1; } }
+    var b = alloc(n + 5);
+    if (b == 0) { return t; }
+    memcpy(b, t, n);
+    memcpy(b + n, " (2)", 5);
+    return b;
 }
 
 # _sess_read_limit: how much the load buffer may take now. _sess_read_grow: double it toward SESS_READ_CAP, keeping the `total`
@@ -1177,7 +1517,9 @@ fn _sess_load_v2(mend, total) {
                                 } else { if ((tlen == 4) && (_sess_eqn(_sess_read_buf + tstart, "TOOL", 4) == 1)) {
                                         # 0.33.5: a tool call for the just-appended message
                                         if (num > 0) { _sess_load_tool(p, num); }
-                                    } else { if ((tlen == 3) && (_sess_eqn(_sess_read_buf + tstart, "RSN", 3) == 1)) {
+                                    } else { if ((tlen == 3) && (_sess_eqn(_sess_read_buf + tstart, "UID", 3) == 1)) {
+                                            _sess_load_uid(p, num);                # 0.56.2: which conversation this is, whatever it is called
+                                        } else { if ((tlen == 3) && (_sess_eqn(_sess_read_buf + tstart, "RSN", 3) == 1)) {
                                             # 0.48.0: the just-appended reply's reasoning — copied through the one seam, then
                                             # cleaned IN the stored copy: the file is an untrusted door (project.cyr's rationale)
                                             if (num > 0) { session_history_reason_last_set(_sess_read_buf + p, num); var rl = _msg_reason_last(); if (rl != 0) { var rla = load64(rl + 48); if (rla != 0) { clean_text_n(rla + 8, load64(rla)); } } }
@@ -1185,7 +1527,7 @@ fn _sess_load_v2(mend, total) {
                                                 if (conv_count() == 0) { conv_load_add(0); }   # a record before any CONV -> default conv
                                                 _session_history_append_ex(_sess_role_literal(_sess_read_buf + tstart, tlen), _sess_read_buf + p, num, model_ptr);
                                                 loaded = loaded + 1;
-                                            } } } } }
+                                            } } } } } }
                             # 0.48.0: any other token is a frame this thoth does not know — a NEWER thoth's — and is
                             # SKIPPED with its payload, never loaded as a message. (Before this an unknown token read
                             # as a "user" record: a file with one new frame would have replayed that frame's bytes
@@ -1225,7 +1567,9 @@ fn sess_persist_init(path) {
     # 0.53.3: a relative [session].file names a file in whichever repository the operator opened, which is how a per-project
     # store works, and a repository that shipped one had its contents resumed as the operator's own turns (ADR-0021 names it).
     if ((fs_is_link(str_from(path)) == 0) && (file_is_private(path) == 0)) { _sess_init_failed = SESS_BAD_PERM; return 0 - 1; }
+    _sess_stamp(path);                                  # before the read: a store replaced in between then reads as changed, never as seen
     _sess_load_file(path);
+    _sess_uids_derive();
     _sess_resumed = session_total_messages();            # the ACTUAL resumed count across ALL conversations (post SESS_HIST_MAX per-conv eviction) — a >40-record conv parses more than it keeps; report what's really in context, never the raw parse count
     if (_sess_load_overflow == 1) { _sess_init_failed = 2; return 0 - 1; }         # 0.48.0: too large to load whole -> announce + OFF (never written back)
     # 0.53.3: so is anything short of a clean read to the end. 0.48.0 refused one partial picture, and the next save still
@@ -1234,18 +1578,31 @@ fn sess_persist_init(path) {
     if (_sess_load_bad != 0) { _sess_init_failed = _sess_load_bad; return 0 - 1; }
     if (_sess_probe_writable(path) < 0) { _sess_init_failed = 1; return 0 - 1; }   # unwritable -> announce + OFF
     _sess_path = path;                                   # ACTIVE
+    _sess_synced();
     return _sess_resumed;
 }
 
 # sess_persist_save: rewrite the session file from the in-memory history, if active (else a no-op — so it is
 # safe to call from every turn path, including one-shot where persistence was never bound). On a write
 # FAILURE it degrades closed: disables persistence + raises the broke flag (announced once), never faked.
+# 0.56.2: under the lock, and folded with what another thoth has saved since (above). A store that can no longer be read is not written
+# over: persistence stops and says so, as it does for a write that fails.
 fn sess_persist_save() {
     if (_sess_path == 0) { return 0; }
-    if (_sess_write_file(_sess_path) < 0) { _sess_path = 0; _sess_broke = 1; }
+    var lk = _sess_lock(_sess_path);
+    if (lk == (0 - 2)) { _sess_busy = 1; log_begin("session_busy"); log_commit(SK_WARN); return 0; }
+    _sess_busy = 0;
+    var ok = 1;
+    if (_sess_stamp_same(_sess_path) == 0) { if (_sess_merge(_sess_path) < 0) { ok = 0; } }
+    if (ok == 1) { if (_sess_write_file(_sess_path) < 0) { ok = 0; } }
+    if (ok == 1) { _sess_stamp(_sess_path); _sess_synced(); }
+    else { _sess_path = 0; _sess_broke = 1; }
+    if (lk >= 0) { xflock(lk, 8); file_close(lk); }                      # 8: LOCK_UN
     return 0;
 }
 
+# sess_persist_finish: at the end of a run, the save another thoth's lock put off. A no-op when the last one went through.
+fn sess_persist_finish() { if (_sess_busy == 1) { sess_persist_save(); } return 0; }
 fn sess_persist_active() { if (_sess_path != 0) { return 1; } return 0; }
 fn sess_persist_path() { return _sess_path; }                       # the bound file, or 0 (0.48.0: the greeting's session row)
 fn sess_persist_init_failed() { return _sess_init_failed; }

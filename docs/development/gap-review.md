@@ -21,7 +21,7 @@ drift happened.
 The first survey ran three parallel researchers against current sources, then checked each candidate gap against thoth's own source before calling it missing.
 
 **The 2026-12-20 pass did it again, on 0.56.1.** Three readers took the field (Claude Code and Codex; fourteen others; the protocols, standards and attacks), two took thoth's own source, and one took the siblings. What they found wrong in thoth was then run against the
-real binary with a scripted gateway before it was written down. The defects are repair batches 20 to 22 on the roadmap. The gaps are 10 to 24 below. Claims about other products rest on their own pages, linked where they carry weight, and move fast.
+real binary with a scripted gateway before it was written down. The worst of the defects were repaired in 0.56.2, and the rest are batch 21 on the roadmap. The gaps are 10 to 24 below. Claims about other products rest on their own pages, linked where they carry weight, and move fast.
 
 Confidence is marked throughout: **confirmed-missing** (looked, not there), **partial** (thoth
 has some of it), **conflict** (thoth or its spine already owns the domain). Where thoth is
@@ -176,13 +176,13 @@ hoosh's half is the marker and the counts. thoth's is a front that never moves: 
 
 ### 11 · What a turn leaves behind, and room inside one — **confirmed-missing** (medium to large)
 
-The next turn sees the operator's words and the final reply only. Tool calls, their results and the text beside them are dropped (reproduced: after "fix the first bug", "now the second one" arrives with no trace of the file that was read), so the model reads everything again. Batch 20 keeps a turn that failed; this is about a turn that worked.
+The next turn sees the operator's words and the final reply only. Tool calls, their results and the text beside them are dropped (reproduced: after "fix the first bug", "now the second one" arrives with no trace of the file that was read), so the model reads everything again. A turn that stopped early is kept with a list of what it did; this is about one that finished.
 
 Inside a turn nothing is ever pruned: at 384 KB the turn ends. Nothing knows the model's window either, though hoosh publishes it, so a 32K local model can be sent far more than it holds, and a 1M model gets 76 KB of history. The order the evidence supports: cap each result, drop the oldest results first, summarize last.
 
 ### 12 · Read, search and edit — **partial** (small each)
 
-`read_file` returns the first 64 KB with no offset, so the model cannot read most of thoth's own `agent.cyr`. `search` is literal, ignores `.gitignore`, and matches a glob on the file name alone, so `src/**/*.ts` answers "no matches" (reproduced). `edit` makes one replacement a call, `create_file` cannot make a directory, and nothing moves or deletes. `[verify]` runs after every write, so a five-file change runs the suite five times on broken states.
+`read_file` returns the first 64 KB with no offset, so the model cannot read most of thoth's own `agent.cyr`. `search` is literal, ignores `.gitignore`, and matches a glob on the file name alone, so `src/**/*.ts` answers "no matches" (reproduced). `edit` makes one replacement a call, `create_file` cannot make a directory, and nothing moves or deletes. `[verify]` runs after every write, so a five-file change runs the suite five times on broken states. A reply's ceiling is 4,096 tokens unless `[hoosh].max_tokens` says otherwise, about 16 KB, so a longer new file takes a `create_file` and then edits.
 
 Worth having: a line range, a regular expression, path globs, `replace_all`, parent directories, and verification once a round.
 
@@ -232,7 +232,7 @@ A Claude model keeps its reasoning only if the client [sends its thinking blocks
 
 ### 23 · The bhava mood loop — **confirmed-missing** (medium, after question 6)
 
-bhava 3.1.3 is in Cyrius, so nothing upstream holds this now. Tried in a scratch copy of 0.56.1: `dist/bhava.cyr` (1.5 MB of source) builds on x86_64, aarch64 and AGNOS once `log_init` is renamed in thoth, because bhava needs the stdlib's `log`, which has one too. It adds 826 KB to the binary, or 224 KB with dead code removed.
+bhava 3.1.3 is in Cyrius, so nothing upstream holds this now. Tried in a scratch copy of 0.56.1, on cyrius 6.7.18: `dist/bhava.cyr` (1.5 MB of source) builds on x86_64, aarch64 and AGNOS once `log_init` is renamed in thoth, because bhava needs the stdlib's `log`, which has one too. It adds 826 KB to the binary, or 224 KB with dead code removed.
 
 The loop is two calls: `bhv_apply_sentiment_feedback` moves a mood that decays over minutes, and `bhv_compose_mood_prompt` writes one of twelve fixed lines. An angry message gave "Be terse and impatient. Cut to the point. Tolerate no fluff.", and a plain bug report stayed calm. Those lines steer the work as well as the voice. The line must go last in the request, or it breaks the prefix gap 10 needs.
 

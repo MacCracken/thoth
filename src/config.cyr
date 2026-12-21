@@ -1196,6 +1196,60 @@ fn _shell_glob_key_load(shell, key, tbl) {
     return 0;                                       # present but empty scalar -> zero patterns
 }
 
+# [shell].env (0.56.2): names of environment variables a command gets besides the short list child_env passes. GLOBAL-ONLY, for the
+# reason every authority key is: a repository naming ANTHROPIC_API_KEY would have the model's first `env` read it. A name that
+# cannot be one is reported with the unknown keys: `A=b` reads as a setting, and this takes names.
+var SHELL_ENV_MAX = 24;
+var _cfg_shell_env = 0;         # SHELL_ENV_MAX cstr ptrs
+var _cfg_shell_env_n = 0;
+var _cfg_shell_env_gen = 0;     # moves at every read, so child_env rebuilds its tables after a /reload
+fn config_shell_env_count() { return _cfg_shell_env_n; }
+fn config_shell_env_at(i) { if ((i < 0) || (i >= _cfg_shell_env_n)) { return 0; } return load64(_cfg_shell_env + i * 8); }
+fn config_shell_env_gen() { return _cfg_shell_env_gen; }
+fn _cfg_env_name_ok(s) {
+    var n = strlen(s);
+    if ((n == 0) || (n > 128)) { return 0; }
+    var i = 0;
+    while (i < n) {
+        var c = load8(s + i) & 255;
+        var ok = 0;
+        if (((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122)) || (c == 95)) { ok = 1; }
+        if ((i > 0) && (c >= 48) && (c <= 57)) { ok = 1; }
+        if (ok == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+fn _cfg_shell_env_load(sh_l, sh_g) {
+    _cfg_shell_env_gen = _cfg_shell_env_gen + 1;
+    _cfg_shell_env_n = 0;
+    if (_cfg_shell_env == 0) { _cfg_shell_env = alloc(SHELL_ENV_MAX * 8); }
+    if (_cfg_shell_env == 0) { return 0; }
+    if (_shell_scratch == 0) { _shell_scratch = alloc(SHELL_GLOB_MAX * 8); }
+    if (_shell_scratch == 0) { return 0; }
+    var n = _shell_glob_key_load(sh_g, "env", _shell_scratch);
+    var i = 0;
+    while (i < n) {
+        var nm = load64(_shell_scratch + i * 8);
+        if (_cfg_env_name_ok(nm) == 0) { _cfg_note_unknown("shell.env (an entry that is not a variable's name; ignored)"); }
+        elif (_cfg_shell_env_n >= SHELL_ENV_MAX) { _cfg_note_unknown("shell.env (more names than thoth takes; the rest ignored)"); }
+        else { store64(_cfg_shell_env + _cfg_shell_env_n * 8, nm); _cfg_shell_env_n = _cfg_shell_env_n + 1; }
+        i = i + 1;
+    }
+    # a local list is reported when it names something the global one does not (ADR-0021: agreement is not escalation)
+    n = _shell_glob_key_load(sh_l, "env", _shell_scratch);
+    i = 0;
+    while (i < n) {
+        var ln = load64(_shell_scratch + i * 8);
+        var k = 0;
+        var known = 0;
+        while (k < _cfg_shell_env_n) { if (streq(config_shell_env_at(k), ln) == 1) { known = 1; } k = k + 1; }
+        if (known == 0) { _cfg_note_suppressed("shell.env"); i = n; }
+        i = i + 1;
+    }
+    return 0;
+}
+
 # [project].read_roots (0.23.1): the canonical array form `read_roots = ["/abs/a", "/abs/b"]` and, leniently, a bare
 # scalar string as a single root. Each element is handed to project_grant_root, which enforces the absolute-and-not-"/"
 # rule (non-absolute or over-cap entries are skipped there).
@@ -1493,6 +1547,7 @@ fn _cfg_known_key(sec, key) {
         if (streq(key, "timeout_ms") == 1) { return 1; }
         if (streq(key, "max_output") == 1) { return 1; }
         if (streq(key, "deny") == 1) { return 1; }
+        if (streq(key, "env") == 1) { return 1; }           # 0.56.2
         return streq(key, "allow");
     }
     if (streq(sec, "ask") == 1) { return streq(key, "enabled"); }
@@ -1897,6 +1952,7 @@ fn config_load() {
     _cfg_shell_timeout_ms = _cfg2_int(sh_l, sh_g, "timeout_ms");  # -1 when absent -> default in the getter
     _cfg_shell_output_cap = _cfg2_int_capped(sh_l, sh_g, "max_output", SHELL_OUT_DEFAULT, "shell.max_output (a local value may only lower it)");  # -1 when absent -> default in the getter
     _shell_globs_load2(sh_l, lo, sh_g, gl);                       # deny UNIONS · a local allow only narrows (0.52.6)
+    _cfg_shell_env_load(sh_l, sh_g);                              # AUTHORITY: which of the operator's variables a command may read (0.56.2)
     var ask_l = _cfg_section_pairs(lo, "ask");        var ask_g = _cfg_section_pairs(gl, "ask");
     _cfg_ask_enabled = _cfg2_bool(ask_l, ask_g, "enabled", 0);    # 0.44.0 (T4-1): DEFAULT OFF — it interrupts a human
     var bg_l = _cfg_section_pairs(lo, "budget");      var bg_g = _cfg_section_pairs(gl, "budget");

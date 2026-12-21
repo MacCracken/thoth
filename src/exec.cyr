@@ -19,6 +19,99 @@ fn exec_signals_init() {
     return 0;
 }
 
+# --- the environment a command gets (0.56.2) ---
+#
+# Every command thoth starts used to run with an EMPTY one: no HOME, and the shell's compiled-in PATH, so a toolchain under
+# the operator's home was not found and a `[verify].command = "cyrius test"` failed every edit with 127. A command now gets the
+# names below as thoth has them, and what [shell].env adds. It is a list and not a copy: thoth's own environment can hold
+# provider keys, and a command the model wrote must not be handed them. SSH_AUTH_SOCK is left out for the same reason, since it
+# is a credential in all but name.
+#
+# Two forms, because TERM is a claim about where output goes: a captured command writes to a pipe, so it is told `dumb`,
+# and a line-mode /run has the operator's own terminal.
+var CHILD_ENV_SLOTS = 48;        # the base list, SHELL_ENV_MAX more, and room for a hook's six facts and the NUL (_hook_envp is the same size)
+var _child_env_pipe = 0;         # the built tables, 0 until asked for
+var _child_env_tty = 0;
+var _child_env_gen = 0 - 1;      # the config read they were built from
+fn _child_env_name(i) {
+    if (i == 0) { return "PATH"; }
+    if (i == 1) { return "HOME"; }
+    if (i == 2) { return "USER"; }
+    if (i == 3) { return "LOGNAME"; }
+    if (i == 4) { return "SHELL"; }
+    if (i == 5) { return "LANG"; }
+    if (i == 6) { return "LC_ALL"; }
+    if (i == 7) { return "LC_CTYPE"; }
+    if (i == 8) { return "TZ"; }
+    if (i == 9) { return "TMPDIR"; }
+    return 0;
+}
+# _child_env_pair: `NAME=value` on the heap, or 0.
+fn _child_env_pair(name, value) {
+    var nl = strlen(name);
+    var vl = strlen(value);
+    var b = alloc(nl + vl + 2);
+    if (b == 0) { return 0; }
+    memcpy(b, name, nl);
+    store8(b + nl, 61);
+    if (vl > 0) { memcpy(b + nl + 1, value, vl); }
+    store8(b + nl + 1 + vl, 0);
+    return b;
+}
+# _child_env_has: 1 when the first `n` entries of `tbl` already name `name`.
+fn _child_env_has(tbl, n, name) {
+    var nl = strlen(name);
+    var i = 0;
+    while (i < n) {
+        var e = load64(tbl + i * 8);
+        if ((memeq(e, name, nl) == 1) && (load8(e + nl) == 61)) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn _child_env_put(tbl, n, name, value) {
+    if ((value == 0) || (_child_env_has(tbl, n, name) == 1)) { return n; }
+    var p = _child_env_pair(name, value);
+    if (p == 0) { return n; }
+    store64(tbl + n * 8, p);
+    return n + 1;
+}
+# child_env: the NUL-terminated `KEY=value` table a command is started with. `tty` 1 for a command that has the terminal. Built
+# once per config read. An allocation refused gives a shorter table, never a wrong one.
+fn child_env(tty) {
+    if (_child_env_gen != config_shell_env_gen()) {
+        _child_env_gen = config_shell_env_gen();
+        _child_env_pipe = 0;
+        _child_env_tty = 0;
+    }
+    if ((tty == 1) && (_child_env_tty != 0)) { return _child_env_tty; }
+    if ((tty != 1) && (_child_env_pipe != 0)) { return _child_env_pipe; }
+    var tbl = alloc(CHILD_ENV_SLOTS * 8);
+    if (tbl == 0) { return 0; }
+    var n = 0;
+    if (tty == 1) { n = _child_env_put(tbl, n, "TERM", getenv("TERM")); }
+    else { n = _child_env_put(tbl, n, "TERM", "dumb"); }
+    var i = 0;
+    while (_child_env_name(i) != 0) { n = _child_env_put(tbl, n, _child_env_name(i), getenv(_child_env_name(i))); i = i + 1; }
+    i = 0;
+    while (i < config_shell_env_count()) {
+        var nm = config_shell_env_at(i);
+        n = _child_env_put(tbl, n, nm, getenv(nm));
+        i = i + 1;
+    }
+    store64(tbl + n * 8, 0);
+    if (tty == 1) { _child_env_tty = tbl; } else { _child_env_pipe = tbl; }
+    return tbl;
+}
+# child_env_copy: the captured form's entries into `dst`, with no terminator: the count, for a caller that adds its own.
+fn child_env_copy(dst) {
+    var t = child_env(0);
+    if (t == 0) { return 0; }
+    var n = 0;
+    while (load64(t + n * 8) != 0) { store64(dst + n * 8, load64(t + n * 8)); n = n + 1; }
+    return n;
+}
+
 # run_shell executes `/bin/sh -c <cmdline>` via the PORTABLE process.cyr surface
 # (process.cyr #ifdefs to the agnos sys_spawn and Windows CreateProcessW
 # variants; POSIX fork/exec here). The child INHERITS thoth's stdout/stderr, so
@@ -41,6 +134,8 @@ fn run_shell(cmdline) {
     store64(&argv + 24, 0);
     var env0[16];
     store64(&env0, 0);
+    var ep = child_env(1);                             # before the fork: it allocates
+    if (ep == 0) { ep = &env0; }
     signal_ignore(SIGINT);
     signal_ignore(SIGQUIT);
     var ppid = sys_getpid();
@@ -49,7 +144,7 @@ fn run_shell(cmdline) {
         _proc_child_guard(ppid);
         signal_default(SIGINT);
         signal_default(SIGQUIT);
-        sys_execve("/bin/sh", &argv, &env0);
+        sys_execve("/bin/sh", &argv, ep);
         sys_exit(127);
     }
     var rc = 0 - 1;
@@ -645,7 +740,7 @@ fn _exec_bg_note(pgid) {
 #         window closing; the group is killed as the deadline kills it, the partial output kept)
 #   [1] = 1 if the command was SIGKILLed by the deadline, else 0 (a stop is not a deadline: 0 with -4)
 # Returns the number of bytes kept (<= buflen; may be partial on timeout), exec_capture_total the number written. The child
-# runs with an EMPTY environment (the shell's compiled-in default PATH), matching /run's exec_vec convention;
+# runs with child_env's named list (0.56.2; it was an empty environment through 0.56.0);
 # stdin is /dev/null so a command that reads input gets EOF instead of hanging until the timeout.
 # The caller owns NUL-termination of buf at the returned count (buf must be >= buflen+1).
 # 0.52.8: the command runs under the supervisor above (it kills the command's whole tree when thoth dies), with an
@@ -653,7 +748,7 @@ fn _exec_bg_note(pgid) {
 # 128+sig — the same number the WIFSIGNALED arm gives, so [0] reads exactly as it did.
 #
 # exec_shell_capture_env (0.45.6): the same capture with `envp` — a NUL-terminated array of `KEY=value`
-# cstr pointers — as the child's WHOLE environment (0 = empty, the plain form). This is how [hooks] hands a
+# cstr pointers — as the child's WHOLE environment (0 = child_env's list, the plain form). This is how [hooks] hands a
 # hook its event facts: an environment block is the process's own (`/proc/<pid>/environ` is owner-readable),
 # where the old `export K='v'; ` prefix rode in argv — world-readable through `/proc/<pid>/cmdline` for the
 # hook's life. No shell quoting is involved: a value goes to the child byte for byte.
@@ -671,6 +766,7 @@ fn _exec_cap_fail(status_out, a, b, c, d) {
     return 0;
 }
 fn exec_shell_capture_env(cmdline, buf, buflen, timeout_ms, status_out, envp) {
+    if (envp == 0) { envp = child_env(0); }            # before the fork: it allocates
     _exec_cap_total = 0;
     if (_exec_drain_buf == 0) { _exec_drain_buf = alloc(EXEC_DRAIN_CHUNK); }
     if ((_exec_drain_buf == 0) || (_exec_cap_refuse == 1)) { return _exec_cap_fail(status_out, 0 - 1, 0 - 1, 0 - 1, 0 - 1); }

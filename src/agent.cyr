@@ -787,13 +787,21 @@ fn _agent_raw_tool_calls(body, len) {
 var AGENT_MAX_CALLS = 32;
 var AG_ID_CAP = 96;
 var AG_NAME_CAP = 96;
-var AG_ARGS_CAP = 16384;
+# 0.56.2: 128 KiB, from 16. A create_file of 20 KB was dropped whole, and the round then read as an answer. The slots are
+# lazily committed, and a round still has to fit the working set below.
+var AG_ARGS_CAP = 131072;
 var _ag_ids = 0;
 var _ag_names = 0;
 var _ag_args = 0;
 var _ag_args_len = 0;        # AGENT_MAX_CALLS i64 slots
 var _ag_seen = 0;            # AGENT_MAX_CALLS byte flags
 var _ag_argsover = 0;        # AGENT_MAX_CALLS byte flags — this slot's arguments were clipped (0.44.2)
+var _ag_refused = 0;         # AGENT_MAX_CALLS bytes, in the order the array is written: why a call will not run (AG_REF_*), or 0 (0.56.2)
+var _ag_refused_n = 0;       # how many of them are set
+var AG_REF_SIZE = 1;         # over AG_ARGS_CAP
+var AG_REF_CUT = 2;          # the reply reached the output ceiling inside them
+var AG_REF_JSON = 3;         # not one JSON object
+var AG_REF_ROOM = 4;         # the round's array has no room for them
 var _ag_max = 0;            # highest index+1 observed this round
 var _agent_arr_buf = 0;     # reconstructed tool_calls array text
 var AGENT_ARR_CAP = 393216;      # 0.53.3: AGENT_WORK_CAP, where the array goes next. 131,072 cut ten ordinary 15 KB calls into invalid JSON
@@ -806,6 +814,7 @@ fn _ag_alloc() {
         _ag_args_len = alloc(AGENT_MAX_CALLS * 8);
         _ag_seen = alloc(AGENT_MAX_CALLS);
         _ag_argsover = alloc(AGENT_MAX_CALLS);
+        _ag_refused = alloc(AGENT_MAX_CALLS);
         _agent_arr_buf = alloc(AGENT_ARR_CAP);
     }
     return 0;
@@ -891,8 +900,10 @@ fn _ag_reset() {
     _ag_frames = 0;
     _ag_over_cap = 0;
     _ag_oversize = 0;
+    _ag_refused_n = 0;
     var i = 0;
     while (i < AGENT_MAX_CALLS) {
+        store8(_ag_refused + i, 0);
         store8(_ag_seen + i, 0);
         store8(_ag_argsover + i, 0);
         store64(_ag_args_len + (i * 8), 0);
@@ -1045,24 +1056,95 @@ fn _ag_esc_len(s) {
     }
     return n;
 }
-# _ag_arr_over (0.53.3, W-5): calls left out because the array had no room. A round that outgrew the buffer was cut mid-string:
+# _ag_args_ready (0.56.2): slot `i`'s arguments made fit to send back, or why they cannot be: 0, or an AG_REF_*.
+#
+# What a reply cut at the output ceiling leaves is `{"path":"a.txt","content":"half a fi`. It went back in the next request as it
+# stood, hoosh puts an Anthropic call's arguments into the body as the object they claim to be, and the provider refused the
+# whole conversation from then on. A raw line break or a bad byte inside a string is mended (json_mend_a), and anything else the parser
+# takes and a strict reader does not is written out again by the parser, so such a call still runs.
+fn _ag_args_ready(i) {
+    var p = _ag_args + (i * AG_ARGS_CAP);
+    if (load8(_ag_argsover + i) == 1) { return AG_REF_SIZE; }
+    var n = strlen(p);
+    if (n == 0) { return 0; }                              # a tool with no arguments
+    if (json_is_object(p, n) == 1) { return 0; }
+    var mn = 0;
+    var m = json_mend_a(default_alloc(), p, n, &mn);
+    if (m != 0) { if (json_is_object(m, mn) == 1) {
+            if (mn >= AG_ARGS_CAP) { return AG_REF_SIZE; }
+            memcpy(p, m, mn + 1);
+            return 0;
+        } }
+    var v = bayan_json_v_parse_buf(p, n);
+    if (v != 0) { if (bayan_json_v_tag(v) == JTAG_OBJ) {
+            var t = bayan_json_v_build(v);
+            if (t != 0) { if ((str_len(t) < AG_ARGS_CAP) && (json_is_object(str_data(t), str_len(t)) == 1)) {
+                    _ag_copy_str(p, AG_ARGS_CAP, t);
+                    return 0;
+                } }
+        } }
+    if (hoosh_finish() == HOOSH_FIN_LENGTH) { return AG_REF_CUT; }
+    return AG_REF_JSON;
+}
+# ag_refused_text: what the model reads in place of a result, or 0 when call `ci` of this round may run. It says what to do next, because
+# a model told only that a call failed sends the same one again.
+var AG_REFMSG_CAP = 512;
+var _ag_refmsg = 0;
+fn ag_refused_count() { return _ag_refused_n; }
+fn ag_refused_text(ci) {
+    if ((_ag_refused == 0) || (ci < 0) || (ci >= AGENT_MAX_CALLS)) { return 0; }
+    var why = load8(_ag_refused + ci);
+    if (why == 0) { return 0; }
+    if (_ag_refmsg == 0) { _ag_refmsg = alloc(AG_REFMSG_CAP); }
+    if (_ag_refmsg == 0) { return "(not run: its arguments could not be used)"; }
+    var b = _ag_refmsg;
+    var c = AG_REFMSG_CAP;
+    var o = _append_cstr_cap(b, 0, c, "(not run: ");
+    if (why == AG_REF_CUT) {
+        o = _append_cstr_cap(b, o, c, "the reply reached its output ceiling of ");
+        o = _append_int_cap(b, o, c, _hoosh_max_tokens());
+        o = _append_cstr_cap(b, o, c, " tokens before this call's arguments were complete. Nothing was changed. Send less in one call: for a long file, create_file with the first part, then add the rest with edit");
+    } elif (why == AG_REF_SIZE) {
+        o = _append_cstr_cap(b, o, c, "this call's arguments were over ");
+        o = _append_int_cap(b, o, c, AG_ARGS_CAP - 1);
+        o = _append_cstr_cap(b, o, c, " bytes. Nothing was changed. Split the work over smaller calls");
+    } elif (why == AG_REF_ROOM) {
+        o = _append_cstr_cap(b, o, c, "this round's calls were too large together. Nothing was changed by this one. Send it again on its own");
+    } else {
+        o = _append_cstr_cap(b, o, c, "this call's arguments were not one valid JSON object. Nothing was changed. Send the call again with valid JSON");
+    }
+    o = _append_cstr_cap(b, o, c, ")");
+    store8(b + o, 0);
+    return b;
+}
+# _ag_arr_over (0.53.3, W-5): calls whose arguments the array had no room for. A round that outgrew the buffer was cut mid-string:
 # streaming, the array failed to parse and the round read as final, all its calls lost with no word; blocking, the cut text went
-# out as the next request. A slot that does not fit whole now stays out, counted.
+# out as the next request. 0.56.2: such a call used to stay out, counted, and the model never learned of it. Every named call now goes
+# in, with `{}` where its own arguments cannot be sent, and its result says why. AG_ELEM_MIN is what one of those takes at most, and
+# it is kept for every slot still to come, so the last one always fits.
 var _ag_arr_over = 0;
+var AG_ELEM_MIN = 1280;        # (AG_ID_CAP + AG_NAME_CAP) * 6 + 128
 fn _ag_build_array(dst) {
     var cap = AGENT_ARR_CAP;
     var off = 0;
+    var out_i = 0;
     _ag_dropped = 0;
     _ag_arr_over = 0;
+    _ag_refused_n = 0;
     off = _append_cstr_cap(dst, off, cap, "[");
     var wrote = 0;
     var i = 0;
     while (i < _ag_max) {
         if (load8(_ag_seen + i) == 1) {
             if (load8(_ag_names + (i * AG_NAME_CAP)) == 0) { _ag_dropped = _ag_dropped + 1; }
-            elif (load8(_ag_argsover + i) == 1) { }        # 0.44.2: clipped arguments -> not valid JSON -> never emitted
-            elif ((off + _ag_esc_len(_ag_args + (i * AG_ARGS_CAP)) + (AG_ID_CAP + AG_NAME_CAP) * 6 + 128) >= cap) { _ag_arr_over = _ag_arr_over + 1; }
             else {
+                var why = _ag_args_ready(i);
+                if (why == 0) {
+                    if ((off + _ag_esc_len(_ag_args + (i * AG_ARGS_CAP)) + AG_ELEM_MIN * (_ag_max - i)) >= cap) { why = AG_REF_ROOM; _ag_arr_over = _ag_arr_over + 1; }
+                }
+                store8(_ag_refused + out_i, why);
+                if (why != 0) { _ag_refused_n = _ag_refused_n + 1; }
+                out_i = out_i + 1;
                 if (load8(_ag_ids + (i * AG_ID_CAP)) == 0) { _ag_synth_id(i); }
                 if (wrote == 1) { off = _append_cstr_cap(dst, off, cap, ","); }
                 off = _append_cstr_cap(dst, off, cap, "{\"id\":\"");
@@ -1070,7 +1152,8 @@ fn _ag_build_array(dst) {
                 off = _append_cstr_cap(dst, off, cap, "\",\"type\":\"function\",\"function\":{\"name\":\"");
                 off = _json_escape_into_cap(dst, off, cap, _ag_names + (i * AG_NAME_CAP));
                 off = _append_cstr_cap(dst, off, cap, "\",\"arguments\":\"");
-                off = _json_escape_into_cap(dst, off, cap, _ag_args + (i * AG_ARGS_CAP));
+                if (why == 0) { off = _json_escape_into_cap(dst, off, cap, _ag_args + (i * AG_ARGS_CAP)); }
+                else { off = _append_cstr_cap(dst, off, cap, "{}"); }
                 off = _append_cstr_cap(dst, off, cap, "\"}}");
                 wrote = 1;
             }
@@ -1130,14 +1213,14 @@ fn agent_enabled() {
 # processed in batches of PAR_MAX slots.
 var PAR_MAX = 8;              # max concurrent workers per batch (matches AGENT_MAX_CALLS)
 var PAR_NAME_CAP = 256;
-var PAR_ARGS_CAP = 16384;
+var PAR_ARGS_CAP = 131072;    # AG_ARGS_CAP
 # Max tool-call `arguments` bytes accepted, shared by BOTH execution paths (=
 # PAR_ARGS_CAP-1, the parallel slot's usable size). A call whose arguments exceed
 # this is REFUSED with a result the model can react to — the serial and parallel
 # paths never POST a truncated/malformed body, and the parallel path never gates a
 # clipped payload (t-ron scans the same bytes daimon would receive). Unifies the
 # previously divergent serial-unbounded / parallel-silently-truncated behavior.
-var AGENT_ARGS_MAX = 16383;
+var AGENT_ARGS_MAX = 131071;
 # Max tool-call `name` bytes accepted, shared by BOTH execution paths (= PAR_NAME_CAP-1,
 # the parallel slot's usable size), for the same reason AGENT_ARGS_MAX exists one line up.
 #
@@ -1417,7 +1500,7 @@ fn _agent_run_calls_par(tcs, nc) {
             ui_emit(ROLE_FAINT, "  tool-call: ");
             if (nm != 0) { emit(ui_sgr(ROLE_ACCENT)); emit_clean_line(nm); emit(ui_reset()); }
             else { ui_emit(ROLE_FAINT, "(unnamed)"); }
-            if (ar != 0) { emit(" "); emit(ui_sgr(ROLE_MUTED)); emit_clean_line(ar); emit(ui_reset()); }
+            if (ar != 0) { emit(" "); emit(ui_sgr(ROLE_MUTED)); _agent_emit_args(ar); emit(ui_reset()); }
             oprintln("");
             events_tool_call(session_turns(), nm, ar);          # 0.43.1: the stream was silently incomplete here
             var allowed = 0;
@@ -1650,6 +1733,7 @@ fn _agent_run_calls(tcs, nc) {
     # operator's blocking security hook for exactly the calls they can see least. It also shares the one
     # bank of _par_* slots with the parent, whose delegate call is live on the stack.
     if (_sub_depth > 0) { return _agent_run_calls_serial(tcs, nc); }
+    if (ag_refused_count() > 0) { return _agent_run_calls_serial(tcs, nc); }   # 0.56.2: the arm that answers a refused call is there
     if ((config_hoosh_parallel() == 1) && (nc > 1) && (_agent_round_has_local(tcs, nc) == 0) && (_par_alloc() == 1) && (_par_busy() == 0)) { return _agent_run_calls_par(tcs, nc); }
     return _agent_run_calls_serial(tcs, nc);
 }
@@ -1657,6 +1741,22 @@ fn _agent_run_calls(tcs, nc) {
 # _agent_run_calls_serial: execute every tool_call in this round one at a time —
 # gate, invoke, record the result message. The fallback path (parallel off, or a
 # single-call round); also the structure the parallel executor mirrors. I/O.
+# _agent_emit_args (0.56.2): a call's arguments on its tool-call line. A file's worth of them would push the conversation out of the feed.
+var AGENT_ARGS_SHOWN = 4096;
+var _agent_args_line = 0;
+fn _agent_emit_args(ar) {
+    var n = strlen(ar);
+    if (n <= AGENT_ARGS_SHOWN) { return emit_clean_line(ar); }
+    if (_agent_args_line == 0) { _agent_args_line = alloc(AGENT_ARGS_SHOWN + 1); }
+    if (_agent_args_line == 0) { return emit_clean_line(ar); }
+    var e = AGENT_ARGS_SHOWN;
+    while ((e > 0) && ((load8(ar + e) & 0xC0) == 0x80)) { e = e - 1; }     # never inside a character
+    memcpy(_agent_args_line, ar, e);
+    store8(_agent_args_line + e, 0);
+    emit_clean_line(_agent_args_line);
+    emit(" ... ("); ofmt_int(n); emit(" bytes)");
+    return 0;
+}
 fn _agent_run_calls_serial(tcs, nc) {
     var ci = 0;
     while (ci < nc) {
@@ -1673,7 +1773,7 @@ fn _agent_run_calls_serial(tcs, nc) {
         ui_emit(ROLE_FAINT, "  tool-call: ");
         if (nm != 0) { emit(ui_sgr(ROLE_ACCENT)); emit_clean_line(nm); emit(ui_reset()); }
         else { ui_emit(ROLE_FAINT, "(unnamed)"); }
-        if (ar != 0) { emit(" "); emit(ui_sgr(ROLE_MUTED)); emit_clean_line(ar); emit(ui_reset()); }
+        if (ar != 0) { emit(" "); emit(ui_sgr(ROLE_MUTED)); _agent_emit_args(ar); emit(ui_reset()); }
         oprintln("");
         events_tool_call(session_turns(), nm, ar);          # 0.42.0 (T3): NDJSON for machine consumers
         var gp = ar; if (gp == 0) { gp = "{}"; }
@@ -1691,6 +1791,12 @@ fn _agent_run_calls_serial(tcs, nc) {
         # model's own `function.name`. Refused BEFORE `gate_authorize`, so the ring never receives it.
         # 0.52.5: and, while t-ron is bound, a name it would refuse (gate_name_fit).
         elif (ncode != 0) { res = _agent_name_result(ncode); rl_kind = RL_DENIED; }
+        # 0.56.2: a call whose arguments could not be sent back. Refused before the hook and the gate: there is nothing to authorize.
+        elif (ag_refused_text(ci) != 0) {
+            res = ag_refused_text(ci);
+            rl_kind = RL_DENIED;
+            ui_emit(ROLE_FAINT, "  result: "); emit_clean_text(res); oprintln("");
+        }
         elif (strlen(gp) > AGENT_ARGS_MAX) { res = "(tool arguments too large; call refused — split into smaller calls)"; rl_kind = RL_DENIED; }
         # 0.41.0 (T2-4): the operator's pre_tool hook. Placed HERE — before the per-tool arms, so it sees
         # EVERY tool including the local ones — and it can only ever DENY. A hook cannot approve what
@@ -1863,6 +1969,7 @@ fn _agent_run_calls_serial(tcs, nc) {
         events_tool_text(res);                  # 0.56.0: what a surface that shows results is shown
         events_tool_result(session_turns(), nm, rl_ok, bytes);  # 0.42.0 (T3)
         if (nm != 0) { hooks_post_tool(nm, gp); }                # 0.41.0 (T2-4): after the work; cannot block
+        if ((nm != 0) && (rl_ok == 1)) { if ((streq(nm, "edit") == 1) || (streq(nm, "create_file") == 1)) { ckpt_settled(); } }   # 0.56.2
         _agent_call_telem(rl_kind, rl_ok, ms, bytes);           # 0.19.1: faint telemetry sub-line
         log_tool(nm, ar, roundlog_kind_str(rl_kind), rl_ok, ms, bytes);   # 0.44.2: session log
         roundlog_add_call(nm, rl_kind, rl_ok, ms, bytes, ar);   # 0.30.17: + the raw args for the card/audit summary
@@ -1954,13 +2061,13 @@ fn _ag_round_notes() {
         note_emit_role(ROLE_RED, "  a tool call's arguments exceeded ");
         note_emit_int(AG_ARGS_CAP - 1);
         note_emit_role(ROLE_RED, " bytes");
-        note_println(" — dropped rather than sent half-written");
+        note_println(" — not run, and the model is told");
         log_begin("tool_args_oversize"); log_kv_int("cap", AG_ARGS_CAP - 1); log_kv_int("turn", session_turns()); log_commit(SK_WARN);
     }
     if (_ag_arr_over > 0) {
         note_emit_int(_ag_arr_over);
         note_emit_role(ROLE_RED, " tool call(s) did not fit this round");
-        note_println(" — left out, not run (the model can send them in smaller rounds)");
+        note_println(" — not run, and the model is told");
         log_begin("tool_calls_over_room"); log_kv_int("count", _ag_arr_over); log_kv_int("turn", session_turns()); log_commit(SK_WARN);
     }
     return 0;
@@ -2114,19 +2221,23 @@ fn _agent_iter_stream(model, sys, mem, tools_buf, tools_len) {
         log_begin("stream_stalled"); log_kv_int("timeout_ms", config_hoosh_timeout_ms()); log_commit(SK_WARN);
         _agent_round_kind = 2; return 0;
     }
-    if (sandhi_stream_err(sr) != SANDHI_OK) {
-        var en = sandhi_err_kind_name(sandhi_stream_err(sr));
-        emit("  hoosh stream error: "); oprintln(en);
-        _agent_round_kind = 2; return 0;
-    }
-    var status = sandhi_stream_status(sr);
     # 0.54.1: a stream's result has no body, and a gateway's refusal is not SSE, so "token budget exceeded" read as a bare 429. The round
     # is asked once more without streaming, whose path prints the body. A gateway that refuses refuses again, at no provider
     # cost; if the second try is answered, that answer is the round's.
+    # 0.56.2: the status comes before the error. From sandhi 1.14.1 a refused stream ends as an error AND carries its status.
+    var status = sandhi_stream_status(sr);
     if (status >= 400) {
         log_begin("stream_refused"); log_kv_int("status", status); log_commit(SK_WARN);
         return _agent_iter_block(model, sys, mem, tools_buf, tools_len);
     }
+    if (sandhi_stream_err(sr) != SANDHI_OK) {
+        if (hoosh_stream_cut_note(sandhi_stream_err(sr), _hoosh_acc_len + _ag_max) == 0) {
+            var en = sandhi_err_kind_name(sandhi_stream_err(sr));
+            emit("  hoosh stream error: "); oprintln(en);
+        }
+        _agent_round_kind = 2; return 0;
+    }
+    hoosh_bad_frames_note();
     if ((status < 200) || (status >= 300)) {
         emit("  hoosh returned HTTP "); ofmt_int(status); oprintln("");
         oprintln("  (error body not surfaced in stream mode; set [hoosh].stream=false to see it)");
@@ -2168,11 +2279,90 @@ fn _agent_iter_stream(model, sys, mem, tools_buf, tools_len) {
 # nothing either (0.54.4): the status bar read DOWN about a gateway that was up.
 fn _agent_round_health(k) {
     if (k == 2) {
-        if (net_stalled() == 0) { hoosh_health_mark_down(); }
+        if ((net_stalled() == 0) && (hoosh_stream_was_cut() == 0)) { hoosh_health_mark_down(); }   # 0.56.2: nor one that broke off part way
         return 0;
     }
     if (k != 4) { hoosh_health_mark_up(); }
     return 0;
+}
+
+# _agent_land_unfinished (0.56.2): end a turn that has no final answer. `why` is the reason, as the model will read it next turn.
+#
+# Every such ending used to take the operator's message back out of the history, "completed exchanges only". For a turn that never got
+# started that is right, and it still happens: nothing was done, and the operator will ask again. But a turn of eight rounds that wrote
+# eight files was erased the same way. The files stayed on disk, and `continue` then reached a model that had seen neither the request
+# nor the work. So a turn that ran a tool stays, and what stands in for its answer says why it stopped and what ran. Results are not
+# repeated: they are what the next turn reads again if it needs them. Returns 1 when the turn was kept.
+var AGENT_LANDED_LIST = 40;       # calls named, the latest ones: a long turn's tail is where it will pick up
+var AGENT_LANDED_CAP = 12288;
+var AGENT_WHY_STOP = "the operator stopped it";
+var _agent_landed = 0;
+fn _agent_land_unfinished(why) {
+    var turn = session_turns();
+    var total = roundlog_turn_calls(turn);
+    if (total == 0) {
+        if (_hoosh_acc_len == 0) { session_history_pop_last(); return 0; }
+        if (streq(why, AGENT_WHY_STOP) == 1) { session_history_append("assistant", _hoosh_acc, _hoosh_acc_len); }   # the operator saw it stop there
+        else { session_keep_partial(_hoosh_acc, _hoosh_acc_len, why); }
+        citations_attach_to_last(); reasonlog_record(turn, hoosh_last_reason(), hoosh_last_reason_len()); sess_persist_save();
+        return 1;
+    }
+    var cap = AGENT_LANDED_CAP + _hoosh_acc_len;
+    if (_agent_landed == 0) { _agent_landed = alloc(AGENT_LANDED_CAP); }
+    var b = _agent_landed;
+    if (_hoosh_acc_len > 0) { b = alloc(cap); }                    # rare, and as long as what the model had already said
+    if (b == 0) { session_history_pop_last(); return 0; }
+    var o = 0;
+    if (_hoosh_acc_len > 0) {
+        memcpy(b, _hoosh_acc, _hoosh_acc_len);
+        o = _append_cstr_cap(b, _hoosh_acc_len, cap, "\n\n");
+    }
+    o = _append_cstr_cap(b, o, cap, "[This turn stopped before an answer: ");
+    o = _append_cstr_cap(b, o, cap, why);
+    o = _append_cstr_cap(b, o, cap, ". What it did stands. Calls made");
+    var skip = total - AGENT_LANDED_LIST;
+    if (skip > 0) {
+        o = _append_cstr_cap(b, o, cap, " (the last ");
+        o = _append_int_cap(b, o, cap, AGENT_LANDED_LIST);
+        o = _append_cstr_cap(b, o, cap, " of ");
+        o = _append_int_cap(b, o, cap, total);
+        o = _append_cstr_cap(b, o, cap, ")");
+    }
+    o = _append_cstr_cap(b, o, cap, ":");
+    var n = roundlog_count();
+    var seen = roundlog_turn_lost(turn);                           # rounds the ring has let go of come first
+    var i = 0;
+    while (i < n) {
+        if (roundlog_round_turn(i) == turn) {
+            var nc = roundlog_round_ncalls(i);
+            var ci = 0;
+            while (ci < nc) {
+                if (seen >= skip) {
+                    o = _append_cstr_cap(b, o, cap, "\n- ");
+                    o = _append_cstr_cap(b, o, cap, roundlog_call_name(i, ci));
+                    o = _append_cstr_cap(b, o, cap, " ");
+                    o = _append_cstr_cap(b, o, cap, roundlog_call_args(i, ci));
+                    if (roundlog_call_kind(i, ci) != RL_ALLOWED) { o = _append_cstr_cap(b, o, cap, " (not run)"); }
+                    elif (roundlog_call_ok(i, ci) == 1) { o = _append_cstr_cap(b, o, cap, " (done)"); }
+                    else { o = _append_cstr_cap(b, o, cap, " (failed)"); }
+                }
+                seen = seen + 1;
+                ci = ci + 1;
+            }
+        }
+        i = i + 1;
+    }
+    o = _append_cstr_cap(b, o, cap, "]");
+    if (o > (cap - 1)) { o = cap - 1; }
+    store8(b + o, 0);
+    session_history_append("assistant", b, o);
+    session_unfinished_mark(turn);
+    citations_attach_to_last();
+    roundlog_attach_calls_to_last(turn);
+    reasonlog_record(turn, hoosh_last_reason(), hoosh_last_reason_len());
+    sess_persist_save();
+    if (one_shot_active() == 0) { note_println("  what this turn did is kept in the conversation: say \"continue\" to pick it up"); }
+    return 1;
 }
 
 # _agent_finish_capped: the turn used every round [hoosh].max_iters allows and has no answer.
@@ -2186,7 +2376,7 @@ fn _agent_finish_capped(max_iters, iter) {
     ui_emit(ROLE_FAINT, "  raise it with [hoosh].max_iters (ceiling ");
     ofmt_int(HOOSH_MAX_ITERS_CEILING); ui_emit(ROLE_FAINT, ") — each round is a full model call");
     oprintln("");
-    session_history_pop_last();
+    _agent_land_unfinished("it used every round [hoosh].max_iters allows");
     agent_stop_set("iterations", "the agentic loop hit its iteration cap with no final answer - raise it with [hoosh].max_iters");   # 0.54.4: read as a hoosh failure in the window, and as nothing in --json
     # No FINAL answer was produced — clear the reply accumulator so a one-shot run
     # reports failure (exit nonzero) instead of printing the last capped round's
@@ -2214,13 +2404,8 @@ fn _agent_finish_workfull(iter) {
     note_emit_int(iter + 1); note_println(" rounds) — stopping here rather than sending a truncated conversation");
     note_println("  ask a narrower follow-up, or /compact to free room, and the answer so far is kept");
     agent_stop_set("work_set", "this turn's tool working set is full - ask a narrower follow-up, or /compact to free room");
-    if (_hoosh_acc_len > 0) {
-        session_history_append("assistant", _hoosh_acc, _hoosh_acc_len);
-        citations_attach_to_last(); roundlog_attach_calls_to_last(session_turns());
-        reasonlog_record(session_turns(), hoosh_last_reason(), hoosh_last_reason_len());
-        sess_persist_save();
-        _hoosh_acc_len = 0;                       # 0.53.3 (W-8): kept in the history, but no answer: one-shot printed a round's narration and exited 0, which max_iters already refuses
-    } else { session_history_pop_last(); }
+    _agent_land_unfinished("its tool results filled the room one turn has");
+    _hoosh_acc_len = 0;                           # 0.53.3 (W-8): kept in the history, but no answer: one-shot printed a round's narration and exited 0, which max_iters already refuses
     log_begin("agent_turn"); log_kv_int("iters", iter + 1); log_kv_str("result", "work_full");
     log_kv_int("work_bytes", _agent_work_len); log_commit(SK_WARN);
     return 0;
@@ -2231,8 +2416,7 @@ fn _agent_finish_workfull(iter) {
 # "— interrupted" feed marker and the log line. Shared by the streaming-abort (kind 4) and the new tool-phase abort
 # so both leave history a clean sequence of completed exchanges. `iter` is the 0-based iteration (logged as iter+1).
 fn _agent_finish_interrupted(iter) {
-    if (_hoosh_acc_len > 0) { session_history_append("assistant", _hoosh_acc, _hoosh_acc_len); citations_attach_to_last(); roundlog_attach_calls_to_last(session_turns()); reasonlog_record(session_turns(), hoosh_last_reason(), hoosh_last_reason_len()); sess_persist_save(); }   # 0.35.3: keep the interrupted turn's reasoning fold too
-    else { session_history_pop_last(); }
+    _agent_land_unfinished(AGENT_WHY_STOP);
     intr_note();
     log_begin("agent_turn"); log_kv_int("iters", iter + 1); log_kv_str("result", "interrupted"); log_commit(SK_WARN);
     return 0;
@@ -2243,8 +2427,8 @@ fn _agent_finish_interrupted(iter) {
 # [hoosh].stream is on — so wiring daimon no longer disables streaming; falls back
 # to a blocking round-trip when stream=false. Each tool call is t-ron-gated;
 # results loop back until the model answers. Returns 0 on success, negative on
-# transport failure, the HTTP status on a non-2xx. Any failure rolls the user turn
-# back out of history (completed exchanges only). 0.34.1: Esc cancels mid-round (during
+# transport failure, the HTTP status on a non-2xx. A failure before any tool ran rolls the user turn
+# back out of history; after one, the turn stays with what it did (_agent_land_unfinished, 0.56.2). 0.34.1: Esc cancels mid-round (during
 # tool execution / between rounds), not just streaming. I/O — the orchestrator.
 fn agent_turn(prompt) {
     intr_reset();      # 0.17.4: clear any stale Esc-interrupt flag at the start of the turn; 0.54.0: before recall and the tool fetch, whose waits a stop can leave now
@@ -2356,11 +2540,13 @@ fn agent_turn(prompt) {
         var k = _agent_round_kind;
         _agent_round_health(k);
         if (k == 2) {
-            session_history_pop_last();
+            if (hoosh_stream_was_cut() == 1) { _agent_land_unfinished("the gateway closed the stream part way"); }
+            elif (net_stalled() == 1) { _agent_land_unfinished("the provider went quiet"); }
+            else { _agent_land_unfinished("the gateway stopped answering"); }
             log_begin("agent_turn"); log_kv_str("result", "transport_error"); log_commit(SK_WARN);
             return 0 - 1;
         } elif (k == 3) {
-            session_history_pop_last();
+            _agent_land_unfinished("the gateway answered with an HTTP error");
             log_begin("agent_turn"); log_kv_str("result", "http_error"); log_kv_int("status", _agent_round_status); log_commit(SK_WARN);
             return _agent_round_status;
         } elif (k == 4) {
@@ -2408,7 +2594,8 @@ fn agent_turn(prompt) {
                 # `max` or a low [hoosh].max_tokens invite, a model thinking to the end — which read "neither tool
                 # calls nor content" (or "an EMPTY stream", whose reason "is on ITS side").
                 hoosh_finish_note();
-                session_history_pop_last();
+                if (hoosh_finish() == HOOSH_FIN_LENGTH) { _agent_land_unfinished("the reply reached its output ceiling before any text"); }
+                else { _agent_land_unfinished("the provider refused to go on"); }
                 var fres = "refused";
                 if (hoosh_finish() == HOOSH_FIN_LENGTH) { fres = "cut"; }
                 log_begin("agent_turn"); log_kv_int("iters", iter + 1); log_kv_str("result", fres); log_commit(SK_WARN);
@@ -2439,11 +2626,11 @@ fn agent_turn(prompt) {
                     ui_emit(ROLE_FAINT, "  check the hoosh log (it forwards a provider error in-stream since 2.6.5; this stream carried none).");
                     oprintln("");
                 }
-                session_history_pop_last();
+                _agent_land_unfinished("the gateway sent an empty reply");
                 log_begin("agent_turn"); log_kv_int("iters", iter + 1); log_kv_str("result", "empty_stream"); log_commit(SK_ERROR);
             }
             else {
-                oprintln("  hoosh: response had neither tool calls nor content."); session_history_pop_last();
+                oprintln("  hoosh: response had neither tool calls nor content."); _agent_land_unfinished("the model sent neither text nor a call");
                 log_begin("agent_turn"); log_kv_int("iters", iter + 1); log_kv_str("result", "empty"); log_commit(SK_WARN);
             }
             done = 1;                  # 0.52.8 (audit A8): each arm logs its own agent_turn — a refusal logged "refused" then "ok"
@@ -2457,10 +2644,10 @@ fn agent_turn(prompt) {
         }
     }
     if (budget_stop == 1) {
-        # Same cleanup as the max_iters path, and for the same reason: no FINAL answer was produced, so
-        # the dangling user message is popped and the accumulator cleared (a one-shot run must exit
-        # nonzero rather than print the last round's interim narration as if it were the answer).
-        session_history_pop_last();
+        # Same landing as the max_iters path, and for the same reason: no FINAL answer was produced, so the
+        # accumulator is cleared (a one-shot run must exit nonzero rather than print the last round's
+        # interim narration as if it were the answer).
+        _agent_land_unfinished("the [budget] ceiling was reached");
         _hoosh_acc_reset();
         log_begin("agent_turn"); log_kv_int("iters", iter); log_kv_str("result", "budget"); log_commit(SK_WARN);
     }

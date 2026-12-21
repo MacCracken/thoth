@@ -6,6 +6,8 @@ type: state
 
 # Documentation Health — thoth
 
+> **Repair batch 20 (0.56.2)** (2026-12-20): ADR-0014's and ADR-0021's addenda, the config example (`[shell].env`, `compact_at`, the hooks' environment, a shared `[session].file`, and the stale `/tmp` capture line), the roadmap (batch 20 and most of 21 out, the rest renumbered 21 and 22, the agnosai row out, the stall degradation), both gap-review twins, `toolchain-refresh.md` (two contracts that moved in silence, a retired module), `verification-pass.md` (V-5 and the AGNOS lanes at two pins), `getting-started.md`, README, CLAUDE.md's ledger rule, `state.md` rewritten as a one-page snapshot, CHANGELOG (with five 0.32.x and 0.33.0 headers it had lost) and the stamps.
+>
 > **A dependency refresh and a field review (0.56.1)** (2026-12-20): the roadmap (repair batches 20 to 23, the waiting table and the degradations re-read, F8's, F12's, F13's and F14's gates), `gap-review.md` and its HTML twin (the field, gaps 10 to 24, six questions, stale agnosai and model-switching claims, a stray sentence above the twin's head), `verification-pass.md` (the AGNOS lanes under a newer default toolchain), `state.md`, CHANGELOG, and the README and CONTRIBUTING stamps. The drift the review found in the config example, `--help`, README and `getting-started.md` is listed in batch 22 and not fixed.
 >
 > **F13's first cut (0.56.0)** (2026-11-08): new `adr/0024` and `guides/acp.md`; the roadmap's arcs renumbered with F13 at 0.56.x, its waiting table re-read against hoosh 2.10.3 and puka 0.7.3, and gate 2's stale number fixed; `gap-review.md` and its HTML twin (gap 6); `verification-pass.md` (V-10); `getting-started.md` (`src/acp.cyr`); `architecture/006` (puka); README; CONTRIBUTING's status; `state.md`; CHANGELOG.
@@ -200,7 +202,7 @@ The ones that mattered most, recorded so the next sweep knows where to look:
 
 | File | Status | Notes |
 |---|---|---|
-| `state.md` | ✅ Fresh (stale → fixed) | The per-version log is history; the current-state sections were re-measured. **Fixed at 0.51.1** (25 items): the Targets row's suite counts (three minors stale, contradicting §Tests); the `+ 5` is binaries not assertions; static data / `CYRIUS_STATS` / the include-graph re-sum (`string_data` at 44.5 % is now the tightest meter); eleven vendored bundles; the daimon ≥ 2.1.0 and hoosh ≥ 2.5.5 qualifiers; the four resources/prompts routes; the duplicated daimon-2.0.0 paragraph; the sit phantom count (16); `/run` does not ride `process_agnos`; the Windows gap = what the compiler reports; AGNOS runtime not re-run since 0.44.3 (said, not hidden); macOS re-verified on ecb; §Surface gained `search`/`delegate`/`ask_user`/`memory_write`, `mcpres`, `toolpin`, `gask`, `mpick`, the pointer, `[history].file` on the window; §Posture gained the security-floor paragraph and the full gate list; §Next says F1–F6 shipped and names batch 4. 2026-09-28: the Toolchain pin line records the stay-on-6.6.6 decision; Next's batch-11 sentence follows the roadmap. |
+| `state.md` | ✅ Fresh (rewritten) | **Rewritten at 0.56.2** as a one-page snapshot: version, platforms, toolchain and dependencies, known gaps, what is in progress. Its version log (3,600 lines, every entry also in `CHANGELOG.md`) and the pin and lane histories are gone; git has them. |
 | `roadmap.md` | ✅ Fresh (re-cut) | **Forward-only, re-cut again 2026-09-28**: three open gates (rungs 2–3 of the AGNOS gate; the external security sign-off with its reading list; the 1.0 scheme), batch 14 → 0.53.3 (two items found keeping a long reply whole), the waiting table as checked 2026-10-09 against hoosh 2.8.1, candidates F8–F14 ranked with their gates, the registry of open degradations, out of scope. Removed as shipped narration: gate 1's closure and re-run stamp, rung 1, the audit history in gate 2, "seven have shipped", batch 10's closure, the live-kit paragraph (CLAUDE.md step 3 carries it), F8's struck-through items and "the filing is answered" story, the upstream release asides in the waiting rows. Corrected while there: daimon-agnos 2.4.3 exists (rung 2 said "none"), the gap-review question numbers (F9 → 2, F11 → 3), the candidate ranks (F9 second … F13 sixth), the registry's "batch 9", sit's phantom example (the `.gitkeep` is gone). |
 | `gap-review.md` | ✅ Fresh (stale → fixed) | **Fixed**: bote 3.3.7 → 3.3.9 (→ 3.3.13 at 0.52.4, which added `2025-06-18`, not the newer revision); the "60 % of 8 MB" argument replaced by the 0.44.5 retraction (8.84 MB / 37 % of 24 MB); the pinning strength notes durability; five → six inlets + the map's directory names; Q2 (the durable rug-pull defence) answered by ADR-0022 and removed; ADR-0022 linked. Q1–Q3 still open. |
 | `gap-review.html` | ✅ Fresh (stale → fixed) | Re-synced: stamp 0.43.2 → 0.51.0; the footer no longer supersedes itself and carries the twin sentence; gap 3's wording/chip/legend; bote (3.3.13 at 0.52.4, both files); the ceiling; pinning; inlets; Q2. Pre-existing rendering differences (a condensed intro, a leaf table) are by design. ⚠ **Edit both, or neither — diff them at every touch.** |
@@ -256,8 +258,8 @@ When docs are touched:
    prepended over un-updated tables is lesson 3.
 4. **Re-run every measurement the docs state** (`CYRIUS_STATS`, suite counts, build-lane status, byte
    counts, line numbers in quoted errors). Re-reading one is not auditing it.
-5. When a milestone/version completes, record it in `CHANGELOG.md` (+ a `state.md` version entry) —
-   **not** in `roadmap.md`, which is forward-only.
+5. When a milestone/version completes, record it in `CHANGELOG.md`, and bring `state.md`'s snapshot up to date
+   in place — **not** in `roadmap.md`, which is forward-only.
 6. If a file has no row here, **add one** rather than assuming it is covered.
 
 Cadence is **opportunistic** (touched when other docs are), not periodic — but a full sweep is worth
@@ -268,7 +270,6 @@ running at a minor closeout or when a release burst has piled up drift.
 
 ## What this file is NOT
 
-- Not the [`state.md`](development/state.md) version ledger (which holds the per-version log +
-  current-state block).
+- Not [`state.md`](development/state.md), a snapshot of the project now.
 - Not a CHANGELOG (which records what shipped, not where each doc stands).
 - Not a TODO list (open work lives in [`development/roadmap.md`](development/roadmap.md)).

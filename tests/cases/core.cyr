@@ -742,7 +742,6 @@ fn test_hoosh() {
     # to the conversation ALREADY active is a no-op (it used to drop the floor silently); a switch to another
     # conversation still clears it.
     hoosh_compact_floor_set(3);
-    session_history_clear();
     conv_switch(conv_active());
     assert_eq(hoosh_compact_floor(), 3, "a switch to the active conversation keeps the floor (no-op, 0.49.0)");
     var _other = conv_new();
@@ -5149,8 +5148,9 @@ fn test_recap() {
     session_set_recap("earlier: agreed on X", 3);
     assert_eq(session_recap_covers(), 3, "recap remembers its coverage");
     assert_eq(_hoosh_has_recap(3), 1, "a recap covering exactly the skip is used");
-    assert_eq(_hoosh_has_recap(4), 0, "coverage mismatch -> NOT used (never a stale/partial recap)");
-    assert_eq(_hoosh_has_recap(0), 0, "nothing skipped -> no recap");
+    assert_eq(_hoosh_has_recap(4), 1, "one that stops short of the skip still rides (0.56.2): what it covers is gone from the request either way");
+    assert_eq(_hoosh_has_recap(2), 0, "one that covers messages the request still sends does not");
+    assert_eq(_hoosh_has_recap(0), 0, "...nor when nothing is skipped");
     # a rewind un-says messages the recap may describe -> it must be dropped
     session_history_append("user", "q", 1);
     session_set_recap("stale", 1);
@@ -7302,6 +7302,7 @@ fn test_sink_sweep_0452() {
     file_write_all(rwp, "before\n", 7);
     assert_eq(ckpt_capture(rwp, 1), 1, "premise: a checkpoint of a file whose name holds ESC is taken");
     file_write_all(rwp, "after\n", 6);
+    ckpt_wrote("after\n", 6);
     feed_init(); out_mode_set(OUT_RING);
     cmd_rewind("/rewind");
     cmd_rewind("/rewind 1");

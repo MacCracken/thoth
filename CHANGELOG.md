@@ -4,6 +4,55 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.56.2] - 2026-12-20
+
+**Repair batch 20: what the model reads, and what thoth keeps.** The review's worst defects are fixed, `/rewind` and the shared session file among them, and the toolchain moves to cyrius 6.7.24. Three siblings are repaired with it: agnosai 2.8.7, hoosh 2.12.4 and sit 1.13.5.
+
+**What changes for you:**
+
+- **Commands find your toolchain.** `shell`, `/run`, `[verify]` and `[hooks]` run with your `PATH`, `HOME` and a few more names. They ran with nothing, so `cyrius test` failed with 127. `[shell].env` adds names, from your global config only.
+- **Source code reaches the model as it is.** `task-list`, `lodash@4.17.21` and `git@github.com:org/repo` are no longer `[REDACTED]`, and a token after `Bearer` now is.
+- **A turn that stops early stays.** At the round limit, on Esc, a budget stop or a gateway error, the request is kept with a list of what ran, so `continue` works. A reply that breaks off is kept and marked.
+- **`/compact` reads all of what it summarizes,** one small call per 24 KB. If a call fails, only what was summarized stops being sent. `[hoosh].compact_at` no longer compacts after every turn.
+- **`/rewind` undoes thoth's write and nothing else.** A file changed since is left alone and named. `/rewind last` again goes one turn further back.
+- **Two thoths can share one `[session].file`.** What each did is kept. A conversation both went on with becomes two.
+- **`/git` is about five times faster** on a large repository: 9.4 s to 1.9 s over 4,454 files.
+
+### Fixed
+
+- **A tool call that cannot be sent back is answered, never dropped.** Arguments may be 128 KiB, from 16. One cut by the output ceiling goes back as `{}` with a result that says why and what to do. It used to go back as broken JSON, and the provider then refused the whole conversation.
+- **A model's raw line breaks inside a JSON string are mended,** in tool calls, replies and tool results. bayan refuses them since 1.11.2, and local models write them.
+- **The recap no longer drops out of the conversation** when the 40-message cap moves its place, or after `/retry`. `/clear` after `/compact` no longer holds back the next prompt.
+- **`/new`, `/rename`, `/delete` and `/switch` are saved.** A deleted conversation came back at the next start.
+- **`AGENTS.md` goes with a mneme recall.** It was read only when mneme did not answer.
+- **A daimon tool call past daimon's 64 KiB limit** tells the model to send less. The model read a bare HTTP status.
+- **A reply that broke off no longer marks the gateway as down,** and the window says what happened.
+- **An `edit` cannot write `[REDACTED]` over the value it stands for,** and an `old_string` holding it is told what it is.
+- **The move to sandhi 1.14 had cost the reason for a refused stream:** a 429 read as "is the gateway up?". The suite missed it, because its fake gateway kept the old contract.
+- The git walk forks with the allocator's locks held (`fork_safe`), and a directory is not a regular file on the Windows lane.
+
+### Added
+
+- `[shell].env`, and `tests/cases/kept.cyr`.
+
+### Changed
+
+- **cyrius 6.7.18 → 6.7.24,** the last of the 6.7 line, with its stdlib re-synced (`lib/agnosys.cyr` is retired). The x86_64 binary goes from 6.86 MB to 5.27 MB.
+- **agnosai-guard 2.8.7:** the redactor is rewritten. A key needs a word boundary and a token of real length, and a match ends where the token does. It runs in one pass, so thoth's 2 KiB window is gone, and with it the secret that could hide across a window's edge.
+- **sit-read 1.13.5 and sankoch 2.10.2.** hoosh 2.12.4 checks the JSON it puts into a provider's request.
+- **`state.md` is one page:** the version, platforms, dependencies, known gaps and what is in progress. Its version log is gone, since this file has every entry; five of them (0.32.1, 0.32.3 to 0.32.5, 0.33.0) had lost their headers here and have them back.
+- **Roadmap:** batches 21 and 22 are what is left of the review. ADR-0014 and ADR-0021 have addenda.
+
+### Verified
+
+- 971 (gui) + 2706 (core) + 2127 (agent) + 1074 (tui) + 190 (render) = 7,068 assertions, 0 failures, on Linux with stdin closed and held open, under `qemu-aarch64` and on a Raspberry Pi. macOS passes natively (7,009).
+- **Each defect was reproduced on 0.56.1 first,** against a scripted gateway, and is gone on this build. Sixteen of the fixes were broken again on purpose, and the suite caught every one.
+- **The redactor on real source,** 1,861 files of seven repositories: 2.8.6 changed 185 lines, 2.8.7 changes 59, nearly all of them real addresses. A clean 60 KB result scans in 0.24 ms.
+- **hoosh 2.12.4 in front of a stub provider:** a cut call and one that closed its object early both reach it as `{}`. Through 2.12.3 the first was not JSON, and the second put its own fields into the request.
+- `hostile-wire.py` flags none of its 151 scenarios and `acp-drive.py` passes, on Linux and macOS. The TUI in a pty and the window on a headless compositor were driven live.
+- **On AGNOS** (1.57.20): ring 3, `--turn` (hoosh 2.12.4, daimon 2.5.6), `--hostile` (204 runs, 0 flagged) and `--tui` (61 steps) pass.
+- **Not run:** a real provider, and iron. Windows still stops on the same nine vendored names.
+
 ## [0.56.1] - 2026-12-20
 
 **A dependency refresh, and a review of thoth against the field.** agnosai-guard, avatara and sit move to their newest tags. The review reproduced its worst findings on this binary, and they are repair batches 20 to 22 on the roadmap: **nothing it found is fixed here.**
@@ -6429,6 +6478,8 @@ richer effort surfacing in `/state`.
   conversation persists today). New `conv_delete` (with active-index fixup) + `conv_dup_title`. Unit-tested
   (auto-title, delete + fixup, refuse-last, command classification) and live-verified end-to-end (no model needed).
 
+## [0.33.0] - 2026-07-12
+
 **Multi-conversation store — the structural foundation for named, switchable conversations (opens the 0.33.x arc).**
 
 ### Changed
@@ -6458,6 +6509,8 @@ richer effort surfacing in `/state`.
   matching notes; a different phrasing semantically matches a different note. This completes the memory arc — write
   (`/remember`), recall-in-loop (semantic injection + citations + grounding + GUI strip), and now browse (`/notes`).
 
+## [0.32.5] - 2026-07-12
+
 **GUI memory surfacing — the recalled sources + grounding verdict now show in the desktop GUI feed.**
 
 ### Added
@@ -6469,6 +6522,8 @@ richer effort surfacing in `/state`.
   grounding verdict (green/amber/red) — matched by the message's turn tag, exactly how the tool-call cards
   interleave (`gtool`). Bounded ring (last 16 turns); cleared by `/reset`. The ring is unit-tested
   (record/find/accessors/edge cases); `gmem` is a fixed-height element reusing the proven card helpers.
+
+## [0.32.4] - 2026-07-12
 
 **Grounding indicator — after a recall, is the reply actually grounded in the sources?**
 
@@ -6483,6 +6538,8 @@ richer effort surfacing in `/state`.
   alarms. Wired at both turn-completion sites (`hoosh_send` + `agent_turn`); silent when no recall happened. The
   verdict logic is unit-tested (all four states + the code-index false-positive case); the rendered line was
   verified against canned replies (green/amber/red all correct).
+
+## [0.32.3] - 2026-07-12
 
 **Citations — the sources behind a recall are captured, cited, and shown.**
 
@@ -6515,6 +6572,8 @@ richer effort surfacing in `/state`.
   prompt); **`/dry` passes `0`** so it stays network-free (it previews the local memory; the live turn resolves
   mneme recall at send). Live-verified end-to-end against a real mneme (a seeded note surfaced in the turn's
   request body, keyed on a matching query).
+
+## [0.32.1] - 2026-07-12
 
 **GUI pane toggles — hide the file-tree and status chrome so the conversation feed can take the whole window.**
 

@@ -240,8 +240,6 @@ fn _git_snap_apply() {
 
 fn _git_child(rd, wr) {
     sys_close(rd);
-    # Only this thread exists here. A left network worker that held the allocator's lock at the fork will never release it.
-    store64(&_alloc_lock, 0);
     if (_git_child_fail == 1) { sys_exit(3); }
     if (_git_child_fail == 2) { sleep_ms(1500); sys_exit(3); }
     _git_walk();
@@ -280,7 +278,7 @@ fn git_probe_begin() {
     var wr = load32(&p + 4);
     sys_fcntl(rd, F_SETFD, FD_CLOEXEC);
     sys_fcntl(wr, F_SETFD, FD_CLOEXEC);
-    var pid = sys_fork();
+    var pid = fork_safe();        # 0.56.2: with the allocator's locks held across it. A network worker may be holding one, and the child walks on this heap
     if (pid < 0) { sys_close(rd); sys_close(wr); return 0; }
     if (pid == 0) { _git_child(rd, wr); }
     sys_close(wr);

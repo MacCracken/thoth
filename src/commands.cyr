@@ -1873,6 +1873,7 @@ fn cmd_new(line) {
     emit("new conversation "); ofmt_int(idx + 1);
     if (title != 0) { emit(": "); ui_emit(ROLE_FG, conv_title(idx)); }   # 0.45.0: the STORED title (conv_dup_title sanitises it), not the raw line
     oprintln("");
+    sess_persist_save();       # 0.56.2: none of these four reached [session].file, so a deleted conversation came back at the next start
     return 0;
 }
 fn cmd_switch(line) {
@@ -1886,6 +1887,7 @@ fn cmd_switch(line) {
     var t = conv_title(num - 1);
     if (t != 0) { emit(": "); ui_emit(ROLE_FG, t); }
     oprintln("");
+    sess_persist_save();
     return 0;
 }
 fn cmd_rename(line) {
@@ -1893,6 +1895,7 @@ fn cmd_rename(line) {
     if (title == 0) { oprintln("usage: /rename <title>"); return 0; }
     conv_set_title(conv_active(), conv_dup_title(title));
     emit("renamed to "); ui_emit(ROLE_FG, conv_title(conv_active())); oprintln("");   # 0.45.0: the STORED, sanitised title
+    sess_persist_save();
     return 0;
 }
 fn cmd_delete(line) {
@@ -1904,6 +1907,7 @@ fn cmd_delete(line) {
     if (conv_delete(num - 1) == 0) { emit("  "); ui_emit(ROLE_FAINT, "can't delete the last conversation"); oprintln(""); return 0; }
     emit("deleted conversation "); ofmt_int(num);
     ui_emit(ROLE_MUTED, " (now on "); ofmt_int(conv_active() + 1); ui_emit(ROLE_MUTED, ")"); oprintln("");
+    sess_persist_save();
     return 0;
 }
 
@@ -2235,10 +2239,28 @@ fn cmd_fork(line) {
     return 0;
 }
 
+# _rewind_kept_row / _rewind_kept_note (0.56.2): the files a rewind left alone, and where the version from before is.
+fn _rewind_kept_row(i) {
+    ui_emit(ROLE_RED, "left alone: "); emit_clean_line(ckpt_path_at(i));
+    ui_emit(ROLE_FAINT, " has changed since thoth wrote it, and undoing the write would lose that."); oprintln("");
+    var sf = ckpt_snap_file(i);
+    if (sf != 0) { ui_emit(ROLE_FAINT, "  the version from before is in "); emit(sf); oprintln(""); }
+    else { ui_emit(ROLE_FAINT, "  thoth created it; delete it yourself if it should go."); oprintln(""); }
+    return 0;
+}
+fn _rewind_kept_note(t) {
+    var i = 0;
+    while (i < ckpt_count()) {
+        if ((ckpt_turn_at(i) == t) && (ckpt_held_at(i) == 1)) { _rewind_kept_row(i); }
+        i = i + 1;
+    }
+    return 0;
+}
+
 # cmd_rewind: undo the model's file writes (0.40.0, T1-4).
 #
 #   /rewind          list what can be undone
-#   /rewind last     undo every write from the most recent turn that wrote
+#   /rewind last     undo every write from the most recent turn that wrote; again for the turn before it
 #   /rewind <n>      undo checkpoint n (as numbered by the bare listing)
 #
 # Restores FILES only — the conversation is untouched, deliberately. Undoing an edit and silently
@@ -2260,6 +2282,7 @@ fn cmd_rewind(line) {
             ui_emit(ROLE_FAINT, "turn "); ofmt_int(ckpt_turn_at(i)); emit("  ");
             emit_clean_line(ckpt_path_at(i));             # 0.45.2: the model's own path; the restore keeps the raw bytes
             if (ckpt_snap_at(i) < 0) { ui_emit(ROLE_GREEN, "  (created — rewind removes it)"); }
+            if (ckpt_held_at(i) == 1) { ui_emit(ROLE_MUTED, "  (changed since, left alone)"); }
             oprintln("");
             i = i + 1;
         }
@@ -2269,7 +2292,13 @@ fn cmd_rewind(line) {
     if (n == 0) { oprintln("nothing to rewind — no checkpoints this session."); return 0; }
     if (streq(arg, "last") == 1) {
         var t = ckpt_last_turn();
+        if (t < 0) { oprintln("nothing more to rewind — every file left has changed since thoth wrote it. /rewind lists them."); return 0; }
         var done = ckpt_restore_turn(t);
+        if ((ckpt_restore_changed() > 0) && (ckpt_restore_failed() == 0)) {    # 0.56.2
+            if (done > 0) { emit("rewound "); ofmt_int(done); emit(" file(s) from turn "); ofmt_int(t); oprintln("."); }
+            _rewind_kept_note(t);
+            return 0;
+        }
         if (done == 0) { ui_emit(ROLE_RED, "rewind failed"); ui_emit(ROLE_FAINT, " — no file could be restored (a snapshot may be gone)"); oprintln(""); return 0; }
         # 0.44.2: a PARTIAL undo used to print as a completed one — failures were counted nowhere. "Undo"
         # is the operation an operator must be able to trust, and a tree still holding the model's changes
@@ -2292,8 +2321,12 @@ fn cmd_rewind(line) {
     }
     var k = atoi(arg);
     if ((k < 1) || (k > n)) { emit("no checkpoint "); ofmt_int(k); emit(" — there are "); ofmt_int(n); oprintln("."); return 0; }
-    if (ckpt_restore_one(k - 1) == 0) { ui_emit(ROLE_RED, "rewind failed"); ui_emit(ROLE_FAINT, " — the snapshot could not be read back"); oprintln(""); return 0; }
-    emit("rewound "); emit_clean_line(ckpt_path_at(k - 1)); oprintln("");
+    var kp = alloc(CKPT_PATH_CAP);                            # the entry leaves the index when it is undone, and its path with it
+    if (kp != 0) { memcpy(kp, ckpt_path_at(k - 1), CKPT_PATH_CAP); }
+    var kr = ckpt_restore_one(k - 1);
+    if (kr == CKPT_CHANGED) { _rewind_kept_row(k - 1); return 0; }
+    if (kr == 0) { ui_emit(ROLE_RED, "rewind failed"); ui_emit(ROLE_FAINT, " — the snapshot could not be read back"); oprintln(""); return 0; }
+    emit("rewound "); if (kp != 0) { emit_clean_line(kp); } oprintln("");
     return 0;
 }
 
@@ -2355,7 +2388,7 @@ fn cmd_compact(line) {
     var n = session_history_len();
     if (n == 0) { oprintln("nothing to compact — the conversation is empty."); return 0; }
     if (n <= keep) { emit("nothing to compact — only "); ofmt_int(n); emit(" message(s), keeping "); ofmt_int(keep); oprintln("."); return 0; }
-    ui_emit(ROLE_MUTED, "  compacting… (one small model call)"); oprintln("");
+    ui_emit(ROLE_MUTED, "  compacting… (a small model call for every 24 KB)"); oprintln("");
     var done = hoosh_compact_now(keep);
     if (done < 0) {
         ui_emit(ROLE_RED, "compact failed"); ui_emit(ROLE_FAINT, " — "); oprintln(hoosh_recap_err_msg(hoosh_recap_err()));
@@ -2363,6 +2396,11 @@ fn cmd_compact(line) {
         return 0;
     }
     if (done == 0) { emit("already compacted to that point ("); ofmt_int(keep); oprintln(" recent messages kept)."); return 0; }
+    if (hoosh_recap_err() != HOOSH_SUM_OK) {                    # 0.56.2: some of the calls arrived
+        emit("compacted "); ofmt_int(done); emit(" message(s) and stopped: "); emit(hoosh_recap_err_msg(hoosh_recap_err()));
+        oprintln(". The rest is still sent as it was.");
+        return 0;
+    }
     emit("compacted "); ofmt_int(done); emit(" message(s) into a recap; keeping the newest ");
     ofmt_int(keep); oprintln(" verbatim.");
     ui_emit(ROLE_FAINT, "  they stay in your transcript — they just stop being sent. /context to see the result."); oprintln("");

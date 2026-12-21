@@ -133,6 +133,16 @@ fn _edit_stash_path(path) {
     return 0;
 }
 
+# _edit_has_redaction: 1 when the text holds the redactor's mark.
+fn _edit_has_redaction(p, n) {
+    var i = 0;
+    while ((i + 10) <= n) {
+        if (load8(p + i) == 91) { if (memeq(p + i, "[REDACTED]", 10) == 1) { return 1; } }
+        i = i + 1;
+    }
+    return 0;
+}
+
 # _edit_do: the post-gate apply-to-disk half (0.31.0). Reads `path`, applies the surgical replacement, writes it
 # back, sets _edit_last_ok, and returns the summary — OR an honest "(edit: ...)" refusal (no write) on any
 # failure. The caller has ALREADY jailed + gated. Split out so the disk path is unit-testable without the gate
@@ -149,10 +159,17 @@ fn _edit_do(path, oldstr, oldstrlen, newstr, newstrlen) {
     if (oldlen < 0) { return "(edit: could not read the file)"; }
     if (oldlen >= (EDIT_BUF_CAP - 1)) { return "(edit: file too large (> 256KB) - refused rather than edit a truncated read)"; }
     var newlen = _edit_apply(_edit_old, oldlen, oldstr, oldstrlen, newstr, newstrlen, _edit_new, EDIT_BUF_CAP);
-    if (newlen == (0 - 1)) { return "(edit: old_string not found in the file)"; }
+    if (newlen == (0 - 1)) {
+        if (_edit_has_redaction(oldstr, oldstrlen) == 1) { return "(edit: old_string not found - it holds [REDACTED], which is what thoth showed you in place of a secret or an address, not what the file says. Use an old_string that stops before that part)"; }
+        return "(edit: old_string not found in the file)";
+    }
     if (newlen == (0 - 2)) { return "(edit: old_string is not unique - it matches more than once; add surrounding context so it names exactly one location)"; }
     if (newlen == (0 - 3)) { return "(edit: the edited result would exceed the 256KB buffer)"; }
     if (newlen < 0) { return "(edit: could not apply the edit)"; }
+    # 0.56.2: the mark is thoth's, so a new_string carrying one the file does not have would write it over the real value.
+    if ((_edit_has_redaction(newstr, newstrlen) == 1) && (_edit_has_redaction(_edit_old, oldlen) == 0)) {
+        return "(edit: refused - new_string holds [REDACTED], which is what thoth showed you in place of a secret or an address. Writing it would destroy the real value. Leave that part out of old_string and new_string)";
+    }
     # 0.31.6: crash-safe atomic write (cyrius 6.4.57 file_write_atomic) — writes a unique sibling temp, loops
     # until every byte lands (partial-write-safe), fsyncs, then atomically renames over `path`. Returns 0 on
     # success, negative errno on any failure with the ORIGINAL file left intact (no more O_TRUNC-then-short-write
@@ -165,6 +182,7 @@ fn _edit_do(path, oldstr, oldstrlen, newstr, newstrlen) {
     }
     var rc = file_write_atomic(fs_path(path), _edit_new, newlen);
     if (rc != 0) { return "(edit: the write to disk failed (disk full?) - the file is unchanged)"; }
+    ckpt_wrote(_edit_new, newlen);
     _edit_last_ok = 1;
     # 0.31.1: stash this edit's path + old/new lengths for editlog_record (the dispatch calls it right after,
     # before the next edit reuses _edit_old/_edit_new). _edit_old/_edit_new already hold the pre/post content.
@@ -267,6 +285,7 @@ fn _write_do(path, content, clen) {
     if (clen > 0) { memcpy(_edit_new, content, clen); wr = file_write(fd, _edit_new, clen); }
     file_close(fd);
     if (wr != clen) { return "(create_file: the write to disk was incomplete (disk full?))"; }
+    ckpt_wrote(_edit_new, clen);
     _edit_last_ok = 1;
     _edit_stash_path(path);
     _edit_last_oldlen = 0;                                      # new file -> empty "old" -> editlog shows all adds

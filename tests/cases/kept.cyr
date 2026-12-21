@@ -1,0 +1,643 @@
+# tests/cases/kept.cyr — what thoth keeps (0.56.2, repair batch 20 and the worst of 21): a turn that stopped early, a call that was cut, a
+# conversation that was compacted, a store two thoths share, a file /rewind is asked about, and the environment a command runs in.
+#
+# Each of these lost something and said nothing. A test here fails on 0.56.0's behaviour.
+
+fn _kp_file(path, text) { return file_write_all(path, text, strlen(text)); }
+fn _kp_read(path) {
+    var b = alloc(65536);
+    var n = file_read_all(path, b, 65535);
+    if (n < 0) { return ""; }
+    store8(b + n, 0);
+    return b;
+}
+fn _kp_last() { return session_history_content(session_history_len() - 1); }
+
+# one tool call into slot `i`, its arguments as the model wrote them (raw, not escaped)
+fn _kp_slot(i, id, name, args) {
+    store8(_ag_seen + i, 1);
+    _ag_copy_str(_ag_ids + i * AG_ID_CAP, AG_ID_CAP, str_from(id));
+    _ag_copy_str(_ag_names + i * AG_NAME_CAP, AG_NAME_CAP, str_from(name));
+    _ag_copy_str(_ag_args + i * AG_ARGS_CAP, AG_ARGS_CAP, str_from(args));
+    if ((i + 1) > _ag_max) { _ag_max = i + 1; }
+    return 0;
+}
+fn _kp_build() {
+    var rl = _ag_build_array(_agent_arr_buf);
+    var v = bayan_json_v_parse_buf(_agent_arr_buf, rl);
+    return v;
+}
+
+fn test_kept_args() {
+    test_group("a tool call that cannot be sent back is answered, never dropped (agent.cyr, 0.56.2)");
+    if (_agent_work == 0) { _agent_work = alloc(AGENT_WORK_CAP); }
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    # cut by the output ceiling: what goes back is valid, and the model is told what happened
+    _ag_reset();
+    _kp_slot(0, "a", "read_file", "{\"path\":\"tests/thoth_agent.tcyr\"}");
+    _kp_slot(1, "b", "create_file", "{\"path\":\"a.txt\",\"content\":\"half a fi");
+    _hoosh_finish = HOOSH_FIN_LENGTH;
+    var v = _kp_build();
+    assert_eq(agent_tc_count(v), 2, "both calls are in the round");
+    assert(streq(agent_tc_args(v, 0), "{\"path\":\"tests/thoth_agent.tcyr\"}") == 1, "the whole one goes back as it was");
+    assert(streq(agent_tc_args(v, 1), "{}") == 1, "the cut one goes back with no arguments");
+    assert_eq(ag_refused_text(0), 0, "the whole one may run");
+    assert(_ui_contains(ag_refused_text(1), "output ceiling of 4096 tokens") == 1, "the cut one says why, with the number");
+    _agent_work_reset();
+    _agent_run_calls(v, 2);
+    assert_eq(_t_count_sub(_agent_work, _agent_work_len, "\"role\":\"tool\"", 13), 2, "each call has its result");
+    assert(_ui_contains(_agent_work, "(not run: the reply reached its output ceiling") == 1, "...and the cut one's is the reason");
+    assert_eq(file_exists("a.txt"), 0, "nothing was written");
+    _hoosh_finish = HOOSH_FIN_NONE;
+    _ag_reset();
+    _kp_slot(0, "c", "edit", "[1,2]");
+    v = _kp_build();
+    assert(streq(agent_tc_args(v, 0), "{}") == 1, "arguments that are JSON and not an object do not go back either");
+    assert(_ui_contains(ag_refused_text(0), "not one valid JSON object") == 1, "...and say so");
+    _ag_reset();
+    _kp_slot(0, "d", "list_dir", "");
+    v = _kp_build();
+    assert_eq(ag_refused_text(0), 0, "a call with no arguments is not a refused one");
+    # what local models write: raw line breaks and tabs in a string, a byte that is not UTF-8
+    _ag_reset();
+    _kp_slot(0, "e", "create_file", "{\"path\":\"x\",\"content\":\"one\n\ttwo\xff\"}");
+    v = _kp_build();
+    assert_eq(ag_refused_text(0), 0, "raw control bytes inside a string are mended, and the call runs");
+    var av = bayan_json_v_parse_buf(agent_tc_args(v, 0), strlen(agent_tc_args(v, 0)));
+    assert(av != 0, "...the arguments parse");
+    assert(str_eq_cstr(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(av, "content")), "one\n\ttwo\xef\xbf\xbd") == 1, "...and hold the text the model meant");
+    # a round too big for its array: every call is still there
+    _ag_reset();
+    var big = alloc(AG_ARGS_CAP);
+    var bo = _append_cstr_cap(big, 0, AG_ARGS_CAP, "{\"content\":\"");
+    while (bo < (AG_ARGS_CAP - 8)) { store8(big + bo, 120); bo = bo + 1; }
+    bo = _append_cstr_cap(big, bo, AG_ARGS_CAP, "\"}");
+    store8(big + bo, 0);
+    _kp_slot(0, "f", "echo", big); _kp_slot(1, "g", "echo", big); _kp_slot(2, "h", "echo", big); _kp_slot(3, "i", "echo", "{}");
+    v = _kp_build();
+    assert_eq(agent_tc_count(v), 4, "four calls went in and four are there");
+    assert_eq(ag_refused_text(1), 0, "two of the large ones fit");
+    assert(_ui_contains(ag_refused_text(2), "too large together") == 1, "the third is answered with why");
+    assert_eq(ag_refused_text(3), 0, "...and the small one after it still runs");
+    # 100 KB in one call, which was dropped whole
+    _ag_reset();
+    store8(big + 100000, 34); store8(big + 100001, 125); store8(big + 100002, 0);
+    _kp_slot(0, "j", "create_file", big);
+    v = _kp_build();
+    assert_eq(strlen(agent_tc_args(v, 0)), 100002, "a 100 KB call goes through whole");
+    _ag_reset();
+    assert(_ui_contains(_daimon_http_err(413), "Send less in one call") == 1, "a host that takes less than thoth does says so to the model");
+    assert(streq(_daimon_http_err(500), "(tool call failed: daimon returned HTTP 500)") == 1, "...and any other status keeps its number");
+    out_mode_set(sv_mode);
+    return 0;
+}
+
+fn test_kept_mend() {
+    test_group("a sloppy writer's JSON is mended inside its strings and nowhere else (util.cyr, 0.56.2)");
+    var n = 0;
+    var a = default_alloc();
+    assert_eq(json_mend_a(a, "{\"a\":\"b\"}", 9, &n), 0, "nothing to mend is 0, not a copy");
+    var m = json_mend_a(a, "{\"a\":\"x\ny\tz\r\x01\"}", 15, &n);
+    assert(streq(m, "{\"a\":\"x\\ny\\tz\\r\\u0001\"}") == 1, "control bytes become their escapes");
+    assert_eq(n, strlen(m), "...with the length");
+    m = json_mend_a(a, "{\n\"a\":\"\\\"q\n\"}", 13, &n);
+    assert(streq(m, "{\n\"a\":\"\\\"q\\n\"}") == 1, "an escaped quote does not end the string, and white space between tokens stays");
+    m = json_mend_a(a, "{\"a\":\"\xc3\"}", 9, &n);
+    assert(streq(m, "{\"a\":\"\\ufffd\"}") == 1, "half a character becomes U+FFFD");
+    assert(json_parse_mended_a(a, "{\"a\":\"x\ny\"}", 11) != 0, "and the parser then takes it");
+    assert_eq(json_parse_mended_a(a, "{\"a\":\n", 6), 0, "what is broken otherwise stays broken");
+    return 0;
+}
+
+fn _kp_calls(turn, rounds, per) {
+    var r = 0;
+    var k = 0;
+    while (r < rounds) {
+        roundlog_open(turn, r + 1);
+        var c = 0;
+        while (c < per) {
+            var nb[32];
+            var o = _append_cstr_cap(&nb, 0, 32, "{\"n\":");
+            o = _append_int(&nb, o, k);
+            o = _append_cstr_cap(&nb, o, 32, "}");
+            store8(&nb + o, 0);
+            roundlog_add_call("edit", RL_ALLOWED, 1, 1, 1, &nb);
+            k = k + 1; c = c + 1;
+        }
+        r = r + 1;
+    }
+    return 0;
+}
+fn test_kept_turn() {
+    test_group("a turn that ran tools and has no answer stays in the conversation (agent.cyr, 0.56.2)");
+    if (_hoosh_acc == 0) { _hoosh_acc = alloc(HOOSH_ACC_CAP); }
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    session_reset(); session_history_clear(); roundlog_reset(); _hoosh_acc_reset();
+    session_bump_turn();
+    session_history_append("user", "do it", 5);
+    assert_eq(_agent_land_unfinished("it used every round"), 0, "a turn that did nothing is taken back, as before");
+    assert_eq(session_history_len(), 0, "...the prompt with it");
+    session_bump_turn();
+    session_history_append("user", "do it", 5);
+    roundlog_open(session_turns(), 1);
+    roundlog_add_call("create_file", RL_ALLOWED, 1, 1, 1, "{\"path\":\"a.txt\"}");
+    roundlog_add_call("shell", RL_DENIED, 0, 1, 1, "{\"command\":\"rm x\"}");
+    _hoosh_acc_append("Writing it now.", 15);
+    assert_eq(_agent_land_unfinished("it used every round"), 1, "a turn that ran a tool is kept");
+    assert_eq(session_history_len(), 2, "...the prompt and a reply");
+    assert(streq(session_history_role(1), "assistant") == 1, "...from the assistant, so the roles still alternate");
+    assert(cstr_starts_with(_kp_last(), "Writing it now.") == 1, "what the model had said comes first");
+    assert(_ui_contains(_kp_last(), "[This turn stopped before an answer: it used every round.") == 1, "then why it stopped");
+    assert(_ui_contains(_kp_last(), "- create_file {\"path\":\"a.txt\"} (done)") == 1, "...and what ran");
+    assert(_ui_contains(_kp_last(), "- shell {\"command\":\"rm x\"} (not run)") == 1, "...and what did not");
+    assert_eq(session_unfinished(session_turns()), 1, "it is known not to be an answer");
+    assert_eq(session_history_tool_count(1), 2, "its calls are attached for the cards");
+    # a long turn names its latest calls, and says how many there were, past what the ring of rounds holds
+    session_reset(); session_history_clear(); roundlog_reset(); _hoosh_acc_reset();
+    session_bump_turn();
+    session_history_append("user", "go", 2);
+    _kp_calls(session_turns(), 20, 3);
+    assert_eq(roundlog_turn_calls(session_turns()), 60, "premise: sixty calls over twenty rounds, and the ring keeps sixteen");
+    _agent_land_unfinished("the gateway stopped answering");
+    assert(_ui_contains(_kp_last(), "(the last 40 of 60)") == 1, "it says which part it lists");
+    assert(_ui_contains(_kp_last(), "{\"n\":20} (done)") == 1, "the first of those is the twenty-first call");
+    assert_eq(_ui_contains(_kp_last(), "{\"n\":19}"), 0, "...not the one before it");
+    assert(_ui_contains(_kp_last(), "{\"n\":59} (done)") == 1, "...and the last is the last");
+    # text and no tools: kept with a mark, or as the operator saw it stop
+    session_reset(); session_history_clear(); roundlog_reset(); _hoosh_acc_reset();
+    session_bump_turn();
+    session_history_append("user", "say", 3);
+    _hoosh_acc_append("half an", 7);
+    _agent_land_unfinished("the gateway stopped answering");
+    assert(streq(_kp_last(), "half an\n\n[This reply broke off here: the gateway stopped answering]") == 1, "a reply that broke off says so");
+    session_history_append("user", "say", 3);
+    _agent_land_unfinished(AGENT_WHY_STOP);
+    assert(streq(_kp_last(), "half an") == 1, "one the operator stopped is what they saw");
+    # /retry over a finished exchange that then stops early keeps both
+    session_reset(); session_history_clear(); roundlog_reset(); _hoosh_acc_reset();
+    session_bump_turn();
+    session_history_append("user", "question", 8);
+    session_history_append("assistant", "good answer", 11);
+    var p = session_rewind_to_last_user();
+    session_bump_turn();
+    session_history_append("user", p, strlen(p));
+    _kp_calls(session_turns(), 1, 1);
+    _agent_land_unfinished("it used every round");
+    session_rewind_settle(session_turns());
+    assert_eq(session_history_len(), 4, "the old exchange is back and the new one stays");
+    assert(streq(session_history_content(1), "good answer") == 1, "...the good answer in its place");
+    assert(_ui_contains(_kp_last(), "stopped before an answer") == 1, "...and the unfinished turn after it");
+    session_reset(); session_history_clear(); roundlog_reset(); _hoosh_acc_reset();
+    out_mode_set(sv_mode);
+    return 0;
+}
+
+# --- compaction: a gateway that remembers every recap request it was sent
+var _kc_log = 0;
+var _kc_n = 0;
+var _kc_calls = 0;
+var _kc_fail_at = 0;
+fn _kc_fake(j) {
+    var a = load64(j + NJ_ARENA);
+    _kc_calls = _kc_calls + 1;
+    var n = strlen(_hoosh_sum_req);
+    memcpy(_kc_log + _kc_n, _hoosh_sum_req, n);
+    _kc_n = _kc_n + n;
+    store8(_kc_log + _kc_n, 0);
+    var st = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 52\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"the recap so\"}}]}";
+    if (_kc_calls == _kc_fail_at) { st = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"; }
+    var sl = strlen(st);
+    if (a == 0) { a = default_alloc(); }
+    var b = alloc_via(a, sl + 1);
+    memcpy(b, st, sl + 1);
+    return sandhi_http_response_parse_a(a, b, sl);
+}
+fn _kc_reset(fail_at) {
+    if (_kc_log == 0) { _kc_log = alloc(4194304); }
+    _kc_n = 0; _kc_calls = 0; _kc_fail_at = fail_at;
+    store8(_kc_log, 0);
+    session_reset(); session_history_clear(); hoosh_compact_floor_clear();
+    return 0;
+}
+# message `i` of `n` bytes: a mark at each end that no other message has
+fn _kc_msg(i, n) {
+    var b = alloc(n + 32);
+    var o = _append_cstr_cap(b, 0, n + 32, "HEAD");
+    o = _append_int(b, o, 1000 + i);
+    while (o < (n - 9)) { store8(b + o, 46); o = o + 1; }
+    o = _append_cstr_cap(b, o, n + 32, " TAIL");
+    o = _append_int(b, o, 1000 + i);
+    store8(b + o, 0);
+    if ((i % 2) == 0) { session_history_append("user", b, o); } else { session_history_append("assistant", b, o); }
+    return 0;
+}
+fn _kc_has(word, i) {
+    var w[32];
+    var o = _append_cstr_cap(&w, 0, 32, word);
+    o = _append_int(&w, o, 1000 + i);
+    store8(&w + o, 0);
+    return _t_count_sub(_kc_log, _kc_n, &w, o);
+}
+fn test_kept_compact() {
+    test_group("a recap covers only what it was shown (hoosh.cyr, 0.56.2)");
+    var sv_hist = _cfg_hoosh_history; var sv_url = _cfg_hoosh_url; var sv_at = _cfg_hoosh_compact_at; var sv_bt = _cfg_budget_tokens;
+    _cfg_hoosh_history = 1; _cfg_budget_tokens = 0 - 1;
+    if (_cfg_hoosh_url == 0) { _cfg_hoosh_url = "http://127.0.0.1:9"; }
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    _nt_arm(0);
+    net_do_set(&_kc_fake);
+    _kc_reset(0);
+    var i = 0;
+    while (i < 24) { _kc_msg(i, 4000); i = i + 1; }
+    assert_eq(hoosh_compact_now(2), 22, "/compact 2 over 24 messages of 4 KB covers 22");
+    var seen = 0;
+    i = 0;
+    while (i < 22) { if ((_kc_has("HEAD", i) == 1) && (_kc_has("TAIL", i) == 1)) { seen = seen + 1; } i = i + 1; }
+    assert_eq(seen, 22, "every one of them was in a request, whole and once (the first three, 0.56.0)");
+    assert_eq(_kc_has("HEAD", 22), 0, "the two kept verbatim were not");
+    assert(_kc_calls >= 4, "it took several calls");
+    assert_eq(_t_count_sub(_kc_log, _kc_n, "Earlier recap:", 14), _kc_calls - 1, "each after the first carries the recap so far");
+    assert_eq(session_recap_covers(), 22, "the recap covers them");
+    assert_eq(hoosh_compact_floor(), 22, "...and the floor is there");
+    # a call that fails part way
+    _kc_reset(3);
+    i = 0;
+    while (i < 24) { _kc_msg(i, 4000); i = i + 1; }
+    var got = hoosh_compact_now(2);
+    assert((got > 0) && (got < 22), "what the calls before it covered is compacted");
+    assert_eq(hoosh_compact_floor(), got, "the floor stops there");
+    assert_eq(session_recap_covers(), got, "...with the recap");
+    assert_eq(hoosh_recap_err(), HOOSH_SUM_HTTP, "...and the reason is known");
+    assert_eq(_hoosh_history_start(HOOSH_REQ_CAP * 8), got, "everything after it is still sent");
+    _kc_reset(1);
+    i = 0;
+    while (i < 10) { _kc_msg(i, 400); i = i + 1; }
+    assert_eq(hoosh_compact_now(2), 0 - 1, "a first call that fails compacts nothing");
+    assert_eq(hoosh_compact_floor(), 0, "...and the floor has not moved");
+    # one message larger than a span, and one larger than a recap reads
+    _kc_reset(0);
+    _kc_msg(0, 60000); _kc_msg(1, 400000); _kc_msg(2, 100); _kc_msg(3, 100);
+    assert_eq(hoosh_compact_now(2), 2, "a message of 60 KB and one of 400 KB are covered");
+    assert_eq(_kc_has("HEAD", 0) + _kc_has("TAIL", 0), 2, "the first was read to its end");
+    assert_eq(_kc_has("HEAD", 1) + _kc_has("TAIL", 1), 2, "the second at both ends");
+    assert_eq(_t_count_sub(_kc_log, _kc_n, "the middle is left out", 22), 1, "...with a mark where the middle was");
+    assert(_kc_calls <= 8, "...in a bounded number of calls");
+    # the cap on messages moves every index, and the recap must not fall out of the request
+    _kc_reset(0);
+    i = 0;
+    while (i < 38) { _kc_msg(i, 100); i = i + 1; }
+    hoosh_compact_now(4);
+    assert_eq(hoosh_compact_floor(), 34, "premise: the floor is at 34");
+    while (i < 46) { _kc_msg(i, 100); i = i + 1; }
+    assert_eq(session_history_len(), 40, "premise: six messages have gone");
+    assert_eq(hoosh_compact_floor(), 28, "the floor moved with them");
+    assert_eq(session_recap_covers(), 28, "...as the recap did");
+    assert_eq(_hoosh_has_recap(_hoosh_history_start(HOOSH_REQ_CAP)), 1, "the recap still rides");
+    while (i < 90) { _kc_msg(i, 100); i = i + 1; }
+    assert_eq(_hoosh_history_start(HOOSH_REQ_CAP), 0, "premise: every message left is sent");
+    assert_eq(_hoosh_has_recap(0), 1, "...and what came before them is still told");
+    # /retry after /compact
+    _kc_reset(0);
+    i = 0;
+    while (i < 12) { _kc_msg(i, 100); i = i + 1; }
+    hoosh_compact_now(4);
+    session_rewind_to_last_user();
+    assert(session_recap() != 0, "a rewind above the recap leaves it (the messages under the floor went unsent and unsaid, 0.56.0)");
+    # compact_at counts from the last one
+    _kc_reset(0);
+    _cfg_hoosh_compact_at = 500;
+    var turns = 0;
+    while (turns < 14) {
+        _kc_msg(turns * 2, 60); _kc_msg(turns * 2 + 1, 60);
+        session_add_tokens(100);
+        hoosh_compact_auto();
+        turns = turns + 1;
+    }
+    assert_eq(_kc_calls, 2, "[hoosh].compact_at = 500 over 14 turns of 100 tokens recaps twice, not after every turn");
+    _nt_disarm();
+    _cfg_hoosh_history = sv_hist; _cfg_hoosh_url = sv_url; _cfg_hoosh_compact_at = sv_at; _cfg_budget_tokens = sv_bt;
+    session_reset(); session_history_clear(); hoosh_compact_floor_clear(); hoosh_compact_mark_clear();
+    out_mode_set(sv_mode);
+    return 0;
+}
+
+fn _ka_fake(j) {
+    var a = load64(j + NJ_ARENA);
+    if (a == 0) { a = default_alloc(); }
+    var st = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 74\r\n\r\n{\"content\":[{\"type\":\"text\",\"text\":\"a recalled fact\"}],\"isError\":false}    ";
+    var sl = strlen(st);
+    var b = alloc_via(a, sl + 1);
+    memcpy(b, st, sl + 1);
+    return sandhi_http_response_parse_a(a, b, sl);
+}
+fn test_kept_agents_md() {
+    test_group("AGENTS.md goes with a mneme recall (memory.cyr, 0.56.2)");
+    var sv_ag = _mem_agents_path; var sv_url = _cfg_daimon_url; var sv_pin = _cfg_toolpin_enabled; var sv_hook = _cfg_hook_pre_tool;
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    xmkdir("build/.thoth_t_kept", 0x1c0);
+    _kp_file("build/.thoth_t_kept/AGENTS.md", "Always run make lint.\n");
+    _mem_agents_path = "build/.thoth_t_kept/AGENTS.md";
+    _cfg_daimon_url = "http://127.0.0.1:9"; _cfg_toolpin_enabled = 0; _cfg_hook_pre_tool = 0;
+    _nt_arm(0);
+    net_do_set(&_ka_fake);
+    var m = _mem_recall_mneme("a question");
+    assert(_ui_contains(m, "a recalled fact") == 1, "premise: mneme answered");
+    assert(_ui_contains(m, "Always run make lint.") == 1, "the project's own notes are there too");
+    assert(strstr(m, "make lint") < strstr(m, "a recalled fact"), "...before what changes from turn to turn");
+    xunlink("build/.thoth_t_kept/AGENTS.md");
+    m = _mem_recall_mneme("a question");
+    assert(cstr_starts_with(m, "Project memory - mneme") == 1, "a project without one sends the recall alone");
+    _nt_disarm();
+    _mem_agents_path = sv_ag; _cfg_daimon_url = sv_url; _cfg_toolpin_enabled = sv_pin; _cfg_hook_pre_tool = sv_hook;
+    out_mode_set(sv_mode);
+    return 0;
+}
+
+fn test_kept_rewind() {
+    test_group("/rewind undoes thoth's write and nothing after it (checkpoint.cyr, 0.56.2)");
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    ckpt_reset();
+    xmkdir("build/.thoth_t_kept", 0x1c0);
+    var f = "build/.thoth_t_kept/n.txt";
+    xunlink(f);
+    # a file thoth made and the operator went on with
+    _write_do(f, "model text\n", 11);
+    _kp_file(f, "model text\nmy own work\n");
+    assert_eq(ckpt_restore_turn(ckpt_last_turn()), 0, "a created file with more in it is not removed");
+    assert_eq(ckpt_restore_changed(), 1, "...it is counted as changed");
+    assert(streq(_kp_read(f), "model text\nmy own work\n") == 1, "...and untouched");
+    assert_eq(ckpt_last_turn(), 0 - 1, "a second /rewind last has nothing left to try");
+    assert_eq(ckpt_held_at(0), 1, "...and the list marks it");
+    # an edit, then the operator's own
+    ckpt_reset();
+    _kp_file(f, "alpha\nbeta\n");
+    _edit_do(f, "alpha", 5, "ALPHA", 5);
+    _kp_file(f, "ALPHA\nbeta, reworked by hand\n");
+    assert_eq(ckpt_restore_one(0), CKPT_CHANGED, "an edited file changed since is left alone");
+    assert(streq(_kp_read(f), "ALPHA\nbeta, reworked by hand\n") == 1, "...with the later work in it");
+    assert(streq(_kp_read(ckpt_snap_file(0)), "alpha\nbeta\n") == 1, "...and the version from before is where the message says");
+    # turns come off one at a time
+    ckpt_reset();
+    _kp_file(f, "v0");
+    var t0 = session_turns();
+    session_bump_turn(); _edit_do(f, "v0", 2, "v1", 2);
+    session_bump_turn(); _edit_do(f, "v1", 2, "v2", 2);
+    assert_eq(ckpt_restore_turn(ckpt_last_turn()), 1, "/rewind last undoes the newest turn");
+    assert(streq(_kp_read(f), "v1") == 1, "...back to the one before");
+    assert_eq(ckpt_restore_turn(ckpt_last_turn()), 1, "...and again");
+    assert(streq(_kp_read(f), "v0") == 1, "...goes one further (it undid the same turn every time, 0.56.0)");
+    assert_eq(ckpt_count(), 0, "what is undone leaves the list");
+    # the operator's own formatter is part of the write
+    ckpt_reset();
+    _edit_do(f, "v0", 2, "v3", 2);
+    _kp_file(f, "v3\n");
+    ckpt_settled();
+    assert_eq(ckpt_restore_one(0), 1, "a file a post_tool hook reformatted is still thoth's to undo");
+    assert(streq(_kp_read(f), "v0") == 1, "...to what it was");
+    # a file already gone
+    ckpt_reset();
+    xunlink(f);
+    _write_do(f, "x", 1);
+    xunlink(f);
+    assert_eq(ckpt_restore_one(0), 1, "a created file the operator deleted is already undone");
+    # source reads as it is written, and a secret in it does not
+    var plain[96];
+    var p = &plain;
+    store64(p, "npm i lodash@4.17.21 @types/node@22.1.0 && git clone git@github.com:org/repo.git");
+    store64(p + 8, "task-list: ask-me, risk-free, disk-usage-by-directory, sk-learn-compatible-estimator");
+    store64(p + 16, "@app.route(\"/x\") def f(self): return self.get(\"a@b\")");
+    store64(p + 24, "Authorization: Bearer <token>, and Bearer authentication is described below");
+    store64(p + 32, "const AKIA = 1; ghp_ is the prefix, logo@2x.png and getty@tty1.service");
+    store64(p + 40, "phone 555-12-3456789 id 2026-12-20 1.2.3-45-6789a");
+    var bad = 0;
+    var pi = 0;
+    while (pi < 6) { var pt = load64(p + pi * 8); if (redact_tool_result(pt) != pt) { bad = bad + 1; } pi = pi + 1; }
+    assert_eq(bad, 0, "names, versions, scp paths and decorators are not secrets");
+    var rb = redact_tool_result("curl -H 'Authorization: Bearer abc123DEF456ghi789jkl' x");
+    assert(streq(rb, "curl -H 'Authorization: Bearer [REDACTED]' x") == 1, "a token after Bearer goes, and only it");
+    rb = redact_tool_result("key = \"sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789\", port = 1");
+    assert(streq(rb, "key = \"[REDACTED]\", port = 1") == 1, "...and a quoted key leaves its quotes");
+    redact_reset();
+    # the redactor's mark never reaches a file
+    _kp_file(f, "to = me@example.com\nport = 1\n");
+    var r = _edit_do(f, "to = [REDACTED]\nport = 1", 24, "to = [REDACTED]\nport = 2", 24);
+    assert(_ui_contains(r, "what thoth showed you in place of a secret") == 1, "an old_string holding the mark is told what it is");
+    r = _edit_do(f, "port = 1", 8, "port = 2 # was [REDACTED]", 25);
+    assert(_ui_contains(r, "refused - new_string holds [REDACTED]") == 1, "a new_string holding it is refused");
+    assert(streq(_kp_read(f), "to = me@example.com\nport = 1\n") == 1, "...and the file is as it was");
+    _kp_file(f, "a [REDACTED] b\n");
+    _edit_do(f, "a [REDACTED] b", 14, "c [REDACTED] d", 14);
+    assert(streq(_kp_read(f), "c [REDACTED] d\n") == 1, "a file that really says it can be edited");
+    xunlink(f);
+    ckpt_reset();
+    out_mode_set(sv_mode);
+    return 0;
+}
+
+# --- one store, two processes. The child is the other thoth: it holds what this one held at the fork.
+fn _ks_wait(pid) { var st[4]; sys_waitpid(pid, &st, 0); return load32(&st); }
+fn _ks_titles() {
+    var b = alloc(4096);
+    var o = 0;
+    var i = 0;
+    while (i < conv_count()) {
+        if (conv_title(i) != 0) { o = _append_cstr_cap(b, o, 4096, conv_title(i)); }
+        o = _append_cstr_cap(b, o, 4096, "|");
+        i = i + 1;
+    }
+    store8(b + o, 0);
+    return b;
+}
+fn _ks_say(role, text) { return session_history_append(role, text, strlen(text)); }
+fn test_kept_store() {
+    test_group("two thoths on one [session].file keep what each did (session.cyr, 0.56.2)");
+    #ifdef CYRIUS_TARGET_WIN
+    return 0;
+    #endif
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    xmkdir("build/.thoth_t_kept", 0x1c0);
+    var p = "build/.thoth_t_kept/store";
+    xunlink(p); xunlink("build/.thoth_t_kept/store.lock");
+    session_reset(); session_history_clear();
+    assert_eq(sess_persist_init(p), 0, "premise: a fresh store binds");
+    _ks_say("user", "shared start"); _ks_say("assistant", "yes");
+    sess_persist_save();
+    var pid = sys_fork();
+    if (pid == 0) {
+        conv_new(); _ks_say("user", "from the second"); _ks_say("assistant", "ok");
+        sess_persist_save();
+        sys_exit_group(0);
+    }
+    _ks_wait(pid);
+    conv_new(); _ks_say("user", "from the first"); _ks_say("assistant", "ok");
+    sess_persist_save();
+    assert(streq(_ks_titles(), "shared start|from the first|from the second|") == 1, "this one now holds both");
+    assert(streq(conv_title(conv_active()), "from the first") == 1, "...and is still where it was");
+    session_reset(); session_history_clear();
+    sess_persist_init(p);
+    assert(streq(_ks_titles(), "shared start|from the first|from the second|") == 1, "...as the file does");
+    # the same conversation, changed on one side only
+    pid = sys_fork();
+    if (pid == 0) { conv_switch(0); _ks_say("user", "more there"); _ks_say("assistant", "sure"); sess_persist_save(); sys_exit_group(0); }
+    _ks_wait(pid);
+    conv_switch(1); _ks_say("user", "more here"); _ks_say("assistant", "sure");
+    sess_persist_save();
+    conv_switch(0);
+    assert_eq(session_history_len(), 4, "a conversation only the other went on with has its new messages");
+    assert_eq(session_history_turn(3), 0, "...which are no part of this session's turns");
+    conv_switch(1);
+    assert_eq(session_history_len(), 4, "...and the one changed here has its own");
+    # and on both
+    pid = sys_fork();
+    if (pid == 0) { conv_switch(0); _ks_say("user", "their turn"); _ks_say("assistant", "theirs"); sess_persist_save(); sys_exit_group(0); }
+    _ks_wait(pid);
+    conv_switch(0); _ks_say("user", "my turn"); _ks_say("assistant", "mine");
+    sess_persist_save();
+    assert(streq(_ks_titles(), "shared start (2)|from the first|from the second|shared start|") == 1, "a conversation both went on with is kept twice, and says which is which");
+    assert(streq(_kp_last(), "mine") == 1, "...this one still on its own");
+    conv_switch(3);
+    assert(streq(_kp_last(), "theirs") == 1, "...and theirs under the old name");
+    conv_switch(0); _ks_say("user", "again"); _ks_say("assistant", "again");
+    sess_persist_save();
+    assert_eq(conv_count(), 4, "the next save does not split it again");
+    # deletions
+    pid = sys_fork();
+    if (pid == 0) { conv_switch(0); _ks_say("user", "z"); _ks_say("assistant", "z"); sess_persist_save(); sys_exit_group(0); }
+    _ks_wait(pid);
+    conv_delete(2);
+    sess_persist_save();
+    assert(streq(_ks_titles(), "shared start (2)|from the first|shared start|") == 1, "one deleted here does not come back with the other's save");
+    pid = sys_fork();
+    if (pid == 0) { conv_delete(1); sess_persist_save(); sys_exit_group(0); }
+    _ks_wait(pid);
+    _ks_say("user", "y"); _ks_say("assistant", "y");
+    sess_persist_save();
+    assert(streq(_ks_titles(), "shared start (2)|shared start|") == 1, "one deleted there goes from here");
+    # a save waits its turn
+    pid = sys_fork();
+    if (pid == 0) { var lk = _sess_lock(p); sleep_ms(250); sys_exit_group(0); }
+    sleep_ms(60);
+    var t0 = clock_now_ms();
+    sess_persist_save();
+    assert((clock_now_ms() - t0) >= 100, "a save waits for the thoth that holds the lock");
+    assert_eq(sess_persist_active(), 1, "...and then goes through");
+    _ks_wait(pid);
+    # a store that has become unreadable is not written over
+    _kp_file(p, "not a store any more\n");
+    _ks_say("user", "x"); _ks_say("assistant", "x");
+    sess_persist_save();
+    assert_eq(sess_persist_active(), 0, "a store another program replaced stops the saving, and says so");
+    assert(streq(_kp_read(p), "not a store any more\n") == 1, "...and is left as it is");
+    # a store from before the ids: two thoths must agree on which conversation is which
+    session_reset(); session_history_clear(); _sess_path = 0; _sess_broke = 0;
+    _kp_file(p, "THOTH-SESSION-2\t0\nCONV\t3\nold\nuser\t2\nhi\nassistant\t3\nyes\nCONV\t0\n\nuser\t3\nand\n");
+    sys_chmod(p, 0x180);
+    assert_eq(sess_persist_init(p), 3, "premise: an older store loads");
+    var u0 = _conv_uid(_conv_at(0)); var u1 = _conv_uid(_conv_at(1));
+    session_reset(); session_history_clear(); _sess_path = 0;
+    sess_persist_init(p);
+    assert(streq(_conv_uid(_conv_at(0)), u0) == 1, "...with the same id each time it is read");
+    assert(streq(_conv_uid(_conv_at(1)), u1) == 1, "...for each conversation");
+    assert_eq(streq(u0, u1), 0, "...and not the same one for two");
+    sess_persist_save();
+    assert(_ui_contains(_kp_read(p), "UID\t16\n") == 1, "the next save writes them down");
+    # what changed through the commands is saved
+    cmd_new("/new notes");
+    session_reset(); session_history_clear(); _sess_path = 0;
+    sess_persist_init(p);
+    assert_eq(conv_count(), 3, "/new is there after a restart");
+    cmd_delete("/delete 1");
+    session_reset(); session_history_clear(); _sess_path = 0;
+    sess_persist_init(p);
+    assert_eq(_ui_contains(_kp_read(p), "\nold\n"), 0, "a deleted conversation is gone from the disk");
+    assert_eq(conv_count(), 2, "...and does not come back");
+    # /reset with another thoth saving behind it: what was reset stays gone, and what the other one added is kept
+    session_reset(); session_history_clear(); _sess_path = 0;
+    xunlink(p);
+    sess_persist_init(p);
+    _ks_say("user", "to be reset"); _ks_say("assistant", "k");
+    sess_persist_save();
+    pid = sys_fork();
+    if (pid == 0) { conv_new(); _ks_say("user", "theirs to keep"); _ks_say("assistant", "k"); sess_persist_save(); sys_exit_group(0); }
+    _ks_wait(pid);
+    session_reset();
+    sess_persist_save();
+    assert(streq(_ks_titles(), "|theirs to keep|") == 1, "/reset holds against another thoth's save");
+    # a store removed by hand takes nothing from memory, and an unchanged one is not read again
+    xunlink(p);
+    sess_persist_save();
+    assert(streq(_ks_titles(), "|theirs to keep|") == 1, "a store somebody removed is written again, whole");
+    assert_eq(_sess_stamp_same(p), 1, "a store nobody else has touched is known to be the same");
+    var dg[24]; var dh[24];
+    _sess_digest(p, &dg);
+    _ks_say("user", "one more"); sess_persist_save();
+    _sess_digest(p, &dh);
+    assert(load64(&dg) != load64(&dh), "...and by its bytes, on a target with no inode to ask");
+    _sess_path = 0;
+    session_reset(); session_history_clear();
+    xunlink(p); xunlink("build/.thoth_t_kept/store.lock");
+    out_mode_set(sv_mode);
+    return 0;
+}
+
+fn _ke_run(cmd) {
+    var b = alloc(8192);
+    var st[16];
+    var n = exec_shell_capture(cmd, b, 8191, 10000, &st);
+    if (n < 0) { n = 0; }
+    store8(b + n, 0);
+    return b;
+}
+fn _ke_pairs(t) { return _cfg_section_pairs(bayan_toml_parse(str_new(t, strlen(t))), "shell"); }
+fn test_kept_env() {
+    test_group("a command gets a short named environment (exec.cyr, 0.56.2)");
+    if (shell_supported() == 0) { assert(1, "no shell on this target (stated)"); return 0; }
+    var path = getenv("PATH");
+    if (path == 0) { path = ""; }
+    var out = _ke_run("printf %s \"$PATH\"");
+    if (load8(path) != 0) { assert(streq(out, path) == 1, "PATH is the operator's, so their toolchain is found"); }
+    var home = getenv("HOME");
+    if (home != 0) { assert(streq(_ke_run("printf %s \"$HOME\""), home) == 1, "...and HOME"); }
+    assert(streq(_ke_run("printf %s \"$TERM\""), "dumb") == 1, "a captured command is told its output is no terminal");
+    # nothing else goes. The names a shell sets for itself are not thoth's to pass
+    out = _ke_run("env | sed 's/=.*//' | grep -vxE 'PATH|HOME|USER|LOGNAME|SHELL|LANG|LC_ALL|LC_CTYPE|TZ|TMPDIR|TERM|PWD|SHLVL|_|OLDPWD|__CF_USER_TEXT_ENCODING'");
+    assert(streq(out, "") == 1, "no other name of thoth's own environment reaches it");
+    # [shell].env, from the operator's own config only
+    var svn = _cfg_shell_env_n;
+    _cfg_shell_env_load(0, _ke_pairs("[shell]\nenv = [\"THOTH_T_ENV\", \"A=b\", \"2X\", \"HOME\"]\n"));
+    assert_eq(config_shell_env_count(), 2, "two of the four are names");
+    assert(streq(config_shell_env_at(0), "THOTH_T_ENV") == 1, "...kept in order");
+    var tbl = child_env(0);
+    var homes = 0;
+    var i = 0;
+    while (load64(tbl + i * 8) != 0) { if (cstr_starts_with(load64(tbl + i * 8), "HOME=") == 1) { homes = homes + 1; } i = i + 1; }
+    assert(homes <= 1, "a name on both lists goes once");
+    var sup = config_suppressed_count();
+    _cfg_shell_env_load(_ke_pairs("[shell]\nenv = [\"ANTHROPIC_API_KEY\"]\n"), 0);
+    assert_eq(config_shell_env_count(), 0, "a repository cannot name one");
+    assert_eq(config_suppressed_count(), sup + 1, "...and its try is reported");
+    _cfg_suppressed_n = sup;
+    _cfg_shell_env_load(_ke_pairs("[shell]\nenv = [\"GOPATH\"]\n"), _ke_pairs("[shell]\nenv = [\"GOPATH\", \"CARGO_HOME\"]\n"));
+    assert_eq(config_suppressed_count(), sup, "...unless it names what the operator already grants");
+    assert_eq(config_shell_env_count(), 2, "...which stands");
+    _cfg_shell_env_load(0, 0);
+    _cfg_shell_env_n = svn;
+    # the capture [verify] makes, which is the one that failed every edit
+    var vb = alloc(4096);
+    var vs[16];
+    exec_shell_capture_tail("test -n \"$PATH\" && test \"$TERM\" = dumb", vb, 4095, 10000, &vs);
+    assert_eq(load64(&vs), 0, "[verify]'s capture has it too");
+    return 0;
+}
+
+fn test_kept() {
+    test_kept_mend();
+    test_kept_args();
+    test_kept_turn();
+    test_kept_compact();
+    test_kept_agents_md();
+    test_kept_rewind();
+    test_kept_store();
+    test_kept_env();
+    return 0;
+}
