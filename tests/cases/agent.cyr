@@ -496,10 +496,10 @@ fn test_agent() {
     session_history_append("user", "hi", 2);
     var rb[512];
     agent_build_request(&rb, "m", 0, 0, 0, 0, 0);
-    assert(streq(&rb, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4096,\"stream\":false}"), "agent request: history, no tools");
+    assert(streq(&rb, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4096,\"cache_control\":{\"type\":\"ephemeral\"},\"stream\":false}"), "agent request: history, no tools");
     var toolsb = "[{\"type\":\"function\"}]";
     agent_build_request(&rb, "m", 0, 0, toolsb, strlen(toolsb), 1);
-    assert(streq(&rb, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\"}],\"max_tokens\":4096,\"stream\":true,\"stream_options\":{\"include_usage\":true}}"), "agent request: with tools, streaming + usage opt");
+    assert(streq(&rb, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\"}],\"max_tokens\":4096,\"cache_control\":{\"type\":\"ephemeral\"},\"stream\":true,\"stream_options\":{\"include_usage\":true}}"), "agent request: with tools, streaming + usage opt");
 
     # 0.35.2 reasoning_effort control + reasoning-fold plumbing --------------------
     # level mapping: only low/medium/high map; 0/off/garbage all fall to off (0)
@@ -519,15 +519,15 @@ fn test_agent() {
     # 4096 would cap thinking+answer together and truncate a reasoned reply.
     _cfg_hoosh_reasoning = 2;
     agent_build_request(&rb, "m", 0, 0, 0, 0, 0);
-    assert(streq(&rb, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":16384,\"reasoning_effort\":\"medium\",\"stream\":false}"), "reasoning set: reasoning_effort emitted after the RAISED max_tokens");
+    assert(streq(&rb, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":16384,\"reasoning_effort\":\"medium\",\"cache_control\":{\"type\":\"ephemeral\"},\"stream\":false}"), "reasoning set: reasoning_effort emitted after the RAISED max_tokens");
     _cfg_hoosh_reasoning = 0;
     agent_build_request(&rb, "m", 0, 0, 0, 0, 0);
-    assert(streq(&rb, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4096,\"stream\":false}"), "reasoning off: no reasoning_effort field, budget back to 4096");
+    assert(streq(&rb, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4096,\"cache_control\":{\"type\":\"ephemeral\"},\"stream\":false}"), "reasoning off: no reasoning_effort field, budget back to 4096");
     # the budget helper is the single source for that pairing, on both builders that emit effort
     _cfg_hoosh_reasoning = 0; assert_eq(_hoosh_max_tokens(), 4096, "budget: reasoning off -> 4096");
     _cfg_hoosh_reasoning = 1; assert_eq(_hoosh_max_tokens(), 16384, "budget: reasoning low -> 16384");
     _cfg_hoosh_reasoning = 3; assert_eq(_hoosh_max_tokens(), 16384, "budget: reasoning high -> 16384");
-    var rrb[256];
+    var rrb[512];
     _cfg_hoosh_reasoning = 3;
     hoosh_build_request(&rrb, "m", 0, 0, "hi", 0);
     assert(streq(&rrb, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":16384,\"reasoning_effort\":\"high\",\"stream\":false}"), "single-shot builder raises the budget with effort too");
@@ -541,13 +541,13 @@ fn test_agent() {
     # the /dry preview mirrors it, so what the preview shows is what the turn sends. Both fields come from
     # config, not the envelope, so this holds on the agentic path too (where /dry shows the plain envelope).
     hoosh_build_dry(&rrb, "m", 0, 0, "hi2", 0);
-    assert(streq(&rrb, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"hi2\"}],\"max_tokens\":16384,\"reasoning_effort\":\"high\",\"stream\":false}"), "/dry preview carries the same budget + effort");
+    assert(streq(&rrb, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"hi2\"}],\"max_tokens\":16384,\"reasoning_effort\":\"high\",\"cache_control\":{\"type\":\"ephemeral\"},\"stream\":false}"), "/dry preview carries the same budget + effort");
     # reasoning off -> both builders fall back to the flat 4096 with no effort field (byte-identical floor)
     _cfg_hoosh_reasoning = 0;
     hoosh_build_messages(&rrb, "m", 0, 0, 0);
     assert(streq(&rrb, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4096,\"stream\":false}"), "reasoning off: multi-turn builder back to the 4096 floor");
     hoosh_build_dry(&rrb, "m", 0, 0, "hi2", 0);
-    assert(streq(&rrb, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"hi2\"}],\"max_tokens\":4096,\"stream\":false}"), "reasoning off: /dry preview back to the 4096 floor");
+    assert(streq(&rrb, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"hi2\"}],\"max_tokens\":4096,\"cache_control\":{\"type\":\"ephemeral\"},\"stream\":false}"), "reasoning off: /dry preview back to the 4096 floor");
     session_reset();
     # reasoning accumulator (mirrors _hoosh_acc): append + reset + accessors
     _reason_acc_reset();
@@ -1750,14 +1750,14 @@ fn test_project_map() {
     # a name is written raw for the wire (the JSON emitter escapes it there)
     # the cap: a marker, the flag, and a NUL inside the cap
     var sv_cap = PROJ_MAP_CAP;
-    PROJ_MAP_CAP = 380;                                   # the header is 256 bytes (0.52.6: +51, its data framing; 0.52.8: +26, the @ legend; 0.54.3: +47, whose message it is); 48 stay reserved: three lines fit, the fourth (many/) does not
+    PROJ_MAP_CAP = 420;                                   # the header is 296 bytes; 48 stay reserved: three lines fit, the fourth (many/) does not
     var tn = project_map_build(_pmap_root_cstr());
     assert(tn > 0, "a tiny cap still yields a map");
-    assert(tn < 380, "...within the cap");
+    assert(tn < 420, "...within the cap");
     assert_eq(project_map_truncated(), 1, "...flagged truncated");
-    assert_eq(_t_has(_pmap_buf, "\n... (map truncated at 380 bytes)\n"), 1, "...with the marker naming the cap, on its own line");
+    assert_eq(_t_has(_pmap_buf, "\n... (map truncated at 420 bytes)\n"), 1, "...with the marker naming the cap, on its own line");
     assert_eq(load8(_pmap_buf + tn), 0, "...NUL-terminated at the returned length");
-    assert(memeq(_pmap_buf + strlen(_pmap_buf) - 33, "... (map truncated at 380 bytes)\n", 33) == 1, "...the marker is the LAST thing on the map");
+    assert(memeq(_pmap_buf + strlen(_pmap_buf) - 33, "... (map truncated at 420 bytes)\n", 33) == 1, "...the marker is the LAST thing on the map");
     assert_eq(_t_has(_pmap_buf, "\n\n"), 0, "...and no blank line before it");
     assert_eq(_t_has(_pmap_buf, "\n.hidden/  (not walked)\nbuild/  (not walked)\ndocs/  notes.md\n"), 1, "...the lines that fit are whole (the first three)");
     assert_eq(_t_has(_pmap_buf, "many/"), 0, "...and the line that did not fit is not on the map at all — never cut inside an entry");
@@ -1875,13 +1875,17 @@ fn test_project_map() {
     } else { assert(1, "(no symlink could be created here; stated)"); }
     _pmap_root = "tests/fixtures/map";
     project_map_refresh();
-    # every request builder carries it as a user message after the persona (and memory), before the history (0.54.3)
+    # every request builder carries it as a user message (0.54.3), beside the question it was made for (0.59.0)
+    session_reset(); session_history_clear();
+    session_history_append("user", "QUESTION", 8);
+    ctx_beside(0);
     var big = alloc(32768);
     var sv_work0 = _agent_work_len; _agent_work_len = 0;             # an earlier test's working set is not this test's
     var l1 = hoosh_build_messages(big, "m", "SYS", 0, 0);
     assert(l1 > 0, "hoosh_build_messages builds");
     assert_eq(_t_has(big, "\"role\":\"user\",\"content\":\"Project map"), 1, "the multi-turn body carries the map as a user message (0.54.3)");
     assert_eq(_t_before(big, "\"content\":\"SYS\"", "Project map"), 1, "...after the persona");
+    assert_eq(_t_before(big, "Project map", "QUESTION"), 1, "...before the question");
     assert_eq(_t_has(big, "src/  gui/ a.cyr main.cyr\\n"), 1, "...its newlines JSON-escaped");
     var l2 = hoosh_build_messages(big, "m", "SYS", "MEM", 0);
     assert_eq(_t_before(big, "\"content\":\"MEM\"", "Project map"), 1, "...and after the memory context when there is one");
@@ -1897,13 +1901,18 @@ fn test_project_map() {
     assert(j3b != 0, "the single-turn body with NO persona parses too (the map is the first message)");
     assert_eq(bayan_json_v_arr_len(bayan_json_v_obj_get_by_cstr(j3b, "messages")), 2, "...two messages: map, user");
     var l4 = hoosh_build_dry(big, "m", "SYS", 0, "hi", 0);
-    assert_eq(_t_has(big, "\"role\":\"user\",\"content\":\"Project map"), 1, "the /dry preview shows it");
+    assert_eq(_t_count_sub(big, l4, "\"content\":\"Project map", 22), 1, "the /dry preview shows it once: the conversation has the same map already");
+    session_history_clear();
+    l4 = hoosh_build_dry(big, "m", "SYS", 0, "hi", 0);
+    assert_eq(_t_before(big, "Project map", "\"content\":\"hi\""), 1, "...and beside the pending question when it has none");
+    session_history_append("user", "QUESTION", 8);
+    ctx_beside(0);
     assert(bayan_json_v_parse_buf(big, l4) != 0, "...and parses");
     var l5 = agent_build_request(big, "m", "SYS", 0, 0, 0, 0);
     assert_eq(_t_has(big, "\"role\":\"user\",\"content\":\"Project map"), 1, "the agentic body carries it");
     var j5 = bayan_json_v_parse_buf(big, l5);
     assert(j5 != 0, "...and parses as JSON");
-    assert_eq(bayan_json_v_arr_len(bayan_json_v_obj_get_by_cstr(j5, "messages")), 2, "...two messages: persona, map (no history in this test)");
+    assert_eq(bayan_json_v_arr_len(bayan_json_v_obj_get_by_cstr(j5, "messages")), 3, "...three messages: persona, map, question");
     var l6 = _sub_build_request(big, "m", "SYS", 0, 0, 0);
     assert_eq(_t_has(big, "\"role\":\"user\",\"content\":\"Project map"), 1, "the delegated child's body carries the parent's map");
     # the JSON stays well-formed with the map in place: the body parses, and the map is the second message
@@ -1915,6 +1924,7 @@ fn test_project_map() {
     assert((second != 0) && (str_eq_cstr(bayan_json_v_str(second), "user") == 1), "...the map's role is user");
     # cleared: byte-identical to before (the suite's goldens rest on this floor)
     project_map_clear();
+    ctx_beside(0);
     var l7 = hoosh_build_messages(big, "m", "SYS", 0, 0);
     assert_eq(_t_has(big, "Project map"), 0, "with no current map the body carries none");
     _agent_work_len = sv_work0;
@@ -1924,10 +1934,10 @@ fn test_project_map() {
     return 0;
 }
 
-# test_project_map_role (0.54.3, gap-review question 5): nothing a repository controls sits at system level. The map follows the
-# recap, because a provider's adapter hoists system messages from the head of the list, and precedes the history.
+# test_project_map_role (0.54.3, gap-review question 5): nothing a repository controls sits at system level. The map follows every system message, because a
+# provider's adapter hoists those from the head of the list, and is beside the question it was made for (0.59.0).
 fn test_project_map_role() {
-    test_group("the project map is a user message, after the recap, before the history (0.54.3, question 5)");
+    test_group("the project map is a user message, after the recap, before its question (0.54.3, question 5)");
     var sv_root = _pmap_root; var sv_cfg = _cfg_project_map; var sv_work = _agent_work_len;
     _pmap_root = "tests/fixtures/map"; _cfg_project_map = 1; _agent_work_len = 0;
     project_map_refresh();
@@ -1938,15 +1948,19 @@ fn test_project_map_role() {
     store8(blob + 4096, 0);
     var n = 0;
     while ((_hoosh_history_start(HOOSH_REQ_CAP) == 0) && (n < SESS_HIST_MAX)) { session_history_append("user", blob, 4096); n = n + 1; }
+    session_history_append("user", "QUESTION", 8);
     var start = _hoosh_history_start(HOOSH_REQ_CAP);
     assert(start > 0, "premise: the history is past the plain budget, so a recap rides");
+    ctx_beside(start);
+    start = _hoosh_history_start(HOOSH_REQ_CAP);
     session_set_recap("RECAPMARK", start);
     var big = alloc(HOOSH_REQ_CAP);
     var l1 = hoosh_build_messages(big, "m", "SYS", "MEM", 0);
     assert_eq(_t_has(big, "RECAPMARK"), 1, "premise: the recap is in the multi-turn body");
     assert_eq(_t_has(big, "\"role\":\"system\",\"content\":\"Project map"), 0, "the map is not a system message");
     assert_eq(_t_before(big, "RECAPMARK", "Project map"), 1, "...it follows the recap");
-    assert_eq(_t_before(big, "Project map", "xxxxxxxx"), 1, "...and precedes the history");
+    assert_eq(_t_before(big, "xxxxxxxx", "Project map"), 1, "...and what was said before it was made");
+    assert_eq(_t_before(big, "Project map", "QUESTION"), 1, "...and precedes its question");
     assert_eq(_t_before(big, "Project map", "\"role\":\"system\""), 0, "...and no system message follows it");
     assert(bayan_json_v_parse_buf(big, l1) != 0, "...and the body parses");
     hoosh_compact_floor_set(2);
@@ -1957,7 +1971,7 @@ fn test_project_map_role() {
     agent_build_request(abig, "m", "SYS", "MEM", 0, 0, 0);
     assert_eq(_t_has(abig, "RECAPMARK"), 1, "premise: the recap is in the agentic body");
     assert_eq(_t_before(abig, "RECAPMARK", "Project map"), 1, "the agentic body has the same order: after the recap");
-    assert_eq(_t_before(abig, "Project map", "xxxxxxxx"), 1, "...before the history");
+    assert_eq(_t_before(abig, "Project map", "QUESTION"), 1, "...before its question");
     assert_eq(_t_before(abig, "Project map", "\"role\":\"system\""), 0, "...with no system message after it");
     session_reset(); session_history_clear();
     project_map_clear();

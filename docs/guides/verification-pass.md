@@ -240,6 +240,16 @@ python3 -I scripts/live/real-providers.py --thoth "$PWD/build/thoth" --hoosh ../
 It costs a few cents. `--only loop,edit` picks scenarios, and models can be named after the options. `theirs` marks a refusal that is the provider's own business, such as an account with no credit. Keys go from `AGNOS_KEY_FILE`
 to hoosh's environment and nowhere else. Run it when hoosh moves, a provider adds a model, or a request's shape or a tool's description changes, and A/B a surprise against the last release's binary.
 
+## V-12 — The front of a request
+
+Whether a provider's cache is of any use. No key and no cost: thoth and a real hoosh, in front of a stand-in for Anthropic that caches by its published rules.
+
+```bash
+python3 -I scripts/live/cache-front.py --thoth "$PWD/build/thoth" --hoosh ../hoosh/build/hoosh
+```
+
+Run it when anything is added to what the model is sent, or hoosh moves. V-11's `cache` scenario asks the real providers for their own count.
+
 ## The ring-3 smoke
 
 This is not a table row, because every release runs it. `--private` builds the selftest kernel in a throwaway copy of the agnos tree, so the operator's own `build/agnos` is

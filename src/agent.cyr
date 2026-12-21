@@ -204,7 +204,7 @@ fn _agent_ctx_fit(sys, mem, tools_len) {
     _ctx_fixed = tools_len + 512;
     if (sys != 0) { _ctx_fixed = _ctx_fixed + _json_esc_len(sys, strlen(sys)); }
     if (mem != 0) { _ctx_fixed = _ctx_fixed + _json_esc_len(mem, strlen(mem)); }
-    if (_hoosh_has_map() == 1) { var mp = project_map_current(); _ctx_fixed = _ctx_fixed + _json_esc_len(mp, strlen(mp)); }
+    if ((child == 1) && (_hoosh_has_map() == 1)) { var mp = project_map_current(); _ctx_fixed = _ctx_fixed + _json_esc_len(mp, strlen(mp)); }
     if (child == 0) { if (_hoosh_has_recap(from) == 1) { var rc = session_recap(); _ctx_fixed = _ctx_fixed + _json_esc_len(rc, strlen(rc)); } }
     store8(_agent_work + _agent_work_len, 0);
     var have = _ctx_fixed + _agent_work_len;
@@ -215,6 +215,7 @@ fn _agent_ctx_fit(sys, mem, tools_len) {
     var had = have;
     var low = most * 3 / 5;
     var results = _ctx_cleared;
+    if (child == 0) { have = have - ctx_beside_drop(from); msgs = msgs - _ctx_dropped_msgs; }    # the front moves whatever is next: old maps and notes go with it
     if (have > most) {                                                          # 1: results, but not the last two rounds'
         if (child == 0) { have = have - ctx_history_clear(from, have - low, 0); }
         if (have > low) { have = have - _agent_work_clear(2, have - low); }
@@ -239,6 +240,7 @@ fn _agent_ctx_fit(sys, mem, tools_len) {
     # and when the newest results are themselves too much: thoth had the window wrong, and has just been told. The model asks for them again, and their share is by
     # what is known now.
     if (have > most) { have = have - _agent_work_clear(0, have - most); }
+    if (child == 0) { have = have + ctx_beside_map(ctx_from()); }               # the map may have gone with the question it was beside
     results = _ctx_cleared - results;
     log_begin("context_fit"); log_kv_int("had", had); log_kv_int("now", have); log_kv_int("most", most); log_kv_int("results", results);
     log_kv_int("from", ctx_from()); log_kv_int("msgs", msgs); log_commit(SK_INFO);
@@ -807,20 +809,10 @@ fn agent_build_request(dst, model, system, mem, tools_buf, tools_len, stream) {
     # 0.36.4: the overflow recap for the messages below `start` this budget can no longer fit (see hoosh.cyr).
     off = _hoosh_emit_recap(dst, off, cap, start, wrote);
     if (_hoosh_has_recap(start) == 1) { wrote = 1; }
-    off = _hoosh_emit_map(dst, off, cap, wrote);            # 0.50.0 (F5): the project map, refreshed once per turn (every round re-sends it)
-    if (_hoosh_has_map() == 1) { wrote = 1; }
+    off = _hoosh_emit_lead(dst, off, cap, start, wrote);
+    if (_hoosh_has_lead(start) == 1) { wrote = 1; }
     var i = start;
-    while (i < total) {
-        if (wrote == 1) { off = _append_cstr_cap(dst, off, cap, ","); }
-        # 0.58.0: the rounds that led to a reply go before it, byte for byte as the turn sent them. Not without tools: a provider refuses calls to none.
-        if ((session_history_work_len(i) > 0) && (tools_len > 0)) {
-            off = _agent_copy(dst, off, session_history_work(i), session_history_work_len(i), cap);
-            off = _append_cstr_cap(dst, off, cap, ",");
-        }
-        off = _hoosh_emit_msg_cap(dst, off, cap, session_history_role(i), session_history_content(i));
-        wrote = 1;
-        i = i + 1;
-    }
+    while (i < total) { off = _hoosh_emit_msg_at(dst, off, cap, i, wrote, tools_len > 0); wrote = 1; i = i + 1; }
     if (_agent_work_len > 0) {
         if (wrote == 1) { off = _append_cstr_cap(dst, off, cap, ","); }
         off = _agent_copy(dst, off, _agent_work, _agent_work_len, AGENT_REQ_CAP);
@@ -834,6 +826,7 @@ fn agent_build_request(dst, model, system, mem, tools_buf, tools_len, stream) {
     off = _append_cstr_cap(dst, off, cap, ",\"max_tokens\":");
     off = _append_int_cap(dst, off, cap, _hoosh_max_tokens());   # 0.38.2: the reasoning ceiling when effort is on
     off = _append_reasoning_effort(dst, off, cap);   # 0.35.2: reasoning_effort when [hoosh].reasoning set
+    off = _append_prompt_cache(dst, off, cap, 1);    # 0.59.0: every round sends all that the round before it did
     if (stream == 1) { off = _append_cstr_cap(dst, off, cap, ",\"stream\":true,\"stream_options\":{\"include_usage\":true}}"); }
     else { off = _append_cstr_cap(dst, off, cap, ",\"stream\":false}"); }
     if (off > (cap - 1)) { off = cap - 1; }   # 0.39.0 (A-6): the returned length is a POST body
@@ -2610,8 +2603,7 @@ fn agent_turn(prompt) {
     # project memory (0.12.0): the second system message, acquired once per turn —
     # the local .thoth/memory reader, or mneme SEMANTIC recall keyed on this turn's
     # prompt when the seam is bound (0.32.2). ADR-0012.
-    var mem = 0;
-    if (seam_cap_state(SEAM_MEMORY) != CAP_ABSENT) { mem = memory_context(prompt); }
+    var mem = memory_for_turn(prompt);
     project_map_refresh();          # 0.50.0 (F5): this turn's project map — ONCE per turn, never mid-round (a child reuses it)
     if (_agent_req == 0) { _agent_req = alloc(AGENT_REQ_CAP); }
     if (_agent_tools_buf == 0) { _agent_tools_buf = alloc(AGENT_TOOLS_CAP); }
@@ -2665,6 +2657,7 @@ fn agent_turn(prompt) {
     # ONCE per turn, before the loop — the rounds re-frame the same history, and this must never land mid-round.
     # 0.58.0: before it, what the turn starts with. The window is asked for once a model, and only when there is enough to send for it to matter.
     _agent_work_reset();
+    ctx_beside(ctx_from());
     if ((tools_len + ctx_history_bytes(ctx_from())) > CTX_ASK_FROM) { ctx_window_ask(); }
     ctx_carry();
     _agent_ctx_fit(sys, mem, tools_len);
@@ -2719,7 +2712,8 @@ fn agent_turn(prompt) {
         _agent_round_health(k);
         # 0.58.0: refused for its length. Twice, each time a third smaller, and then the refusal stands.
         if ((k == 3) || (_agent_empty_stream == 1)) {
-            if (too_long < 2) { if (_agent_ctx_refused() == 1) { too_long = too_long + 1; k = 5; } }
+            if (hoosh_cache_refuse() == 1) { k = 5; }
+            elif (too_long < 2) { if (_agent_ctx_refused() == 1) { too_long = too_long + 1; k = 5; } }
         }
         _ctx_sent = 0;                                  # an answer without usage measures nothing
         if (k == 5) { iter = iter - 1; }

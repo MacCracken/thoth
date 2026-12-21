@@ -58,6 +58,12 @@ def reply(r):
     return ""
 
 
+def cached(log):
+    """The share of the input, in percent, that the provider read from its cache, after the first request."""
+    q = [dict(p.split("=", 1) for p in line.split() if "=" in p) for line in log.splitlines() if "event=usage" in line][1:]
+    return 100 * sum(int(x["cached"]) for x in q) // max(1, sum(int(x["input"]) for x in q))
+
+
 WORDS = ("heron", "basalt", "quince", "lantern", "sorrel", "gannet", "ochre", "thimble")
 BOTH = "What is the build word in README.md and the value of SECRET_NUMBER in the src folder? Use your tools. Answer with both."
 # name: (config, what to run, whether it worked)
@@ -78,6 +84,9 @@ SCENARIOS = {
                   l.run(["--logs", l.dir + "/log", "Each of src/part1.txt to src/part8.txt has a line CODE: <word> somewhere in it. Read each file whole with read_file, one file a round. Then list the eight words in order."]))[1],
                   # thoth's part is that the turn ends in an answer with nothing refused. Whether a small model reads again for all eight is its own
                   lambda l, r: r.returncode == 0 and sum(w in r.stdout for w in WORDS) >= 2 and "context_fit" in l.log() and "context_refused" not in l.log()),
+    # the front of the requests holds still (0.59.0), so the provider has read most of each before: its own count, from thoth's log
+    "cache": ("", lambda l: l.run(["--tier=simple", "--logs", l.dir + "/log"], "Read README.md with your tool. Reply only: ok\nRead src/a.py with your tool. Reply only: ok\nCreate src/new.py holding the line X = 1, with create_file. Reply only: ok\nRead src/b.py with your tool and tell me the number.\n/context\n/quit\n"),
+              lambda l, r: "7341" in r.stdout and cached(l.log()) >= 50),
     "long-file": ("", lambda l: (l.put(l.proj + "/src/table.py", "".join("ROW_%d = %d  # one row of a long table, padded out\n" % (k, k * 7919 % 100003) for k in range(1, 4001))), l.run(["--events", "What is the value of the assignment on line 3210 of src/table.py? Answer with the number."]))[1], lambda l, r: str(3210 * 7919 % 100003) in reply(r)),
     "rename": ("", lambda l: (l.put(l.proj + "/src/c.py", "".join("def f%d(old_name):\n    return old_name + %d\n\n" % (k, k) for k in range(12))), l.run(["Rename old_name to new_name everywhere in src/c.py with the edit tool."]))[1], lambda l, r: "old_name" not in l.get("src/c.py") and l.get("src/c.py").count("new_name") == 24),
     "big-file": ("max_tokens = 16000", lambda l: l.run(["Create src/t.py holding a dict SQUARES of every integer from 0 to 499 to its square, one literal entry a line, written out, no loop. One create_file call."]), lambda l, r: l.get("src/t.py").count("\n") > 480),

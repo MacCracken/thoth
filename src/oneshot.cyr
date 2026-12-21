@@ -519,7 +519,7 @@ fn _oneshot_report_error(rc) {
 
 # oneshot_json_envelope: serialize one turn's result as a single JSON object into dst (cap
 # bounded, NUL-terminated), returning the byte length:
-#   {"response":<reply>,"model":<id>,"turns":N[,"tokens":N][,"cost":"$d.cc"][,"stopped":<word>,"stopped_why":<why>],"elapsed_ms":N}
+#   {"response":<reply>,"model":<id>,"turns":N[,"tokens":N][,"cached_tokens":N][,"cost":"$d.cc"][,"stopped":<word>,"stopped_why":<why>],"elapsed_ms":N}
 # `reply`/`reply_len` is the model's text (held BY LENGTH — escaped with the length-bounded
 # escaper so an embedded NUL survives). `tokens`/`cost` follow ADR-0010 omit-until-present
 # (shown only once hoosh reports usage / a [pricing] rate prices it — never a faked 0/$0).
@@ -542,6 +542,10 @@ fn oneshot_json_envelope(dst, cap, reply, reply_len, elapsed_ms) {
     if (session_tokens_seen() == 1) {
         off = _append_cstr_cap(dst, off, cap, ",\"tokens\":");
         off = _append_int_cap(dst, off, cap, session_tokens());
+    }
+    if (session_cached_tokens() > 0) {                     # 0.59.0: of them, read from the provider's prompt cache
+        off = _append_cstr_cap(dst, off, cap, ",\"cached_tokens\":");
+        off = _append_int_cap(dst, off, cap, session_cached_tokens());
     }
     if (session_cost_seen() == 1) {
         var cb[24];

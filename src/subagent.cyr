@@ -234,8 +234,8 @@ var _sv_roundlog_cur = 0; var _sv_roundlog_total = 0;
 # lesson above rather than by a crash. A child builds its request with `memory_context(task)` exactly as
 # the parent did (see _sub_seed), and that call writes three shared things: it calls citations_reset()
 # UNCONDITIONALLY at its top, it repopulates the citation arena on a successful mneme recall, and it
-# renders into the single shared `_mem_recall_buf`. The parent holds a RAW POINTER into that buffer
-# (agent.cyr's `mem`) and passes it to every subsequent round of its loop.
+# renders into the single shared `_mem_recall_buf`. The parent held a RAW POINTER into that buffer
+# (agent.cyr's `mem`) and passed it to every subsequent round of its loop (0.59.0: it copies it, once).
 # So without this half of the swap, one delegation meant: (1) every remaining parent round POSTed the
 # CHILD's recalled notes as the parent's project memory, and (2) the parent's assistant message was
 # persisted with no sources — citations_attach_to_last() and grounding_emit() saw _cite_n == 0 — even
@@ -243,7 +243,7 @@ var _sv_roundlog_cur = 0; var _sv_roundlog_total = 0;
 # both counts, no crash, exactly like the roundlog case.
 var _sv_cite_n = 0; var _sv_cite_off = 0; var _sv_cite_buf = 0; var _sv_cite_ptrs = 0;
 var _sv_cite_search_id = 0; var _sv_cite_fb_note_id = 0;
-var _sv_recall = 0;
+var _sv_recall = 0; var _sv_recall_on = 0;
 var _sv_ctx_fixed = 0; var _sv_calls_left = 0;      # 0.58.0: a round's own measure of its request, and the results still to come
 var _sv_work_full = 0;      # 0.44.3: the parent's over-cap flag — a tool round WRITES it, so it swaps
 var _sv_refused = 0; var _sv_refused_n = 0;   # 0.56.2: which of the parent's calls will not run. Its loop reads them after the child returns
@@ -276,7 +276,7 @@ fn _sub_enter() {
     _sv_work_full = _agent_work_full;
     _sv_ctx_fixed = _ctx_fixed; _sv_calls_left = _agent_calls_left;
     _sv_finish = _hoosh_finish;                  # 0.52.8 (A5)
-    _sv_recall = _mem_recall_buf;
+    _sv_recall = _mem_recall_buf; _sv_recall_on = _mem_recall_on;
 
     _agent_work = _sub_work;           _agent_work_len = 0;  _agent_work_full = 0;
     _hoosh_acc = _sub_acc;             _hoosh_acc_len = 0;  _hoosh_acc_cap = _sub_acc_cap;  _hoosh_acc_cut = 0;
@@ -296,7 +296,7 @@ fn _sub_enter() {
     # citations_reset()/capture writes land in storage the parent does not read.
     _cite_buf = _sub_cite_buf; _cite_ptrs = _sub_cite_ptrs;
     _cite_n = 0; _cite_off = 0; _cite_search_id = 0; _cite_fb_note_id = 0;
-    _mem_recall_buf = _sub_recall;
+    _mem_recall_buf = _sub_recall; _mem_recall_on = 0;
     _sub_depth = 1;
     return 0;
 }
@@ -318,7 +318,7 @@ fn _sub_exit() {
     _roundlog_cur = _sv_roundlog_cur;   _roundlog_total = _sv_roundlog_total;
     _cite_n = _sv_cite_n; _cite_off = _sv_cite_off; _cite_buf = _sv_cite_buf; _cite_ptrs = _sv_cite_ptrs;
     _cite_search_id = _sv_cite_search_id; _cite_fb_note_id = _sv_cite_fb_note_id;
-    _mem_recall_buf = _sv_recall;
+    _mem_recall_buf = _sv_recall; _mem_recall_on = _sv_recall_on;
     _agent_work_full = _sv_work_full;   # 0.44.3 — see _sub_enter
     _ctx_fixed = _sv_ctx_fixed; _agent_calls_left = _sv_calls_left; _ctx_sent = 0;
     _hoosh_finish = _sv_finish;                  # 0.52.8 (A5): the child's last finish never becomes the parent's
@@ -365,6 +365,7 @@ fn _sub_build_request(dst, model, system, mem, tools_buf, tools_len) {
     }
     off = _append_cstr_cap(dst, off, cap, ",\"max_tokens\":");
     off = _append_int_cap(dst, off, cap, _hoosh_max_tokens());
+    off = _append_prompt_cache(dst, off, cap, 1);
     off = _append_cstr_cap(dst, off, cap, ",\"stream\":false}");
     if (off > (cap - 1)) { off = cap - 1; }
     store8(dst + off, 0);
@@ -453,9 +454,14 @@ fn _sub_tools_build() {
     return tl;
 }
 
-# _sub_seed: put the task in as the child's first (and only) user message.
+# _sub_seed: put the task in as the child's first message, after what was recalled for it.
 fn _sub_seed(task) {
     _agent_work_len = 0;
+    if (memory_notes() != 0) {
+        _agent_work_puts("{\"role\":\"user\",\"content\":\"");
+        _agent_work_puts_esc(memory_notes());
+        _agent_work_puts("\"},");
+    }
     _agent_work_puts("{\"role\":\"user\",\"content\":\"");
     _agent_work_puts_esc(task);
     _agent_work_puts("\"}");
@@ -471,8 +477,7 @@ fn subagent_run(task, max_iters) {
     # The child gets the same project-memory preamble the parent does — ADR-0018 says it runs with the
     # parent's system prompt and tools, and silently withholding memory would make a delegated task fail
     # at things the parent could do.
-    var mem = 0;
-    if (seam_cap_state(SEAM_MEMORY) != CAP_ABSENT) { mem = memory_context(task); }
+    var mem = memory_for_turn(task);
     var tools_len = _sub_tools_build();
     _sub_seed(task);
     var iter = 0;

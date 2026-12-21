@@ -589,7 +589,11 @@ fn cmd_state() {
     else { ui_emit(ROLE_FAINT, "off (set [memory].enabled in .thoth/config.cyml)"); oprintln(""); }
     ui_label("  tokens  : ");
     if (status_present(SF_TOKENS) == 0) { ui_emit(ROLE_FAINT, "(none reported yet — shows once hoosh returns usage)"); oprintln(""); }
-    else { ofmt_int(status_ival(SF_TOKENS)); ui_emit(ROLE_MUTED, " total (hoosh usage, this session)"); oprintln(""); }
+    else {
+        ofmt_int(status_ival(SF_TOKENS)); ui_emit(ROLE_MUTED, " total (hoosh usage, this session)");
+        if (session_cached_tokens() > 0) { ui_emit(ROLE_MUTED, ", "); ofmt_int(session_cached_tokens()); ui_emit(ROLE_MUTED, " of them from the provider's cache"); }
+        oprintln("");
+    }
     ui_label("  cost    : ");
     if (status_present(SF_COST) == 0) {
         if (status_ival2(SF_COST) > 0) { ui_emit(ROLE_FAINT, "(unpriced — add [pricing.<model>] for the active model in .thoth/config.cyml)"); }
@@ -2334,6 +2338,23 @@ fn cmd_rewind(line) {
     return 0;
 }
 
+# _context_cache_row (0.59.0): how much of what was sent the provider had already read, which is what says whether caching works.
+fn _context_cache_row() {
+    ui_label("  cache   : ");
+    if (session_input_tokens() == 0) {
+        if (config_hoosh_prompt_cache() == 0) { ui_emit(ROLE_MUTED, "not asked for ([hoosh].prompt_cache = false)"); }
+        else { ui_emit(ROLE_MUTED, "nothing sent yet"); }
+        oprintln("");
+        return 0;
+    }
+    ofmt_int(session_cached_tokens() / (session_input_tokens() / 100 + 1)); emit("% of "); ofmt_int(session_input_tokens());
+    emit(" input tokens read from the provider's cache ("); ofmt_int(session_cached_last()); emit(" of "); ofmt_int(session_input_last()); emit(" in the last request)");
+    if (config_hoosh_prompt_cache() == 0) { ui_emit(ROLE_MUTED, " — not asked for ([hoosh].prompt_cache = false)"); }
+    elif (_hoosh_cache_refused == 1) { ui_emit(ROLE_MUTED, " — the gateway refused to be asked for it"); }
+    oprintln("");
+    return 0;
+}
+
 # cmd_context: what is filling the context window right now (0.40.0, T1-5).
 #
 # thoth already COMPUTED all of this — the 0.19.0 meters feed the status bar — but a user could only see a
@@ -2383,6 +2404,7 @@ fn cmd_context() {
         emit(" — auto-compact at "); ofmt_int(config_hoosh_compact_at());
     } else { ui_emit(ROLE_MUTED, " — [hoosh].compact_at to auto-compact"); }
     oprintln("");
+    _context_cache_row();
     return 0;
 }
 
@@ -3275,8 +3297,7 @@ fn cmd_dry(line) {
     # project memory (0.12.0): show the second system message /dry would send. Pass query=0 so /dry stays
     # NETWORK-FREE (0.32.2) — it previews the LOCAL .thoth/memory; when the seam is bound the live turn instead
     # injects mneme semantic recall keyed on the task (resolved at send, not in this preview).
-    var mem = 0;
-    if (seam_cap_state(SEAM_MEMORY) != CAP_ABSENT) { mem = memory_context(0); }
+    var mem = memory_for_turn(0);
     project_map_refresh();          # 0.50.0 (F5): the map a turn would carry — the preview shows its exact bytes
     var stream = config_hoosh_stream();
     var multi = config_hoosh_history();

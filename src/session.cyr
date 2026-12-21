@@ -35,7 +35,7 @@ var _sess_cost_seen = 0;
 var _sess_cost_unpriced = 0;
 
 # Conversation history (0.5.1, multi-turn): a vec of message structs so the
-# backing model sees prior turns. Each message is alloc(MSG_SZ) (fields +0..+96 below — keep this in sync with the
+# backing model sees prior turns. Each message is alloc(MSG_SZ) (fields +0..+112 below — keep this in sync with the
 # alloc site; a doc/code drift here is exactly what preceded the 0.36.4 conv-struct OOB): +0 role (a stable
 # string literal "user"/"assistant"), +8 content (a STABLE COPY — the prompt
 # aliases the reused input line and the streamed reply lives in a scratch buffer,
@@ -51,8 +51,9 @@ var _sess_cost_unpriced = 0;
 # {len@0, bytes@8.. NUL} arena holding the chain-of-thought the reply streamed, or 0; persisted as a trailing RSN frame, so a resumed
 # conversation keeps its thinking folds — the message is the ONE store of a reply's reasoning: reasonlog.cyr's ring
 # retired at 0.48.0), +88 the tool rounds that led to the reply, as the JSON the turn sent, and +96 their length, or 0 (0.58.0, context.cyr; persisted
-# as a trailing WORK frame). Two sites make one: append and conv_fork,
-# which is honest since its rounds belong to a prior session's roundlog). Capped at SESS_HIST_MAX messages (oldest dropped) to
+# as a trailing WORK frame), +104 the project map and +112 the recalled notes sent just before a question, or 0 (0.59.0; not persisted). Two sites make
+# one: append and conv_fork,
+# which is honest since its rounds belong to a prior session's roundlog). Capped at SESS_HIST_MAX messages (the oldest SESS_HIST_STEP dropped together) to
 # bound the never-freeing bump heap; the request builder byte-budgets what it
 # actually sends (see hoosh.cyr). thoth owns only this transport-side context
 # window — hoosh owns the inference.
@@ -68,9 +69,10 @@ var _conv_active = 0;        # index of the active conversation
 var _sess_rewind_snap = 0;   # 0.34.0: /retry-/edit rewind snapshot (removed message ptrs) for a possible restore
 var _sess_rewind_title = 0;  # 0.34.0: the active conversation's title at rewind time, reverted on a restore
 var _conv_next_id = 1;       # monotonic conversation id
-var SESS_HIST_MAX = 40;      # max messages kept per conversation (oldest dropped)
+var SESS_HIST_MAX = 60;      # max messages kept per conversation
+var SESS_HIST_STEP = 20;     # 0.59.0: how many of the oldest go when there are more
 var CONV_SZ = 88;
-var MSG_SZ = 104;            # bytes in a message record
+var MSG_SZ = 120;            # bytes in a message record
 
 fn _conv_alloc(title) {
     var c = alloc(CONV_SZ);
@@ -321,6 +323,7 @@ fn session_reset() {
     _sess_rewind_snap = 0;   # 0.34.0: drop any pending /retry-/edit rewind snapshot
     _sess_tokens = 0;
     _sess_tokens_seen = 0;
+    _sess_input = 0; _sess_cached = 0; _sess_cache_written = 0; _sess_input_last = 0; _sess_cached_last = 0;
     hoosh_compact_mark_clear();
     _sess_cost_micro = 0;
     _sess_cost_seen = 0;
@@ -341,6 +344,23 @@ fn session_add_tokens(n) {
     _sess_tokens_seen = 1;
     return 0;
 }
+
+# session_note_input (0.59.0): one response's input tokens, and how many of them the provider read from its prompt cache and wrote to it. Reads are billed at a
+# tenth or less, so the share of them is what says whether the front of the requests held still.
+var _sess_input = 0; var _sess_cached = 0; var _sess_cache_written = 0;
+var _sess_input_last = 0; var _sess_cached_last = 0;
+fn session_note_input(total, read, written) {
+    _sess_input = _sat_add(_sess_input, total);
+    _sess_cached = _sat_add(_sess_cached, read);
+    _sess_cache_written = _sat_add(_sess_cache_written, written);
+    _sess_input_last = total; _sess_cached_last = read;
+    return 0;
+}
+fn session_input_tokens() { return _sess_input; }
+fn session_cached_tokens() { return _sess_cached; }
+fn session_cache_written() { return _sess_cache_written; }
+fn session_input_last() { return _sess_input_last; }
+fn session_cached_last() { return _sess_cached_last; }
 
 # session_cost_micro / _seen / _unpriced_count + add/note (0.10.3): the session cost
 # tally in integer micro-USD. session_add_cost folds one priced response's micro-USD
@@ -547,7 +567,7 @@ fn session_history_tool_args(i, j) { var e = _sess_tool_entry(i, j); if (e == 0)
 # session_history_append: record (role, content[0..clen)) as a turn, copying the content to stable storage. An
 # ASSISTANT reply is auto-tagged with the CURRENT session model (the one that produced it); user/system messages
 # carry no model. The loader calls _session_history_append_ex directly with the model parsed from the file (which
-# is the model at save time, not the live one). Drops the oldest message past SESS_HIST_MAX.
+# is the model at save time, not the live one). Past SESS_HIST_MAX the oldest go (_sess_hist_trim).
 # --- per-message reasoning (0.48.0, F3): the chain-of-thought a reply streamed --------------------------------
 # The GUI's thinking fold (0.35.2 live, 0.35.3 landed) read a session-scoped ring keyed by the turn tag — so a
 # resumed conversation (every message reloads at turn 0) drew no folds, and eight later reasoned turns aged an
@@ -628,6 +648,25 @@ fn session_history_work(i)     { return load64(vec_get(_sess_hist_vec(), i) + 88
 fn session_history_work_len(i) { return load64(vec_get(_sess_hist_vec(), i) + 96); }
 fn session_history_work_point(i, text, len) { var m = vec_get(_sess_hist_vec(), i); store64(m + 88, text); store64(m + 96, len); return 0; }
 
+# --- what thoth put beside a question (0.59.0, context.cyr ctx_beside) ---
+fn session_history_map(i)         { return load64(vec_get(_sess_hist_vec(), i) + 104); }
+fn session_history_map_set(i, s)  { store64(vec_get(_sess_hist_vec(), i) + 104, s); return 0; }
+fn session_history_notes(i)       { return load64(vec_get(_sess_hist_vec(), i) + 112); }
+fn session_history_notes_set(i, s) { store64(vec_get(_sess_hist_vec(), i) + 112, s); return 0; }
+
+# _sess_hist_trim (0.59.0): past SESS_HIST_MAX messages the oldest SESS_HIST_STEP go together, and on to the next question, so what is left begins with one.
+# They went one at a time, and from the fortieth message on every request began somewhere else than the last: nothing of it was in the provider's cache.
+fn _sess_hist_trim(v) {
+    if (vec_len(v) <= SESS_HIST_MAX) { return 0; }
+    var go = 1;
+    while (go == 1) {
+        vec_remove(v, 0);
+        _conv_note_dropped(_conv_active);
+        if (vec_len(v) <= (SESS_HIST_MAX - SESS_HIST_STEP)) { if ((vec_len(v) <= 1) || (streq(load64(vec_get(v, 0)), "user") == 1)) { go = 0; } }
+    }
+    return 0;
+}
+
 fn session_history_append(role, content, clen) {
     var model = 0;
     if (streq(role, "assistant") == 1) { model = session_model(); }   # attribute the reply to its producing model
@@ -657,13 +696,15 @@ fn _session_history_append_ex(role, content, clen, model) {
     store64(m + 80, 0);
     store64(m + 88, 0);                      # 0.58.0: the turn's tool rounds
     store64(m + 96, 0);
+    store64(m + 104, 0);                     # 0.59.0: the project map sent before it
+    store64(m + 112, 0);                     # ...and the recalled notes
     var v = _sess_hist_vec();
     vec_push(v, m);
     # 0.36.4: the cap is DESTRUCTIVE — the oldest message is freed from the conversation for good (gone from the
     # feed, /save, everything), unlike the request framer's byte budget which only SKIPS messages it still holds.
     # It used to do this silently and unmetered, while the visible "N oldest evicted" meter reported the harmless
     # one. Count the real losses so /state can say so honestly.
-    while (vec_len(v) > SESS_HIST_MAX) { vec_remove(v, 0); _conv_note_dropped(_conv_active); }
+    _sess_hist_trim(v);
     # 0.33.1: auto-title an untitled conversation from its first USER message.
     if (conv_title(_conv_active) == 0) { if (streq(role, "user") == 1) { conv_set_title(_conv_active, _conv_autotitle(content, clen)); } }
     conv_touch(_conv_active);                # 0.33.0: bump the active conversation's updated-at
@@ -800,7 +841,7 @@ fn session_rewind_settle(turn) {
         session_rewind_restore();
         k = 0;
         while (k < vec_len(mine)) { vec_push(v, vec_get(mine, k)); k = k + 1; }
-        while (vec_len(v) > SESS_HIST_MAX) { vec_remove(v, 0); _conv_note_dropped(_conv_active); }
+        _sess_hist_trim(v);
         sess_persist_save();
         return 1;
     }
@@ -844,7 +885,7 @@ fn session_history_clear() {
 var SESS_FILE_MAGIC = "THOTH-SESSION-1";     # v1 (legacy, single linear thread) — still LOADED for back-compat
 var SESS_FILE_MAGIC_V2 = "THOTH-SESSION-2";  # v2 (0.33.2) — all conversations, framed with CONV headers
 var SESS_MODE = 0x180;         # 0600 rw------- — best-effort CREATE mode (see the header note on perms)
-var SESS_READ_CAP = 209715200; # 200 MiB: the most a load reads (0.48.0: >= SESS_HIST_MAX * (HOOSH_ACC_MAX + MSG_REASON_CAP)); a larger file loads its leading records only
+var SESS_READ_CAP = 314572800; # 300 MiB: the most a load reads (0.48.0: >= SESS_HIST_MAX * (HOOSH_ACC_MAX + MSG_REASON_CAP)); a larger file loads its leading records only
 var SESS_READ_FIRST = 16777216;  # 0.53.2: the load buffer starts here, lazily, and doubles only for a file that fills it
 var _sess_path = 0;            # bound file path (0 = persistence OFF)
 var _sess_broke = 0;           # 1 if a save FAILED mid-session (persistence auto-disabled; announce once)

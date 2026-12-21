@@ -450,6 +450,28 @@ var HOOSH_MAX_TOKENS_XHIGH = 32768;
 # them with a 400 (measured 2026-10-09). 64,000 is within every current Claude model's ceiling.
 var HOOSH_MAX_TOKENS_MAX = 64000;
 
+# _append_prompt_cache (0.59.0, ADR-0026): ask for the provider's prompt cache, in the words Anthropic and OpenRouter use for it. hoosh passes it on to those
+# two and to no other: the rest cache unasked. `again` is 0 for a request nothing is likely to follow, because writing the cache costs a quarter more than not.
+fn _append_prompt_cache(dst, off, cap, again) {
+    if ((again == 0) || (_hoosh_cache_refused == 1)) { return off; }
+    var m = config_hoosh_prompt_cache();
+    if (m == 0) { return off; }
+    off = _append_cstr_cap(dst, off, cap, ",\"cache_control\":{\"type\":\"ephemeral\"");
+    if (m == 2) { off = _append_cstr_cap(dst, off, cap, ",\"ttl\":\"1h\""); }
+    return _append_cstr_cap(dst, off, cap, "}");
+}
+# hoosh_cache_refuse: 1 when the refusal just read is of that field, so the request is worth sending again without it. hoosh takes it, and one that does not
+# know it ignores it. A strict server in hoosh's place would refuse every request.
+var _hoosh_cache_refused = 0;
+fn hoosh_cache_refuse() {
+    if ((_hoosh_cache_refused == 1) || (config_hoosh_prompt_cache() == 0) || (agent_err_msg() == 0)) { return 0; }
+    if (_ctx_says(agent_err_msg(), "cache_control") == 0) { return 0; }
+    _hoosh_cache_refused = 1;
+    ui_emit(ROLE_FAINT, "  [the gateway does not take cache_control: asking again without it]"); oprintln("");
+    log_begin("cache_refused"); log_kv_int("status", agent_err_code()); log_commit(SK_WARN);
+    return 1;
+}
+
 fn _append_reasoning_effort(dst, off, cap) {
     var eff = config_hoosh_reasoning_effort();
     if (eff == 0) { return off; }
@@ -481,6 +503,10 @@ fn hoosh_build_request(dst, model, system, mem, prompt, stream) {
     }
     if (_hoosh_has_map() == 1) {                                  # 0.50.0 (F5): the project map, when refreshed this turn
         off = _hoosh_emit_map(dst, off, cap, 0);
+        off = _append_cstr_cap(dst, off, cap, ",");
+    }
+    if (memory_notes() != 0) {
+        off = _hoosh_emit_msg_cap(dst, off, cap, "user", memory_notes());
         off = _append_cstr_cap(dst, off, cap, ",");
     }
     off = _append_cstr_cap(dst, off, cap, "{\"role\":\"user\",\"content\":\"");
@@ -541,7 +567,7 @@ fn _hoosh_history_start(cap) {
     var start = n;
     var i = n - 1;
     while (i >= 0) {
-        var clen = strlen(session_history_content(i)) + 16;   # +framing
+        var clen = strlen(session_history_content(i)) + 16 + ctx_beside_bytes(i);   # +framing
         if (((used + clen) > budget) && (start != n)) { i = 0 - 1; }
         else { used = used + clen; start = i; i = i - 1; }
     }
@@ -551,6 +577,14 @@ fn _hoosh_history_start(cap) {
         if (start > n) { start = n; }        # a floor past the end (history was cleared) evicts everything
     }
     return start;
+}
+
+# _hoosh_history_hold (0.59.0): when the budget begins to leave messages out, more go than it asks for, and the start is kept there. It moved by a message or
+# two in every turn, and each time the provider's cache was of no use.
+fn _hoosh_history_hold(cap) {
+    if (_hoosh_history_start(cap) <= _hoosh_compact_floor) { return 0; }
+    hoosh_compact_floor_set(ctx_question(_hoosh_history_start(cap * 3 / 5)));
+    return 1;
 }
 
 # --- context-budget meter (0.19.0) ----------------------------------------
@@ -566,7 +600,7 @@ fn hoosh_ctx_bytes() {
     var n = session_history_len();
     var used = 0;
     var i = 0;
-    while (i < n) { used = used + strlen(session_history_content(i)) + 16; i = i + 1; }
+    while (i < n) { used = used + strlen(session_history_content(i)) + 16 + ctx_beside_bytes(i); i = i + 1; }
     return used;
 }
 # hoosh_ctx_evicted: how many of the oldest messages the next request leaves out.
@@ -854,13 +888,10 @@ fn _hoosh_emit_recap(dst, off, cap, start, wrote) {
     off = _append_cstr_cap(dst, off, cap, "\"}");
     return off;
 }
-# _hoosh_emit_map (0.50.0, F5): the project-map message — after the persona, the memory context and the recap, before the
-# history — when a turn site refreshed one (project_map_current() != 0). Omitted otherwise: byte-identical requests with
-# [project].map = false, and in every suite golden (no turn site runs there).
+# _hoosh_emit_map (0.50.0, F5): the project-map message, when a turn site refreshed one (project_map_current() != 0), for a request that is one question:
+# the stateless one, /dry's pending one, and a child's. In a conversation it is on the question it was made for (_hoosh_emit_msg_at, 0.59.0).
 # 0.54.3 (gap-review question 5, the maintainer's ruling): a USER message. The names are the repository's, and nothing a
-# repository controls belongs at system level; the guard's marking and the header say what they are. It sits after the recap
-# because a provider's adapter hoists system messages from the head of the list, and the leading user message is a plain
-# run of user turns on every provider.
+# repository controls belongs at system level; the guard's marking and the header say what they are.
 fn _hoosh_emit_map(dst, off, cap, wrote) {
     var m = project_map_current();
     if (m == 0) { return off; }
@@ -869,6 +900,36 @@ fn _hoosh_emit_map(dst, off, cap, wrote) {
     return _hoosh_emit_msg_cap(dst, off, cap, "user", m);
 }
 fn _hoosh_has_map() { var m = project_map_current(); if (m == 0) { return 0; } if (load8(m) == 0) { return 0; } return 1; }
+# _hoosh_emit_msg_at (0.59.0, ADR-0026): stored message i, with what was sent before it when it was new: the project map and the recalled notes, or, with
+# `work` 1, a reply's tool rounds. The one writer of history for all three builders, because a byte that differs from the last request's costs every token after it.
+fn _hoosh_emit_msg_at(dst, off, cap, i, wrote, work) {
+    if (wrote == 1) { off = _append_cstr_cap(dst, off, cap, ","); }
+    if (session_history_map(i) != 0) {
+        off = _hoosh_emit_msg_cap(dst, off, cap, "user", session_history_map(i));
+        off = _append_cstr_cap(dst, off, cap, ",");
+    }
+    if (session_history_notes(i) != 0) {
+        off = _hoosh_emit_msg_cap(dst, off, cap, "user", session_history_notes(i));
+        off = _append_cstr_cap(dst, off, cap, ",");
+    }
+    # 0.58.0: the rounds that led to a reply go before it, byte for byte as the turn sent them. Not without tools: a provider refuses calls to none.
+    if ((work == 1) && (session_history_work_len(i) > 0)) {
+        off = _agent_copy(dst, off, session_history_work(i), session_history_work_len(i), cap);
+        off = _append_cstr_cap(dst, off, cap, ",");
+    }
+    return _hoosh_emit_msg_cap(dst, off, cap, session_history_role(i), session_history_content(i));
+}
+# _hoosh_emit_lead: a conversation whose first message sent is a reply (/compact can leave one) opens with a line of the user's, because a provider wants one there.
+# The map was always first, and stood in for it.
+fn _hoosh_has_lead(start) {
+    if (start >= session_history_len()) { return 0; }
+    return streq(session_history_role(start), "assistant");
+}
+fn _hoosh_emit_lead(dst, off, cap, start, wrote) {
+    if (_hoosh_has_lead(start) == 0) { return off; }
+    if (wrote == 1) { off = _append_cstr_cap(dst, off, cap, ","); }
+    return _hoosh_emit_msg_cap(dst, off, cap, "user", "[What came before this in the conversation is not shown.]");
+}
 fn _hoosh_has_recap(start) {
     if (session_recap() == 0) { return 0; }
     if (session_recap_covers() > start) { return 0; }          # it would repeat messages the request still carries
@@ -905,18 +966,14 @@ fn hoosh_build_messages(dst, model, system, mem, stream) {
     # covering exactly this skip (byte-identical floor when off / absent).
     off = _hoosh_emit_recap(dst, off, cap, start, wrote);
     if (_hoosh_has_recap(start) == 1) { wrote = 1; }
-    off = _hoosh_emit_map(dst, off, cap, wrote);            # 0.50.0 (F5): the project map, when refreshed this turn
-    if (_hoosh_has_map() == 1) { wrote = 1; }
+    off = _hoosh_emit_lead(dst, off, cap, start, wrote);
+    if (_hoosh_has_lead(start) == 1) { wrote = 1; }
     var i = start;
-    while (i < total) {
-        if (wrote == 1) { off = _append_cstr_cap(dst, off, cap, ","); }
-        off = _hoosh_emit_msg_cap(dst, off, cap, session_history_role(i), session_history_content(i));
-        wrote = 1;
-        i = i + 1;
-    }
+    while (i < total) { off = _hoosh_emit_msg_at(dst, off, cap, i, wrote, 0); wrote = 1; i = i + 1; }
     off = _append_cstr_cap(dst, off, cap, "],\"max_tokens\":");
     off = _append_int_cap(dst, off, cap, _hoosh_max_tokens());   # 0.38.4: the reasoning ceiling when effort is on
     off = _append_reasoning_effort(dst, off, cap);   # 0.38.4: reasoning_effort when [hoosh].reasoning set
+    off = _append_prompt_cache(dst, off, cap, (total - start) > 1);
     if (stream == 1) { off = _append_cstr_cap(dst, off, cap, ",\"stream\":true,\"stream_options\":{\"include_usage\":true}}"); }
     else { off = _append_cstr_cap(dst, off, cap, ",\"stream\":false}"); }
     if (off > (cap - 1)) { off = cap - 1; }   # 0.39.0 (A-6): the returned length is a POST body
@@ -960,20 +1017,17 @@ fn hoosh_build_dry(dst, model, system, mem, prompt, stream) {
         off = _hoosh_emit_msg_cap(dst, off, cap, "system", mem);
         wrote = 1;
     }
-    off = _hoosh_emit_map(dst, off, cap, wrote);            # 0.50.0 (F5): the project map (/dry shows its exact bytes)
-    if (_hoosh_has_map() == 1) { wrote = 1; }
+    off = _hoosh_emit_lead(dst, off, cap, start, wrote);
+    if (_hoosh_has_lead(start) == 1) { wrote = 1; }
     var i = start;
-    while (i < total) {
-        if (wrote == 1) { off = _append_cstr_cap(dst, off, cap, ","); }
-        off = _hoosh_emit_msg_cap(dst, off, cap, session_history_role(i), session_history_content(i));
-        wrote = 1;
-        i = i + 1;
-    }
+    while (i < total) { off = _hoosh_emit_msg_at(dst, off, cap, i, wrote, 0); wrote = 1; i = i + 1; }
+    if (ctx_map_due(start) == 1) { off = _hoosh_emit_map(dst, off, cap, wrote); wrote = 1; }   # what the turn would put beside the question
     if (wrote == 1) { off = _append_cstr_cap(dst, off, cap, ","); }   # the pending user turn
     off = _hoosh_emit_msg_cap(dst, off, cap, "user", prompt);
     off = _append_cstr_cap(dst, off, cap, "],\"max_tokens\":");
     off = _append_int_cap(dst, off, cap, _hoosh_max_tokens());   # 0.38.4: mirrors the live builders' budget/effort pair
     off = _append_reasoning_effort(dst, off, cap);
+    off = _append_prompt_cache(dst, off, cap, (total > start) || (config_hoosh_tools() == 1));
     if (stream == 1) { off = _append_cstr_cap(dst, off, cap, ",\"stream\":true,\"stream_options\":{\"include_usage\":true}}"); }
     else { off = _append_cstr_cap(dst, off, cap, ",\"stream\":false}"); }
     if (off > (cap - 1)) { off = cap - 1; }   # 0.39.0 (A-6): the returned length is a POST body
@@ -1194,6 +1248,19 @@ fn _hoosh_usage_field(v, key) {
     if ((n < 0) || (n > HOOSH_USAGE_MAX)) { return 0 - 1; }
     return n;
 }
+# _hoosh_cache_field (0.59.0): usage.prompt_tokens_details.<key>, 0 when absent, and no more than `most`.
+fn _hoosh_cache_field(v, key, most) {
+    var u = bayan_json_v_obj_get_by_cstr(v, "usage");
+    if (u == 0) { return 0; }
+    var d = bayan_json_v_obj_get_by_cstr(u, "prompt_tokens_details");
+    if (d == 0) { return 0; }
+    var t = bayan_json_v_obj_get_by_cstr(d, key);
+    if (t == 0) { return 0; }
+    var n = bayan_json_v_int(t);
+    if (n < 0) { return 0; }
+    if (n > most) { return most; }
+    return n;
+}
 var HOOSH_USAGE_MAX = 1099511627776;   # 2^40 tokens in one response: implausible, and small enough that no product below overflows
 
 # _hoosh_usage_total: usage.total_tokens, or -1 when absent. Pure.
@@ -1206,6 +1273,15 @@ fn hoosh_cost_micro(prompt, completion, in_rate, out_rate) {
     # 0.52.6 (audit E8): saturating — a rate is the operator's (any i64 [pricing] value) and a product that wrapped
     # priced an absurd prompt at $0 or less. Past the i64 range the cost reads as the maximum, which trips any ceiling.
     return _sat_add(_sat_mul(prompt, in_rate), _sat_mul(completion, out_rate)) / 1000;
+}
+# hoosh_cost_cached (0.59.0): the same with `read` of the prompt from the provider's cache and `written` to it, at their own rates. -1 is a rate the operator did
+# not give, and then it is the input rate: too much for a read, and a fifth too little for what Anthropic writes.
+fn hoosh_cost_cached(prompt, read, written, completion, in_rate, out_rate, cr_rate, cw_rate) {
+    if (cr_rate < 0) { cr_rate = in_rate; }
+    if (cw_rate < 0) { cw_rate = in_rate; }
+    var c = _sat_add(_sat_mul(read, cr_rate), _sat_mul(written, cw_rate));
+    c = _sat_add(c, _sat_mul(prompt - read - written, in_rate));
+    return _sat_add(c, _sat_mul(completion, out_rate)) / 1000;
 }
 
 # _hoosh_account_usage: fold one response's usage (from an already-parsed value) into
@@ -1237,6 +1313,11 @@ fn _hoosh_account_usage(v) {
     if ((p < 0) && (c < 0)) { return 0; }     # no token breakdown -> nothing to price
     if (p < 0) { p = 0; }
     if (c < 0) { c = 0; }
+    # 0.59.0: what the provider's cache had of the prompt, and what it was given: both inside prompt_tokens, and never more than it.
+    var cr = _hoosh_cache_field(v, "cached_tokens", p);
+    var cw = _hoosh_cache_field(v, "cache_write_tokens", p - cr);
+    session_note_input(p, cr, cw);
+    log_begin("usage"); log_kv_int("input", p); log_kv_int("cached", cr); log_kv_int("cache_write", cw); log_kv_int("output", c); log_commit(SK_DEBUG);
     var model = _hoosh_model();
     var in_rate = config_price_input(model);
     var out_rate = config_price_output(model);
@@ -1252,7 +1333,7 @@ fn _hoosh_account_usage(v) {
         session_note_gateway_cost();
         return 0;
     }
-    session_add_cost(hoosh_cost_micro(p, c, in_rate, out_rate));
+    session_add_cost(hoosh_cost_cached(p, cr, cw, c, in_rate, out_rate, config_price_cached(model), config_price_cache_write(model)));
     return 0;
 }
 
@@ -2776,8 +2857,7 @@ fn hoosh_send(prompt) {
     # project memory (0.12.0): the second system message when the memory seam is
     # not absent — the local .thoth/memory reader, or mneme SEMANTIC recall keyed on
     # this turn's prompt when the seam is bound (0.32.2). ADR-0012.
-    var mem = 0;
-    if (seam_cap_state(SEAM_MEMORY) != CAP_ABSENT) { mem = memory_context(prompt); }
+    var mem = memory_for_turn(prompt);
     project_map_refresh();          # 0.50.0 (F5): this turn's project map (the builders read it; 0 when [project].map is off)
     var want_stream = config_hoosh_stream();
     var multi = config_hoosh_history();
@@ -2786,6 +2866,8 @@ fn hoosh_send(prompt) {
     var len = 0;
     if (multi == 1) {
         session_history_append("user", prompt, strlen(prompt));
+        ctx_beside(_hoosh_compact_floor);
+        if (_hoosh_history_hold(HOOSH_REQ_CAP) == 1) { ctx_beside_map(_hoosh_compact_floor); }
         hoosh_recap_ensure(HOOSH_REQ_CAP);   # 0.36.4: recap what this build is about to skip (no-op unless configured)
         len = hoosh_build_messages(_hoosh_req, model, sys, mem, want_stream);
     } else {
@@ -2811,6 +2893,11 @@ fn hoosh_send(prompt) {
         }
     }
     else { rc = _hoosh_blocking_turn(url, h, len, model); }
+    if (rc >= 400) { if (hoosh_cache_refuse() == 1) {
+            if (multi == 1) { len = hoosh_build_messages(_hoosh_req, model, sys, mem, 0); }
+            else { len = hoosh_build_request(_hoosh_req, model, sys, mem, prompt, 0); }
+            rc = _hoosh_blocking_turn(url, h, len, model);
+        } }
     if ((rc == 0) && (_hoosh_acc_len > 0)) { hoosh_finish_note(); }   # 0.52.7: a reply cut short or refused says so
 
     if (multi == 1) {

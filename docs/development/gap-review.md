@@ -21,7 +21,7 @@ drift happened.
 The first survey ran three parallel researchers against current sources, then checked each candidate gap against thoth's own source before calling it missing.
 
 **The 2026-12-20 pass did it again, on 0.56.1.** Three readers took the field (Claude Code and Codex; fourteen others; the protocols, standards and attacks), two took thoth's own source, and one took the siblings. What they found wrong in thoth was then run against the
-real binary with a scripted gateway before it was written down. The defects were repaired in 0.56.2 and 0.56.3. The gaps are 10 to 24 below. Claims about other products rest on their own pages, linked where they carry weight, and move fast.
+real binary with a scripted gateway before it was written down. The defects were repaired in 0.56.2 and 0.56.3. The gaps are 12 to 24 below. Claims about other products rest on their own pages, linked where they carry weight, and move fast.
 
 Confidence is marked throughout: **confirmed-missing** (looked, not there), **partial** (thoth
 has some of it), **conflict** (thoth or its spine already owns the domain). Where thoth is
@@ -166,13 +166,7 @@ identity lands at 2.6.x, which may be the better moment. Nothing is unsafe in th
 
 ## Found on 2026-12-20
 
-In the order they would change a day's work, apart from 1 to 9. Each keeps its number, so 11 is not used again. None is scheduled.
-
-### 10 · Prompt caching — **confirmed-missing** (hoosh small to medium, thoth small)
-
-Anthropic caches a prefix only when the request marks it, and a cached read costs [a tenth of the input price](https://platform.claude.com/docs/en/build-with-claude/prompt-caching). hoosh 2.12.3 has no `cache_control` anywhere in its source, so an eight-round turn buys the same system prompt, tools, map and history eight times. This is the largest saving open to thoth, and it is the point the studies above agree on.
-
-hoosh's half is the marker and the counts. thoth's is a front that never moves: today mneme recall, a new recap and a changed project map each rewrite it between turns, and past 40 messages the oldest is dropped at every one. Finished turns' work is sent again byte for byte, so the rest is stable. It is also sent in every round, so caching is worth more than it was.
+In the order they would change a day's work, apart from 1 to 9. Each keeps its number, so 10 and 11 are not used again. None is scheduled.
 
 ### 12 · Read, search and edit — **partial** (small each)
 
@@ -228,7 +222,7 @@ A Claude model keeps its reasoning only if the client [sends its thinking blocks
 
 bhava 3.1.3 is in Cyrius, so nothing upstream holds this now. Tried in a scratch copy of 0.56.1, on cyrius 6.7.18: `dist/bhava.cyr` (1.5 MB of source) builds on x86_64, aarch64 and AGNOS once `log_init` is renamed in thoth, because bhava needs the stdlib's `log`, which has one too. It adds 826 KB to the binary, or 224 KB with dead code removed.
 
-The loop is two calls: `bhv_apply_sentiment_feedback` moves a mood that decays over minutes, and `bhv_compose_mood_prompt` writes one of twelve fixed lines. An angry message gave "Be terse and impatient. Cut to the point. Tolerate no fluff.", and a plain bug report stayed calm. Those lines steer the work as well as the voice. The line must go last in the request, or it breaks the prefix gap 10 needs.
+The loop is two calls: `bhv_apply_sentiment_feedback` moves a mood that decays over minutes, and `bhv_compose_mood_prompt` writes one of twelve fixed lines. An angry message gave "Be terse and impatient. Cut to the point. Tolerate no fluff.", and a plain bug report stayed calm. Those lines steer the work as well as the voice. The line must go beside the question, or it changes the front that a provider's cache reads ([note 007](../architecture/007-a-request-only-grows-at-its-end.md)).
 
 There is no working behaviour to copy: SecureYeoman's loop reads the assistant's own reply, and its bhava binding has returned null since the native module went. A `[lib.mood]` profile in bhava would spare the rename and most of the source. agnosai takes the personality half only.
 

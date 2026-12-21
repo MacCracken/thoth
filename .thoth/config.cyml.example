@@ -131,14 +131,22 @@ model = "claude-haiku-5-5"
 # context_tokens — how much of the model's window one request may use (0.58.0): your
 # words, its replies, its tool calls and their results, and what thoth adds. Unset, it is
 # the model's own window, which hoosh knows, and at most 128000 tokens of a larger one:
-# every round pays for all of it. When a request comes to that, the oldest tool results are
+# every round sends all of it, and some models cost more past a length. When a request comes to that, the oldest tool results are
 # cleared first, then old calls, then old messages. hoosh takes 1 MB, about 300000 tokens.
 # context_tokens = 200000
 
 # carry_tokens — of that, how much of finished turns' tool work a new turn starts with
-# (0.58.0). Unset, a third. The oldest results go first. 0 keeps none: a turn then sees your
+# (0.58.0). Unset, half (0.59.0; it was a third). The oldest results go first. 0 keeps none: a turn then sees your
 # words and its replies, and reads files again. A local layer may only lower either.
 # carry_tokens = 20000
+
+# prompt_cache — ask the provider to keep what it has read of a conversation (0.59.0). DEFAULT ON.
+# Each round sends what the round before it did and a little more, and the part a provider has kept
+# costs a tenth or less. Claude does this only when asked (through hoosh 2.13.0 or later) and charges
+# a quarter more for what it keeps, for five minutes. "1h" keeps it for an hour, at twice the price:
+# for long pauses between questions. A local layer may turn it off and cannot ask for the hour. Other
+# providers cache by themselves, whatever this says. /context shows how much was read from the cache.
+# prompt_cache = false
 
 # compact_at — auto-compact each time the session has spent this many tokens since
 # the last compaction (0.40.0; it counts from the last one since 0.56.2).
@@ -489,6 +497,8 @@ model = "claude-haiku-5-5"
 # [pricing.claude-opus-5-5]
 # input  = 4000    # $4.00 per 1M input tokens
 # output = 20000   # $20.00 per 1M output tokens
+# cached_input = 200    # 0.59.0, optional: input the provider's cache had, $0.20 per 1M here
+# cache_write  = 5000   # ...and input it was given to keep, $5.00. Either left out counts as input
 
 # The [daimon] table wires the daimon seam (M4). Declaring a `url` flips the
 # seam from absent -> remote-client: /tools lists daimon's MCP host registry

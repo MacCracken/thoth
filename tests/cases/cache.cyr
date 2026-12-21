@@ -1,0 +1,325 @@
+# tests/cases/cache.cyr — a request is the last one with something added to its end (0.59.0, gap 10, ADR-0026), and what a cached token counts for.
+
+fn _ca_map(s) { _pmap_ctx = s; return 0; }
+fn _ca_notes(tag) {
+    if (tag < 0) { _mem_recall_on = 0; return 0; }
+    if (_mem_recall_buf == 0) { _mem_recall_buf = alloc(MEM_RECALL_CAP); }
+    var o = _append_cstr_cap(_mem_recall_buf, 0, MEM_RECALL_CAP, "NOTES-");
+    o = _append_int_cap(_mem_recall_buf, o, MEM_RECALL_CAP, tag);
+    store8(_mem_recall_buf + o, 0);
+    _mem_recall_on = 1;
+    return 0;
+}
+# how much of request `b` is the front of `a`
+fn _ca_same(a, an, b, bn) {
+    var i = 0;
+    while ((i < an) && (i < bn)) { if (load8(a + i) != load8(b + i)) { return i; } i = i + 1; }
+    return i;
+}
+# where the messages of a request end: the rest of it is the same in every one here
+fn _ca_end(b, n) {
+    var i = n - 1;
+    while (i > 0) { if (_cw_at(b, n, i, "],\"tools\":[") == 1) { return i; } i = i - 1; }
+    return n;
+}
+var _ca_prev = 0; var _ca_prev_n = 0; var _ca_moves = 0; var _ca_sent = 0; var _ca_kept = 0; var _ca_req = 0;
+# one request, against the one before it
+fn _ca_send(plain) {
+    var tools = "[{\"type\":\"function\"}]";
+    var n = 0;
+    if (plain == 1) { n = hoosh_build_messages(_ca_req, "m", "SYS", "MEM", 0); }
+    else { n = agent_build_request(_ca_req, "m", "SYS", "MEM", tools, strlen(tools), 0); }
+    var e = _ca_end(_ca_req, n);
+    if (plain == 1) { e = n - strlen("],\"max_tokens\":4096,\"cache_control\":{\"type\":\"ephemeral\"},\"stream\":false}"); }
+    if (_ca_prev_n > 0) {
+        var s = _ca_same(_ca_prev, _ca_prev_n, _ca_req, e);
+        if (s < _ca_prev_n) { _ca_moves = _ca_moves + 1; }
+        _ca_sent = _ca_sent + e; _ca_kept = _ca_kept + s;
+    }
+    memcpy(_ca_prev, _ca_req, e); _ca_prev_n = e;
+    return n;
+}
+fn _ca_begin() {
+    _cx_reset(); _ca_map(0); _ca_notes(0 - 1);
+    if (_ca_prev == 0) { _ca_prev = alloc(AGENT_REQ_CAP); _ca_req = alloc(AGENT_REQ_CAP); }
+    _ca_prev_n = 0; _ca_moves = 0; _ca_sent = 0; _ca_kept = 0;
+    return 0;
+}
+# one turn of `rounds` tool rounds, as agent_turn makes its requests
+fn _ca_turn(t, rounds, size) {
+    session_bump_turn();
+    session_history_append("user", "a question", 10);
+    _agent_work_reset();
+    ctx_beside(ctx_from());
+    ctx_carry();
+    _agent_ctx_fit("SYS", "MEM", 21);
+    var r = 0;
+    while (r <= rounds) {
+        _agent_ctx_fit("SYS", "MEM", 21);
+        _ca_send(0);
+        if (r < rounds) { _agent_work_len = _cx_round(_agent_work, _agent_work_len, t * 10 + r, 2, size); }
+        r = r + 1;
+    }
+    session_history_append("assistant", "an answer", 9);
+    _agent_keep_work();
+    return 0;
+}
+
+fn test_cache_front() {
+    test_group("a request is the last one with something added to its end (0.59.0)");
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    _ca_begin();
+    var t = 0;
+    var maps = vec_new();
+    vec_push(maps, "MAP-A"); vec_push(maps, "MAP-B"); vec_push(maps, "MAP-C");
+    # 18 turns of 3 rounds, as many messages as fit: another question's notes in each, another project map in every sixth
+    while (t < 18) { _ca_map(vec_get(maps, t / 6)); _ca_notes(t); _ca_turn(t, 3, 500); t = t + 1; }
+    assert_eq(_ca_moves, 0, "18 turns, 72 requests: each begins with all of the one before it, while the notes change every turn and the map now and then");
+    assert_eq(_t_count_sub(_ca_req, strlen(_ca_req), "MAP-", 4), 3, "a map is sent once for as long as it holds");
+    assert(_t_before(_ca_req, "MAP-A", "MAP-C") == 1, "...and a new one after the old");
+    assert_eq(_t_count_sub(_ca_req, strlen(_ca_req), "\"content\":\"NOTES-", 17), 18, "...and each question keeps its notes");
+    assert(_t_before(_ca_req, "NOTES-17", "\"content\":\"a question\"") == 0, "premise: the first question is far above them");
+    assert_eq(_cw_at(_ca_req, strlen(_ca_req), 0, "{\"model\":\"m\",\"messages\":[{\"role\":\"system\",\"content\":\"SYS\"},{\"role\":\"system\",\"content\":\"MEM\"},{\"role\":\"user\",\"content\":\"MAP-A\"},{\"role\":\"user\",\"content\":\"NOTES-0\"},{\"role\":\"user\",\"content\":\"a question\"},{\"role\":\"assistant\""), 1,
+      "the front, as it is: what is ours, the map, the notes, the question, and then the work");
+
+    # when there is more than fits, the front has to move, and then holds again
+    _ca_begin();
+    t = 0;
+    while (t < 40) { _ca_map(vec_get(maps, (t / 8) % 3)); _ca_notes(t); _ca_turn(t, 3, 6000); t = t + 1; }
+    assert(_ca_moves > 0, "premise: 1.4 MB of tool results, more than three times what a request holds");
+    assert(_ca_moves <= 16, "160 requests: the front moved in one of ten at most");
+    assert(_ca_kept / (_ca_sent / 100) >= 85, "...and at least 85 of every 100 bytes sent had been sent before");
+    log_begin("test_cache"); log_kv_int("moves", _ca_moves); log_kv_int("kept", _ca_kept / (_ca_sent / 100)); log_commit(SK_INFO);
+
+    # past the most messages a conversation keeps
+    _ca_begin();
+    t = 0;
+    while (t < 100) { _ca_turn(t, 0, 0); t = t + 1; }
+    assert(session_history_dropped() > 100, "premise: 200 messages, most of them gone");
+    assert(_ca_moves <= 8, "the oldest go twenty at a time, so the front moves once in ten turns. It moved in every one from the twentieth on");
+
+    # without tools
+    _ca_begin();
+    _cfg_hoosh_tools = 0;
+    var text = alloc(3001); memset(text, 120, 3000); store8(text + 3000, 0);
+    t = 0;
+    while (t < 30) {
+        _ca_map(vec_get(maps, (t / 8) % 3)); _ca_notes(t);
+        session_history_append("user", text, 3000);
+        ctx_beside(_hoosh_compact_floor);
+        if (_hoosh_history_hold(HOOSH_REQ_CAP) == 1) { ctx_beside_map(_hoosh_compact_floor); }
+        if (t > 0) { _ca_send(1); }
+        assert(_t_has(_ca_req, vec_get(maps, (t / 8) % 3)) == 1 || t == 0, "the map in force is in the request");
+        session_history_append("assistant", text, 3000);
+        t = t + 1;
+    }
+    assert(hoosh_compact_floor() > 0, "premise: 180 KB of words, for a path that sends 32");
+    assert(_ca_moves <= 14, "without tools the start holds too: it moved in every turn past the fifth");
+    assert(streq(session_history_role(hoosh_compact_floor()), "user"), "...and what is sent begins with a question");
+    _cfg_hoosh_tools = 1;
+    _cx_reset(); _ca_map(0); _ca_notes(0 - 1); out_mode_set(sv_mode);
+    return 0;
+}
+
+fn test_cache_beside() {
+    test_group("what goes beside a question (context.cyr, 0.59.0)");
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    _ca_begin();
+    _ca_map("MAP-A"); _ca_notes(1);
+    session_history_append("user", "q1", 2); ctx_beside(0);
+    assert(streq(session_history_map(0), "MAP-A") && streq(session_history_notes(0), "NOTES-1"), "the first question has both");
+    _ca_notes(2);
+    assert(streq(session_history_notes(0), "NOTES-1"), "...as copies: the next search does not rewrite them");
+    session_history_append("assistant", "a1", 2);
+    session_history_append("user", "q2", 2); ctx_beside(0);
+    assert(session_history_map(2) == 0, "the same map is not sent again");
+    assert(streq(session_history_notes(2), "NOTES-2"), "...the notes are the question's own");
+    session_history_append("assistant", "a2", 2);
+    _ca_map("MAP-B"); _ca_notes(0 - 1);
+    session_history_append("user", "q3", 2); ctx_beside(0);
+    assert(streq(session_history_map(4), "MAP-B") && (session_history_notes(4) == 0), "another map goes beside the question it is for");
+    _ca_map("MAP-A");
+    session_history_append("assistant", "a3", 2);
+    session_history_append("user", "q4", 2); ctx_beside(0);
+    assert(streq(session_history_map(6), "MAP-A"), "one that was sent before is sent again when another came between: the newest is the one that holds");
+    session_history_notes_set(6, "NOTES-4");
+    var had = ctx_history_bytes(0);
+    var msgs = ctx_history_msgs(0);
+    assert_eq(msgs, 13, "each counts as a message: hoosh takes 256");
+    var freed = ctx_beside_drop(0);
+    assert_eq(_ctx_dropped_msgs, 4, "room: the maps that were replaced and the older questions' notes go");
+    assert_eq(had - ctx_history_bytes(0), freed, "...and give back what they took");
+    assert((session_history_map(0) == 0) && (session_history_map(4) == 0) && streq(session_history_map(6), "MAP-A"), "...the newest map stays");
+    assert((session_history_notes(2) == 0) && streq(session_history_notes(6), "NOTES-4"), "...and so do the notes of the question being answered");
+    # the question it is on is left out
+    hoosh_compact_floor_set(7);
+    session_history_append("assistant", "a4", 2);
+    session_history_append("user", "q5", 2);
+    assert_eq(ctx_map_due(ctx_from()), 1, "a map on a message that is not sent is not in the request");
+    ctx_beside(ctx_from());
+    assert(streq(session_history_map(8), "MAP-A"), "...so it goes beside the newest question");
+    # a conversation that begins with a reply
+    var b = alloc(8192);
+    hoosh_build_messages(b, "m", "SYS", 0, 0);
+    assert_eq(_t_has(b, "{\"role\":\"system\",\"content\":\"SYS\"},{\"role\":\"user\",\"content\":\"[What came before this in the conversation is not shown.]\"},{\"role\":\"assistant\",\"content\":\"a4\"}"), 1, "what is sent never begins with an answer");
+    hoosh_compact_floor_set(8);
+    hoosh_build_messages(b, "m", "SYS", 0, 0);
+    assert_eq(_t_has(b, "is not shown"), 0, "...and one that begins with a question needs no such line");
+    # making room leaves out the question the map is on: the turn goes on with it beside its own
+    _ca_begin();
+    var text = alloc(3001); memset(text, 120, 3000); store8(text + 3000, 0);
+    _ca_map("MAP-A");
+    var k = 0;
+    while (k < 4) { session_history_append("user", text, 3000); ctx_beside(0); session_history_append("assistant", text, 3000); k = k + 1; }
+    session_history_append("user", "now", 3); ctx_beside(ctx_from());
+    assert((session_history_map(0) != 0) && (session_history_map(8) == 0), "premise: the map is on the first question");
+    _cfg_hoosh_context_tokens = 5000;
+    assert(_agent_ctx_fit("SYS", "MEM", 100) > 0, "premise: 24 KB of words, and room for 15");
+    assert(ctx_from() > 0, "premise: the first question is no longer sent");
+    assert(streq(session_history_map(8), "MAP-A"), "the map is beside the question being answered");
+    _cx_reset();
+    session_history_append("user", "q1", 2); session_history_append("assistant", "a1", 2);
+    session_history_append("user", "q2", 2); ctx_beside(0);
+    # switched off
+    _ca_map(0);
+    session_history_append("assistant", "a5", 2);
+    session_history_append("user", "q6", 2); ctx_beside(0);
+    hoosh_build_messages(b, "m", "SYS", 0, 0);
+    assert_eq(_t_has(b, "\"content\":\"q6\""), 1, "premise: the request is this one");
+    assert_eq(_t_has(b, "MAP-"), 0, "with the map switched off none is sent, the old ones neither");
+    # a fork has its own record of the same texts
+    _ca_map("MAP-C"); ctx_beside(0);
+    conv_fork(0);
+    assert(streq(session_history_map(4), "MAP-C"), "a fork keeps what was sent with each question");
+    session_history_map_set(4, 0);
+    conv_switch(0);
+    assert(streq(session_history_map(4), "MAP-C"), "...and does not take it from the first");
+    # memory switched off between two turns
+    var sv_mem = _cfg_memory_enabled;
+    _cfg_memory_enabled = 0;
+    _ca_notes(6);
+    assert(memory_notes() != 0, "premise: the last turn had notes");
+    assert_eq(memory_for_turn("q"), 0, "with memory off there is no memory message");
+    assert(memory_notes() == 0, "...and the last turn's notes are not sent with this one's question");
+    _cfg_memory_enabled = sv_mem;
+    # a child's
+    _ca_notes(7);
+    _sub_seed("the task");
+    assert(_cw_at(_agent_work, _agent_work_len, 0, "{\"role\":\"user\",\"content\":\"NOTES-7\"},{\"role\":\"user\",\"content\":\"the task\"}") == 1, "a delegated task has its notes before it");
+    _agent_work_len = _cx_round(_agent_work, _agent_work_len, 1, 1, 9000);
+    _agent_work_len = _cx_round(_agent_work, _agent_work_len, 2, 1, 9000);
+    _agent_work_len = _cx_round(_agent_work, _agent_work_len, 3, 1, 9000);
+    _agent_work_drop(9000, 0);
+    assert(_cw_at(_agent_work, _agent_work_len, 0, "{\"role\":\"user\",\"content\":\"NOTES-7\"},{\"role\":\"user\",\"content\":\"the task\"}") == 1, "...and both stay when its first rounds go");
+    _cx_reset(); _ca_map(0); _ca_notes(0 - 1); out_mode_set(sv_mode);
+    return 0;
+}
+
+fn _ca_cfg(g, l) {
+    var none = _cfg_section_pairs(bayan_toml_parse(str_from("[hoosh]\nurl = \"x\"\n")), "hoosh");
+    var gp = none; var lp = none;
+    if (g != 0) { gp = _cfg_section_pairs(bayan_toml_parse(str_from(g)), "hoosh"); }
+    if (l != 0) { lp = _cfg_section_pairs(bayan_toml_parse(str_from(l)), "hoosh"); }
+    return _cfg_hoosh_cache_load(lp, gp);
+}
+fn test_cache_config() {
+    test_group("[hoosh].prompt_cache and what it puts in a request (0.59.0)");
+    assert_eq(_ca_cfg(0, 0), 1, "on by default");
+    assert_eq(_ca_cfg("[hoosh]\nprompt_cache = false\n", 0), 0, "false");
+    assert_eq(_ca_cfg("[hoosh]\nprompt_cache = true\n", 0), 1, "true");
+    assert_eq(_ca_cfg("[hoosh]\nprompt_cache = \"1h\"\n", 0), 2, "an hour");
+    assert_eq(_ca_cfg("[hoosh]\nprompt_cache = \"forever\"\n", 0), 1, "a word it does not know is the default");
+    assert_eq(_ca_cfg("[hoosh]\nprompt_cache = true\n", "[hoosh]\nprompt_cache = \"1h\"\n"), 1, "a repository cannot ask for the hour, which costs twice the price to write");
+    assert_eq(_ca_cfg(0, "[hoosh]\nprompt_cache = \"1h\"\n"), 1, "...nor when the operator says nothing");
+    assert_eq(_ca_cfg("[hoosh]\nprompt_cache = \"1h\"\n", "[hoosh]\nprompt_cache = true\n"), 1, "...it can ask for less");
+    assert_eq(_cfg_known_key("hoosh", "prompt_cache") + _cfg_known_key("pricing.m", "cached_input") + _cfg_known_key("pricing.m", "cache_write"), 3, "the keys are known");
+
+    _cx_reset();
+    session_history_append("user", "hi", 2);
+    var b = alloc(4096);
+    var sv = _cfg_hoosh_prompt_cache;
+    _cfg_hoosh_prompt_cache = 2;
+    agent_build_request(b, "m", 0, 0, 0, 0, 0);
+    assert_eq(_t_has(b, ",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"},\"stream\":false}"), 1, "the hour is asked for by name");
+    _sub_build_request(b, "m", 0, 0, 0, 0);
+    assert_eq(_t_has(b, "\"ttl\":\"1h\""), 1, "...by a child too");
+    _cfg_hoosh_prompt_cache = 0;
+    agent_build_request(b, "m", 0, 0, 0, 0, 0);
+    assert_eq(_t_has(b, "cache_control"), 0, "off asks for nothing");
+    _cfg_hoosh_prompt_cache = 1;
+    hoosh_build_messages(b, "m", 0, 0, 0);
+    assert_eq(_t_has(b, "cache_control"), 0, "a first question without tools does not pay to be remembered: one that is never followed up would cost a quarter more");
+    session_history_append("assistant", "yes", 3);
+    session_history_append("user", "go on", 5);
+    hoosh_build_messages(b, "m", 0, 0, 0);
+    assert_eq(_t_has(b, "cache_control"), 1, "...the second does");
+    hoosh_build_request(b, "m", 0, 0, "hi", 0);
+    assert_eq(_t_has(b, "cache_control"), 0, "...and a single question with no history never");
+
+    # a strict server in hoosh's place
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    var e = "{\"error\":{\"message\":\"Unrecognized request argument supplied: cache_control\",\"type\":\"invalid_request_error\"}}";
+    _ag_err_reset(); _ag_err_body(400, e, strlen(e));
+    assert_eq(hoosh_cache_refuse(), 1, "a refusal of the field is worth asking again without it");
+    agent_build_request(b, "m", 0, 0, 0, 0, 0);
+    assert_eq(_t_has(b, "cache_control"), 0, "...and it is not sent again");
+    assert_eq(hoosh_cache_refuse(), 0, "...once");
+    _hoosh_cache_refused = 0;
+    e = "{\"error\":{\"message\":\"prompt is too long\"}}";
+    _ag_err_reset(); _ag_err_body(400, e, strlen(e));
+    assert_eq(hoosh_cache_refuse(), 0, "any other refusal is not about it");
+    _ag_err_reset();
+    _cfg_hoosh_prompt_cache = sv;
+    _cx_reset(); out_mode_set(sv_mode);
+    return 0;
+}
+
+fn _ca_usage(j) { return _hoosh_account_usage(bayan_json_v_parse_buf(j, strlen(j))); }
+fn test_cache_usage() {
+    test_group("what a cached token counts for (0.59.0)");
+    session_reset();
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    _ca_usage("{\"usage\":{\"prompt_tokens\":10000,\"completion_tokens\":100,\"total_tokens\":10100,\"prompt_tokens_details\":{\"cached_tokens\":9000,\"cache_write_tokens\":900}}}");
+    assert_eq(session_cached_tokens() * 100000 + session_input_tokens(), 900010000, "read from the cache, of what was sent");
+    assert_eq(session_cache_written(), 900, "...and written to it");
+    _ca_usage("{\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":1,\"total_tokens\":501}}");
+    assert_eq(session_cached_last() * 1000 + session_input_last(), 500, "a gateway that says nothing of a cache had none");
+    assert_eq(session_cached_tokens(), 9000, "...and the sum stays");
+    _ca_usage("{\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":1,\"total_tokens\":501,\"prompt_tokens_details\":{\"cached_tokens\":900000,\"cache_write_tokens\":-7}}}");
+    assert_eq(session_cached_last(), 500, "no more of it than there was");
+    assert_eq(session_cache_written(), 900, "...nor less than none");
+    _ca_usage("{\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":1,\"total_tokens\":501,\"prompt_tokens_details\":\"none\"}}");
+    assert_eq(session_cached_last(), 0, "...and one in another shape is none");
+
+    # $3 in, $15 out, $0.30 read, $3.75 written
+    assert_eq(hoosh_cost_cached(10000, 9000, 900, 100, 3000, 15000, 300, 3750), 7875, "each at its own rate");
+    assert_eq(hoosh_cost_cached(10000, 9000, 900, 100, 3000, 15000, 0 - 1, 0 - 1), hoosh_cost_micro(10000, 100, 3000, 15000), "a rate that was not given is the input rate");
+    assert_eq(hoosh_cost_cached(10000, 0, 0, 100, 3000, 15000, 300, 3750), hoosh_cost_micro(10000, 100, 3000, 15000), "and nothing cached costs what it did");
+    var g = bayan_toml_parse(str_from("[pricing.m1]\ninput = 3000\noutput = 15000\ncached_input = 300\ncache_write = 3750\n[pricing.m2]\ninput = 1\noutput = 2\n"));
+    var l = bayan_toml_parse(str_from("[pricing.m1]\ncached_input = 0\ncache_write = 4000\n[pricing.m2]\ncached_input = 5\n"));
+    _price_load2(l, g);
+    assert_eq(config_price_cached("m1"), 300, "a repository cannot price what the cache had as free");
+    assert_eq(config_price_cache_write("m1"), 4000, "...it can raise a rate");
+    assert_eq(config_price_cached("m2"), 0 - 1, "...and not one the operator did not give, which is the full price");
+    assert_eq(config_price_cached("m3"), 0 - 1, "a model with no price has none for this either");
+    _price_n = 0;
+    out_mode_set(sv_mode);
+
+    var o = alloc(4096);
+    var n = oneshot_json_envelope(o, 4096, "ok", 2, 5);
+    assert_eq(_t_has(o, "\"tokens\":11603,\"cached_tokens\":9500"), 1, "one-shot's JSON has it beside the tokens");
+    session_reset();
+    session_add_tokens(5);
+    n = oneshot_json_envelope(o, 4096, "ok", 2, 5);
+    assert_eq(_t_has(o, "cached_tokens"), 0, "...and is as it was when there was none");
+    assert_eq(session_input_tokens() + session_cached_tokens(), 0, "/reset starts the count again");
+    return 0;
+}
+
+fn test_cache() {
+    test_cache_front();
+    test_cache_beside();
+    test_cache_config();
+    test_cache_usage();
+    return 0;
+}

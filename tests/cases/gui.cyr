@@ -2875,11 +2875,16 @@ fn test_gcmd_conversations() {
     var k = gcmd_count() - 1;
     assert_eq(gcmd_anchor(k), 10, "D's card sits after its tenth message");
     i = 0;
-    while (i < SESS_HIST_MAX) { session_history_append("user", u, strlen(u)); i = i + 1; }   # 10 of the first ten evicted
-    assert_eq(session_history_dropped(), 10, "the cap dropped D's ten oldest messages");
-    assert_eq(gcmd_anchor(k), 0, "...and the card is still before the eleventh (now index 0), not ten messages further down");
+    while (i < (SESS_HIST_MAX - 11)) { session_history_append("user", u, strlen(u)); i = i + 1; }
+    gcmd_run("/model y", &_tg_runner_ok);                     # issued after D's last message but one before the cap
+    var k2 = gcmd_count() - 1;
+    var at2 = gcmd_anchor(k2);
     session_history_append("user", u, strlen(u));
-    assert_eq(gcmd_anchor(k), 0, "...its point evicted too, it stays at the top");
+    session_history_append("user", u, strlen(u));
+    var gone = session_history_dropped();
+    assert(gone > 10, "premise: the cap dropped D's oldest messages, the first ten among them");
+    assert_eq(gcmd_anchor(k2), at2 - gone, "...and a card further down is still at its point, not that many messages below it");
+    assert_eq(gcmd_anchor(k), 0, "...one whose point went too stays at the top");
     gcmd_clear(); conv_load_begin(); out_mode_set(OUT_FD1);
     return 0;
 }

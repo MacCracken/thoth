@@ -29,7 +29,8 @@ GET /v1/models (one model: stub-model) and GET /v1/health. The LAST user message
 Each request is logged to stdout: path, stream, message count, the chosen reply, and what a strict provider would refuse in it: `REFUSE <why>` for a call
 with no result, a result with no call, an id used twice, over 256 messages or over 1 MB (hoosh's own limits). STUB_WINDOW is a window in tokens: a request
 over it, at three bytes a token, is refused as Anthropic would, and GET /v1/models says STUB_SAYS_WINDOW, or nothing. STUB_WATCH, a comma-separated list, adds a
-`WATCH word 0|1` line for each word: whether that request carried it.
+`WATCH word 0|1` line for each word: whether that request carried it. STUB_COUNTS makes the usage in the replies real, four bytes to a token, with what a
+request that asks for the cache has in common with the one before it as cached tokens; without it every reply says 10 and 5.
 """
 import http.server
 import json
@@ -49,6 +50,17 @@ def bigtext(n):
 
 
 LOOPS = {}
+LAST = [b""]
+
+
+def usage(body):
+    if not os.environ.get("STUB_COUNTS"):
+        return {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    now = json.dumps([body.get("tools"), body.get("messages")])[:-2].encode()
+    same = len(os.path.commonprefix([LAST[0], now])) // 4 if body.get("cache_control") else 0
+    LAST[0] = now
+    return {"prompt_tokens": len(now) // 4, "completion_tokens": 5, "total_tokens": len(now) // 4 + 5,
+            **({"prompt_tokens_details": {"cached_tokens": same, "cache_write_tokens": len(now) // 4 - same}} if body.get("cache_control") else {})}
 
 
 def refuse(body, size):
@@ -175,6 +187,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         msgs = body.get("messages", [])
         stream = bool(body.get("stream"))
         kind, reasoning, arg = plan(msgs)
+        counts = usage(body)
         print("POST", self.path, "stream", stream, "msgs", len(msgs), "reply", kind, flush=True)
         for w in filter(None, os.environ.get("STUB_WATCH", "").split(",")):
             print("WATCH", w, 1 if w in json.dumps(body) else 0, flush=True)
@@ -205,7 +218,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     msg["reasoning_content"] = reasoning
             return self._json(200, {"id": "c1", "object": "chat.completion", "model": "stub-model",
                                     "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})
+                                    "usage": counts})
         chunked = kind == "bigchunked"
         if chunked:
             self.protocol_version = "HTTP/1.1"
@@ -265,7 +278,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 event({}, finish_word)
             if (body.get("stream_options") or {}).get("include_usage"):
                 send(b"data: " + json.dumps({"id": "c1", "object": "chat.completion.chunk", "model": "stub-model", "choices": [],
-                                             "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}).encode() + b"\n\n")
+                                             "usage": counts}).encode() + b"\n\n")
             send(b"data: [DONE]\n\n")
             if chunked:
                 self.wfile.write(b"0\r\n\r\n")

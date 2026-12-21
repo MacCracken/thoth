@@ -365,7 +365,7 @@ fn test_context_fit() {
     assert_eq(ctx_bytes(), 60000, "premise: 60,000 bytes");
     var w = alloc(200000);
     var t = 1;
-    while (t <= 4) {
+    while (t <= 5) {
         session_history_append("user", "a question", 10);
         var o = _cx_round(w, 0, t, 1, 7000);
         session_history_append("assistant", "an answer", 9);
@@ -374,10 +374,10 @@ fn test_context_fit() {
     }
     session_history_append("user", "now", 3);
     assert_eq(_agent_ctx_fit(0, 0, 100), 0, "a request that fits is left alone");
-    assert_eq(ctx_carry() > 0, 1, "a turn starts with a third of the room at most");
-    assert(ctx_work_total(0) <= 20000, "...of finished work");
+    assert_eq(ctx_carry() > 0, 1, "a turn starts with half the room at most");
+    assert(ctx_work_total(0) <= 13000, "...of finished work, and when it is more it goes well below that, so the front then holds (0.59.0)");
     assert_eq(_cx_tail(session_history_work(1), "[You have seen this result") + _cx_tail(session_history_work(3), "[You have seen this result"), 2, "the oldest results are what went");
-    assert_eq(_cx_tail(session_history_work(7), "[You have seen this result"), 0, "...and the last turn's is whole");
+    assert_eq(_cx_tail(session_history_work(9), "[You have seen this result"), 0, "...and the last turn's is whole");
     assert_eq(ctx_carry(), 0, "...and that lasts");
 
     # inside a turn
@@ -595,7 +595,7 @@ fn test_context_config() {
     assert_eq(_cfg_hoosh_carry_load(none, gp), 5000, "the operator's value");
     assert_eq(_cfg_hoosh_carry_load(l, gp), 5000, "...which a repository cannot raise: it is spent in every round");
     assert_eq(_cfg_hoosh_carry_load(l2, gp), 0, "...and can turn off");
-    assert_eq(_cfg_hoosh_carry_load(none, none), 0 - 1, "absent is a third of the room");
+    assert_eq(_cfg_hoosh_carry_load(none, none), 0 - 1, "absent is half the room");
     assert_eq(_cfg_hoosh_carry_load(big, none), 0 - 1, "...and a repository cannot raise that either");
     assert_eq(_cfg_hoosh_carry_load(l, none), 9000, "...only lower it");
     return 0;

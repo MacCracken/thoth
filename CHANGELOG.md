@@ -4,6 +4,53 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.59.0] - 2026-12-21
+
+**A provider reads a conversation once.** Every round sends all of it again, and until now paid for all of it again. What thoth sends is now the last request with something added to its end, and it asks the provider to keep what it has read. In a test
+conversation of nine turns, 90 % of the input came from the provider's cache, at a tenth of its price or less.
+
+**Needs hoosh 2.13.0** for Claude, which caches only when asked. An older hoosh ignores the question. OpenAI, Gemini, DeepSeek and most local servers cache by themselves, and gain from the still front with any hoosh.
+
+**What changes for you:**
+
+- **Long sessions with Claude cost a fraction of what they did.** A read from the cache costs a tenth of the input price, or a twentieth on Opus 5.5 and Sonnet 5.5. What is new costs a quarter more, once.
+- **`/context` says how much came from the cache,** in the session and in the last request. `/state` has the total, `--json` and the event stream have `cached_tokens`, and a `--logs` file has a `usage` line for each answer.
+- **A conversation keeps 60 messages,** from 40. Past that the oldest twenty go together.
+- **A turn starts with more of what the last ones did:** up to half the room, from a third.
+
+### Added
+
+- `[hoosh].prompt_cache`: on by default. `false` asks for nothing, and `"1h"` keeps a conversation for an hour, at a higher price for what is written. A repository's config can turn it off and cannot ask for the hour.
+- `[pricing.<model>]` takes `cached_input` and `cache_write`. Without them both count at the input rate, so a cost worked out from your own table is too high for a cached session. hoosh's own figure has the real rates.
+- `scripts/live/cache-front.py`: whether the front of the requests holds still, through a real hoosh, with no key and no cost. `real-providers.py` has a `cache` scenario.
+
+### Changed
+
+- **The project map is sent when it changes,** beside the question it was made for, and not at the head of every request. The newest one holds.
+- **What mneme recalls goes beside its question,** as a user message, and stays there. It was a system message made anew each turn.
+- **When something has to go, more goes than is needed,** so the front then holds: old messages, finished work, and the history of a session with `[hoosh].tools` off.
+
+### Fixed
+
+- **What is sent begins with a question.** After `/compact`, or past the limit of messages, it could begin with an answer. The project map stood before it and hid that; with the map off, a provider could refuse it.
+- **A gateway that refuses `cache_control`** is asked again without it, once, and not asked for it again. That is for a strict server in hoosh's place.
+
+### Known
+
+- **Not checked on the real Claude.** The stand-in keeps to Anthropic's published rules, breakpoints, look-back and least length, and refuses what they say is refused. `real-providers.py --only cache` is the check. It costs a few cents.
+- **A new persona, or a new fact in `.thoth/memory`, starts the cache again,** once.
+- **A tool result of a third of the window** leaves little to keep: with files that large 58 % came from the cache.
+
+### Verified
+
+- 990 (gui) + 2761 (core) + 2651 (agent) + 1060 (tui) + 190 (render) = 7,652 assertions, 0 failures, on Linux, under `qemu-aarch64` and on a Raspberry Pi. macOS passes natively (7,593).
+- **thoth and hoosh 2.13.0 together,** in front of the stand-in: every request of a conversation reads all of the one before it, with two new files and a round of 15 calls in it (90 %, against 80 % with 0.58.0's order). In 36 turns over two and a half times
+  what the window holds it is 85 %, against 61 %. Also with `/compact`, without tools, one-shot, for an hour, and switched off.
+- **On AGNOS** (1.58.0, with hoosh 2.13.0): ring 3, `--turn`, `--hostile` (0 flagged) and `--tui` (75 checks) pass.
+- The TUI and the window were driven live. `hostile-wire.py` and `acp-drive.py` pass.
+- The new code was broken on purpose in 20 ways. The tests caught 18, were strengthened, and now catch them all.
+- **Not run:** the real providers, iron, and Windows past the build lane.
+
 ## [0.58.0] - 2026-12-21
 
 **A turn's work stays.** After "fix the first bug", "now the second one" reached a model that had seen neither file: only your words and its last reply were kept. The calls it made and what they returned now stay with the reply and are sent again, and thoth knows how much its model can hold.

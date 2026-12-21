@@ -6,6 +6,8 @@ type: state
 
 # Documentation Health — thoth
 
+> **A front that holds still (0.59.0)** (2026-12-21): ADR-0026 and architecture note 007 with their index lines, updates on ADR-0012 and 0025, README (a paragraph), `getting-started.md` (`/context`, a module row), `verification-pass.md` (V-12), the config example (`prompt_cache`, the cached rates, `carry_tokens`' default), the roadmap (the bar has one step left, the arcs take the next numbers, 0.60 to 0.66; hoosh's caching and pair rows out, four agnos rows re-read against 1.58.0), both gap-review twins (gap 10 out), `state.md`, CHANGELOG and the stamps.
+>
 > **What a turn leaves behind (0.58.0)** (2026-12-21): ADR-0025 and its index line, README (a paragraph), `getting-started.md` (`/context`, a module row), the config example (`context_tokens`, `carry_tokens`, what `[session].file` holds, the lower-only list), the roadmap (the bar has two steps left, the arcs take the next numbers, 0.59 to 0.65, a hoosh row in), both gap-review twins (gap 11 out, gap 10 reworded), `state.md`, CHANGELOG and the stamps.
 >
 > **Real files (0.57.0)** (2026-12-21): README, `getting-started.md` (the tools, two module rows), the config example (`[verify]` once a round), ADR-0015 and 0017 (an update each), ADR-0021 (one row), `verification-pass.md` (when to run V-11), the roadmap (the bar has three steps left, the arcs take the next numbers, 0.58 to 0.64), both gap-review twins (gap 12 narrowed), `state.md`, CHANGELOG and the stamps.

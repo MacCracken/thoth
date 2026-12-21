@@ -3,6 +3,9 @@
 **Status**: Accepted
 **Date**: 2026-12-21
 
+> **Update (0.59.0, [ADR-0026](0026-a-request-is-the-last-one-with-something-added.md)):** hoosh asks for prompt caching now, so what is kept no longer costs its full price in every round. A turn starts with half the room at most in
+> finished work, from a third, and when it is more it goes down to a sixth.
+
 ## Context
 
 A turn is rounds of tool calls and results, and then a reply. Through 0.57.0 the rounds lived in one buffer that the next turn emptied. The conversation was the operator's words and the final replies, so "now the second one"

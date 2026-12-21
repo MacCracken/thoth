@@ -3,6 +3,9 @@
 **Status**: Accepted
 **Date**: 2026-07-02
 
+> **Update (0.59.0, [ADR-0026](0026-a-request-is-the-last-one-with-something-added.md)):** what mneme recalls for a question goes beside that question, as a user message, and stays with it. It was a system message that changed
+> with every question, so no provider's cache could be of use past it. The local store and AGENTS.md stay in the system message.
+
 > **Update (0.32.x — the native branch is now live).** mneme has since been **Cyrius-ported and is consumed** — the
 > 0.32.x memory arc wired the seam through daimon's MCP registry: `/remember` → `mneme_create_note`, per-turn
 > semantic recall via `mneme_search` (0.32.2), cited sources (0.32.3), the grounding indicator (0.32.4), and

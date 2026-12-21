@@ -11,8 +11,11 @@
 #   4. the first rounds of the turn that is running go, and a note lists what they called
 # Each step makes more room than it was asked for, or the front would move on every request.
 #
+# THE FRONT HOLDS STILL (0.59.0, ADR-0026): a provider's prompt cache reads a request up to the first byte that differs from an earlier one, at a tenth of the
+# price or less, and a coding session sends the same front dozens of times. So a request is the last one with something added to its end, until room runs out.
+#
 # HOW MUCH ROOM: the model's window, from the gateway's catalog, in tokens, and no more than CTX_TOKENS of a larger one unless [hoosh].context_tokens says so:
-# without prompt caching every round pays for all of it. Bytes become tokens by a ratio measured on this model's own requests. hoosh has limits too, and
+# every round sends all of it, and some models cost more past a length. Bytes become tokens by a ratio measured on this model's own requests. hoosh has limits too, and
 # goes over them in silence or with an error: it leaves messages out at 80 % of the window by its own estimate, and can part a call from its result
 # there; it refuses more than 256 messages, and a body over 1 MB.
 #
@@ -447,10 +450,10 @@ fn ctx_bytes() {
     return b;
 }
 fn ctx_as_tokens(bytes) { return bytes * 10 / _ctx_bpt; }
-# ctx_carry_bytes: how much finished turns' work a new turn starts with. A third of the room, so a session does not pay for all of it in every round.
+# ctx_carry_bytes: how much finished turns' work a new turn starts with: half the room. It was a third while every round paid the full price for it (0.58.0).
 fn ctx_carry_bytes() {
     var c = config_hoosh_carry_tokens();
-    if (c < 0) { return ctx_bytes() / 3; }
+    if (c < 0) { return ctx_bytes() / 2; }
     var b = c * _ctx_bpt / 10;
     if (b > (ctx_bytes() * 2 / 3)) { b = ctx_bytes() * 2 / 3; }
     return b;
@@ -491,7 +494,82 @@ fn ctx_from() {
     if (s > n) { return n; }
     return s;
 }
-fn ctx_text_bytes(i) { var c = session_history_content(i); return _json_esc_len(c, strlen(c)) + CTX_FRAME; }
+fn ctx_text_bytes(i) { var c = session_history_content(i); return _json_esc_len(c, strlen(c)) + CTX_FRAME + ctx_beside_bytes(i); }
+fn ctx_copy(s) {
+    var n = strlen(s);
+    var d = alloc(n + 1);
+    if (d == 0) { return 0; }
+    memcpy(d, s, n + 1);
+    return d;
+}
+# ctx_question: the first question at or after message `s`, or the last message. What is left out ends before one, so what is sent begins with one.
+fn ctx_question(s) {
+    while (s < (session_history_len() - 1)) {
+        if (streq(session_history_role(s), "user") == 1) { return s; }
+        s = s + 1;
+    }
+    return s;
+}
+
+# --- what goes beside a question (0.59.0) ---
+#
+# The project map and what mneme recalls for a question used to stand before the whole conversation and were made anew each turn, so a new file, or only a new
+# question, changed the front of the request. They are stored on the question they were made for, sent before it, and sent there again for as long as it is.
+
+fn _ctx_beside_len(s) { if (s == 0) { return 0; } return _json_esc_len(s, strlen(s)) + CTX_FRAME; }
+fn ctx_beside_bytes(i) { return _ctx_beside_len(session_history_map(i)) + _ctx_beside_len(session_history_notes(i)); }
+# ctx_map_due: 1 when the project map is not the newest one that messages `from` on carry.
+fn ctx_map_due(from) {
+    var m = project_map_current();
+    if (m == 0) { return 0; }
+    if (load8(m) == 0) { return 0; }
+    var i = session_history_len() - 1;
+    while (i >= from) {
+        if (session_history_map(i) != 0) { if (streq(session_history_map(i), m) == 1) { return 0; } return 1; }
+        i = i - 1;
+    }
+    return 1;
+}
+# ctx_beside_map: put the map beside the newest message when it is due. Returns the bytes that adds.
+fn ctx_beside_map(from) {
+    var n = session_history_len();
+    if ((n == 0) || (ctx_map_due(from) == 0)) { return 0; }
+    session_history_map_set(n - 1, ctx_copy(project_map_current()));
+    return _ctx_beside_len(session_history_map(n - 1));
+}
+# ctx_beside: at the start of a turn, once its question is stored.
+fn ctx_beside(from) {
+    var n = session_history_len();
+    if (n == 0) { return 0; }
+    if (memory_notes() != 0) { session_history_notes_set(n - 1, ctx_copy(memory_notes())); }
+    if (project_map_current() == 0) {                           # switched off, or nothing left to map: an old one would be a map of nothing
+        var i = 0;
+        while (i < n) { session_history_map_set(i, 0); i = i + 1; }
+        return 0;
+    }
+    return ctx_beside_map(from);
+}
+# ctx_beside_drop: the maps that a newer one replaced, and what was recalled for older questions. Returns the bytes, and sets _ctx_dropped_msgs.
+fn ctx_beside_drop(from) {
+    var freed = 0;
+    var i = session_history_len() - 1;
+    var newest = i;
+    var seen = 0;
+    _ctx_dropped_msgs = 0;
+    while (i >= from) {
+        if (session_history_map(i) != 0) {
+            if (seen == 1) { freed = freed + _ctx_beside_len(session_history_map(i)); session_history_map_set(i, 0); _ctx_dropped_msgs = _ctx_dropped_msgs + 1; }
+            seen = 1;
+        }
+        if ((i < newest) && (session_history_notes(i) != 0)) {
+            freed = freed + _ctx_beside_len(session_history_notes(i));
+            session_history_notes_set(i, 0);
+            _ctx_dropped_msgs = _ctx_dropped_msgs + 1;
+        }
+        i = i - 1;
+    }
+    return freed;
+}
 fn ctx_work_total(from) {
     var t = 0;
     var i = from;
@@ -509,6 +587,8 @@ fn ctx_history_msgs(from) {
     var i = from;
     while (i < session_history_len()) {
         c = c + 1;
+        if (session_history_map(i) != 0) { c = c + 1; }
+        if (session_history_notes(i) != 0) { c = c + 1; }
         if (session_history_work_len(i) > 0) { c = c + ctx_msgs(session_history_work(i), session_history_work_len(i)); }
         i = i + 1;
     }
@@ -554,25 +634,30 @@ fn ctx_history_drop(from, want, msgs) {
     }
     return freed;
 }
-# ctx_history_evict: move the first message sent forward until `want` bytes are gone. The newest message always stays. Returns the bytes.
+# ctx_history_evict: move the first message sent forward until `want` bytes are gone, and on to a question. The newest message always stays. Returns the bytes.
 fn ctx_history_evict(want) {
     var freed = 0;
     var s = ctx_from();
     while ((s < (session_history_len() - 1)) && (freed < want)) { freed = freed + ctx_text_bytes(s); s = s + 1; }
+    var q = s;
+    if (freed > 0) { q = ctx_question(s); }
+    while (s < q) { freed = freed + ctx_text_bytes(s); s = s + 1; }
     if (freed > 0) { hoosh_compact_floor_set(s); }
     return freed;
 }
-# ctx_carry: before a turn begins, bring what the finished ones left down to what a turn starts with. All of it is for the model to read again, and it is
-# paid for in every round. Returns the bytes freed.
+# ctx_carry: before a turn begins, bring what the finished ones left down to what a turn starts with. All of it is for the model to read again, in every
+# round. When it is too much it goes down to a third of that, because each cut moves the front, and the rest is paid for in full once more: a small cut
+# every other turn costs more than keeping it did. Returns the bytes freed.
 fn ctx_carry() {
     var most = ctx_carry_bytes();
     var from = ctx_from();
     var have = ctx_work_total(from);
     if (have <= most) { return 0; }
-    var low = most / 2;
+    var low = most / 3;
     var freed = ctx_history_clear(from, have - low, 1);
     if ((have - freed) > most) { freed = freed + ctx_history_clear(from, have - freed - most, 0); }
     if ((have - freed) > most) { freed = freed + ctx_history_drop(from, have - freed - low, 0); }
+    ctx_beside_drop(from);                                      # the front moves here, so what is only taking room goes with it
     log_begin("context_carry"); log_kv_int("had", have); log_kv_int("freed", freed); log_kv_int("most", most); log_commit(SK_INFO);
     return freed;
 }

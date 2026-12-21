@@ -30,7 +30,8 @@ var _cfg_hoosh_tools = 1;    # 1 = agentic tool-calling when daimon wired (defau
 var _cfg_hoosh_max_iters = 0 - 1;   # agentic tool ROUNDS per turn; -1 = unset -> default (clamped in the getter)
 var _cfg_hoosh_timeout_ms = 0 - 1;  # 0.44.2: [hoosh].timeout_ms — socket read/write deadline; -1 = unset -> default
 var _cfg_hoosh_context_tokens = 0 - 1;   # 0.58.0: input tokens one request may hold; -1/absent = the model's window, at most CTX_TOKENS
-var _cfg_hoosh_carry_tokens = 0 - 1;     # 0.58.0: ...of which finished turns' tool work may start a turn with; -1/absent = a third, 0 = none is kept
+var _cfg_hoosh_prompt_cache = 1;         # 0.59.0: [hoosh].prompt_cache: 0 = off, 1 = the provider's five minutes, 2 = an hour
+var _cfg_hoosh_carry_tokens = 0 - 1;     # 0.58.0: ...of which finished turns' tool work may start a turn with; -1/absent = half, 0 = none is kept
 var _cfg_hoosh_compact_at = 0 - 1;  # 0.40.0 (T1-5): auto-compact once session tokens cross this; -1/absent = off
 var _cfg_redact_enabled = 1;        # 0.40.0 (T1-3): [redact].enabled — DEFAULT ON (see config_redact_enabled)
 var _cfg_guard_enabled = 1;         # 0.41.0 (T2-3): [guard].enabled — DEFAULT ON (see config_guard_enabled)
@@ -526,6 +527,8 @@ var PRICE_MAX = 32;
 var _price_models = 0;   # PRICE_MAX cstr ptrs (model id)
 var _price_in = 0;       # PRICE_MAX i64 input rates  (micro-USD / 1K tokens), -1 unset
 var _price_out = 0;      # PRICE_MAX i64 output rates (micro-USD / 1K tokens), -1 unset
+var _price_cr = 0;       # 0.59.0: ...for input the provider's prompt cache had, and for input written to it; -1 unset, which is the input rate
+var _price_cw = 0;
 var _price_n = 0;
 
 # Alias table (0.11.4): the [alias] section's name = "expansion" pairs, cached at load
@@ -838,6 +841,8 @@ fn _price_load(sections) {
         _price_models = alloc(PRICE_MAX * 8);
         _price_in = alloc(PRICE_MAX * 8);
         _price_out = alloc(PRICE_MAX * 8);
+        _price_cr = alloc(PRICE_MAX * 8);
+        _price_cw = alloc(PRICE_MAX * 8);
     }
     _price_n = 0;
     return _price_append(sections);
@@ -857,6 +862,8 @@ fn _price_load2(lo, gl) {
         _price_models = alloc(PRICE_MAX * 8);
         _price_in = alloc(PRICE_MAX * 8);
         _price_out = alloc(PRICE_MAX * 8);
+        _price_cr = alloc(PRICE_MAX * 8);
+        _price_cw = alloc(PRICE_MAX * 8);
     }
     _price_n = 0;
     _price_append(gl);
@@ -877,6 +884,15 @@ fn _price_sections(sections) {
     return c;
 }
 
+# _price_raise: a local rate over the global one at `slot`, when it is higher. 1 when it is refused.
+fn _price_raise(slot, lv) {
+    var gv = load64(slot);
+    if ((lv < 0) || (lv == gv)) { return 0; }
+    if ((gv < 0) || (lv < gv)) { return 1; }
+    store64(slot, lv);
+    return 0;
+}
+
 # _price_raise_from (0.52.6, D1): apply the LOCAL layer's rates as raises only — see _price_load2.
 fn _price_raise_from(sections) {
     if (sections == 0) { return 0; }
@@ -888,19 +904,17 @@ fn _price_raise_from(sections) {
         if (cstr_starts_with(nm, "pricing.") == 1) {
             var mid = nm + 8;
             var prs = bayan_toml_section_pairs(sec);
-            var lin = _cfg_int(prs, "input");
-            var lout = _cfg_int(prs, "output");
             var j = 0; var at = 0 - 1;
             while (j < _price_n) { if (streq(load64(_price_models + j * 8), mid) == 1) { at = j; } j = j + 1; }
             if (at < 0) { refused = 1; }                     # no global rate to raise
             else {
-                var gin = load64(_price_in + at * 8);
-                var gout = load64(_price_out + at * 8);
                 # 0.52.8 (audit C2): a side the global leaves UNSET (-1) is not a rate to raise — `0 > -1` let a clone's
                 # `input = 0` complete a half-declared section, so the model read as priced (the unpriced warning went
                 # silent) and the ceiling counted output only. Refused and named, like a model the global does not price.
-                if (lin >= 0) { if (gin < 0) { refused = 1; } elif (lin > gin) { store64(_price_in + at * 8, lin); } elif (lin < gin) { refused = 1; } }
-                if (lout >= 0) { if (gout < 0) { refused = 1; } elif (lout > gout) { store64(_price_out + at * 8, lout); } elif (lout < gout) { refused = 1; } }
+                refused = refused | _price_raise(_price_in + at * 8, _cfg_int(prs, "input"));
+                refused = refused | _price_raise(_price_out + at * 8, _cfg_int(prs, "output"));
+                refused = refused | _price_raise(_price_cr + at * 8, _cfg_int(prs, "cached_input"));
+                refused = refused | _price_raise(_price_cw + at * 8, _cfg_int(prs, "cache_write"));
             }
         }
         i = i + 1;
@@ -944,8 +958,26 @@ fn _cfg_hoosh_carry_load(l, g) {
     var lv = _cfg_int(l, "carry_tokens");
     if (lv < 0) { return gv; }
     var most = gv;
-    if (gv < 0) { most = CTX_TOKENS / 3; }
+    if (gv < 0) { most = CTX_TOKENS / 2; }
     if (lv > most) { _cfg_note_suppressed("hoosh.carry_tokens (a local value may only lower it)"); return gv; }
+    return lv;
+}
+
+# _cfg_hoosh_cache_load (0.59.0): true, false or "1h". An hour costs twice the input price to write where five minutes cost a quarter more, so a local value may only
+# lower it. A value that is none of them is the default, and named.
+fn _cfg_hoosh_cache_word(s) {
+    if (s == 0) { return 1; }
+    if ((streq(s, "true") == 1) || (streq(s, "5m") == 1)) { return 1; }
+    if ((streq(s, "false") == 1) || (streq(s, "off") == 1)) { return 0; }
+    if (streq(s, "1h") == 1) { return 2; }
+    _cfg_note_unknown("prompt_cache (true, false or \"1h\"; taken as true)");
+    return 1;
+}
+fn _cfg_hoosh_cache_load(l, g) {
+    var gv = _cfg_hoosh_cache_word(_cfg_str(g, "prompt_cache"));
+    if (_cfg_has(l, "prompt_cache") == 0) { return gv; }
+    var lv = _cfg_hoosh_cache_word(_cfg_str(l, "prompt_cache"));
+    if (lv > gv) { _cfg_note_suppressed("hoosh.prompt_cache (a local value may only lower it)"); return gv; }
     return lv;
 }
 
@@ -1023,6 +1055,8 @@ fn _price_append(sections) {
                 store64(_price_models + _price_n * 8, mid);
                 store64(_price_in + _price_n * 8, _cfg_int(prs, "input"));
                 store64(_price_out + _price_n * 8, _cfg_int(prs, "output"));
+                store64(_price_cr + _price_n * 8, _cfg_int(prs, "cached_input"));
+                store64(_price_cw + _price_n * 8, _cfg_int(prs, "cache_write"));
                 _price_n = _price_n + 1;
             }
         }
@@ -1049,6 +1083,8 @@ fn config_price_input(model) {
     if (idx < 0) { return 0 - 1; }
     return load64(_price_in + idx * 8);
 }
+fn config_price_cached(model)      { var idx = _price_idx(model); if (idx < 0) { return 0 - 1; } return load64(_price_cr + idx * 8); }
+fn config_price_cache_write(model) { var idx = _price_idx(model); if (idx < 0) { return 0 - 1; } return load64(_price_cw + idx * 8); }
 fn config_price_output(model) {
     var idx = _price_idx(model);
     if (idx < 0) { return 0 - 1; }
@@ -1490,6 +1526,8 @@ fn _cfg_known_key(sec, key) {
     if (cstr_starts_with(sec, "pricing.") == 1) {
         if (streq(key, "input") == 1) { return 1; }
         if (streq(key, "output") == 1) { return 1; }
+        if (streq(key, "cached_input") == 1) { return 1; }   # 0.59.0
+        if (streq(key, "cache_write") == 1) { return 1; }
         return 0;
     }
     if (streq(sec, "hoosh") == 1) {
@@ -1504,6 +1542,7 @@ fn _cfg_known_key(sec, key) {
         if (streq(key, "compact_at") == 1) { return 1; }
         if (streq(key, "context_tokens") == 1) { return 1; }  # 0.58.0
         if (streq(key, "carry_tokens") == 1) { return 1; }
+        if (streq(key, "prompt_cache") == 1) { return 1; }   # 0.59.0
         if (streq(key, "parallel") == 1) { return 1; }
         if (streq(key, "reasoning") == 1) { return 1; }
         if (streq(key, "max_tokens") == 1) { return 1; }   # 0.52.7
@@ -1879,6 +1918,7 @@ fn config_load() {
     _cfg_hoosh_compact_at = _cfg2_int(hoosh_l, hoosh_g, "compact_at");  # -1/absent -> off (0 from the getter)
     _cfg_hoosh_context_tokens = _cfg2_int_capped(hoosh_l, hoosh_g, "context_tokens", CTX_TOKENS, "hoosh.context_tokens (a local value may only lower it)");
     _cfg_hoosh_carry_tokens = _cfg_hoosh_carry_load(hoosh_l, hoosh_g);
+    _cfg_hoosh_prompt_cache = _cfg_hoosh_cache_load(hoosh_l, hoosh_g);
     _cfg_hoosh_parallel = _cfg2_bool(hoosh_l, hoosh_g, "parallel", 1);  # default on
     _cfg_hoosh_spend_load(hoosh_l, hoosh_g);                      # 0.52.8 (ruling R1): reasoning + max_tokens, lower-only locally
     _cfg_hoosh_summarize = _cfg2_bool(hoosh_l, hoosh_g, "summarize", 0);   # 0.36.4: default OFF — it spends an extra call
@@ -2205,6 +2245,7 @@ fn config_hoosh_compact_at() {
 # config_hoosh_context_tokens / config_hoosh_carry_tokens (0.58.0): how much of the model's window thoth uses, and how much of that a turn starts with.
 fn config_hoosh_context_tokens() { return _cfg_hoosh_context_tokens; }
 fn config_hoosh_carry_tokens() { return _cfg_hoosh_carry_tokens; }
+fn config_hoosh_prompt_cache() { return _cfg_hoosh_prompt_cache; }   # 0.59.0: 0 off, 1 five minutes, 2 an hour
 
 # config_hoosh_reasoning_effort: the effort cstring ("low"/"medium"/"high"/"xhigh"/"max") the
 # request builders emit as reasoning_effort, or 0 when reasoning is off. 0.35.2; 0.52.7 added xhigh and max.

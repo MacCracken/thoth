@@ -288,10 +288,11 @@ fn test_kept_compact() {
     while (i < 38) { _kc_msg(i, 100); i = i + 1; }
     hoosh_compact_now(4);
     assert_eq(hoosh_compact_floor(), 34, "premise: the floor is at 34");
-    while (i < 46) { _kc_msg(i, 100); i = i + 1; }
-    assert_eq(session_history_len(), 40, "premise: six messages have gone");
-    assert_eq(hoosh_compact_floor(), 28, "the floor moved with them");
-    assert_eq(session_recap_covers(), 28, "...as the recap did");
+    while (i <= SESS_HIST_MAX) { _kc_msg(i, 100); i = i + 1; }
+    var gone = session_history_dropped();
+    assert(gone >= SESS_HIST_STEP, "premise: the oldest messages have gone");
+    assert_eq(hoosh_compact_floor(), 34 - gone, "the floor moved with them");
+    assert_eq(session_recap_covers(), 34 - gone, "...as the recap did");
     assert_eq(_hoosh_has_recap(_hoosh_history_start(HOOSH_REQ_CAP)), 1, "the recap still rides");
     while (i < 90) { _kc_msg(i, 100); i = i + 1; }
     assert_eq(_hoosh_history_start(HOOSH_REQ_CAP), 0, "premise: every message left is sent");
@@ -341,12 +342,19 @@ fn test_kept_agents_md() {
     _nt_arm(0);
     net_do_set(&_ka_fake);
     var m = _mem_recall_mneme("a question");
-    assert(_ui_contains(m, "a recalled fact") == 1, "premise: mneme answered");
-    assert(_ui_contains(m, "Always run make lint.") == 1, "the project's own notes are there too");
-    assert(strstr(m, "make lint") < strstr(m, "a recalled fact"), "...before what changes from turn to turn");
+    assert(memory_notes() != 0, "premise: mneme answered");
+    assert(_ui_contains(memory_notes(), "a recalled fact") == 1, "...and what it said goes beside the question (0.59.0)");
+    assert(_ui_contains(m, "Always run make lint.") == 1, "the project's own notes are there too, in the system message");
+    assert(_ui_contains(m, "a recalled fact") == 0, "...which holds nothing that changes from question to question");
+    var m2 = _mem_recall_mneme("another question");
+    assert(m2 == m, "...and is the same text for the next one");
+    _kp_file("build/.thoth_t_kept/AGENTS.md", "Always run make test.\n");
+    m2 = _mem_recall_mneme("another question");
+    assert((_ui_contains(m2, "make test") == 1) && (_ui_contains(m, "make lint") == 1), "a changed file is read again, and the turn that has the old text keeps it");
     xunlink("build/.thoth_t_kept/AGENTS.md");
     m = _mem_recall_mneme("a question");
-    assert(cstr_starts_with(m, "Project memory - mneme") == 1, "a project without one sends the recall alone");
+    assert((m == 0) && (memory_notes() != 0), "a project without one sends the recall alone");
+    _mem_recall_on = 0;
     _nt_disarm();
     _mem_agents_path = sv_ag; _cfg_daimon_url = sv_url; _cfg_toolpin_enabled = sv_pin; _cfg_hook_pre_tool = sv_hook;
     out_mode_set(sv_mode);

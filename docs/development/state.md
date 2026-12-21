@@ -4,7 +4,7 @@
 
 ## Version
 
-**0.58.0**, 2026-12-21. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored.
+**0.59.0**, 2026-12-21. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored.
 
 ## Platforms
 
@@ -16,7 +16,7 @@
 | AGNOS x86_64 | the line tier and the TUI, under QEMU; not yet on iron | 2026-12-21 |
 | Windows | nothing yet: it does not link. With nine names stubbed, a command runs | 2026-12-21: the lane; a run 2026-12-20 |
 
-The suites hold 7,538 assertions. How each platform is checked is in the [verification pass](../guides/verification-pass.md).
+The suites hold 7,652 assertions. How each platform is checked is in the [verification pass](../guides/verification-pass.md).
 
 ## Toolchain and dependencies
 
@@ -24,14 +24,14 @@ The suites hold 7,538 assertions. How each platform is checked is in the [verifi
 - **Vendored:** agnosai-guard 2.8.7 · anuenue 1.5.2 · avatara 2.17.0 · bote-core 3.8.15 · darshana 1.7.0 · kashi 1.3.0 · libro 2.11.3 ·
   sankoch-zlib 2.10.2 · sit-read 1.13.5 · t-ron 2.2.5 · vyakarana 2.10.0. Each is its newest tag.
 - **Servers, at least:** hoosh 2.5.2 (2.6.1 for tools on local models, 2.8.1 for the live catalog, usage and output ceilings, 2.12.5 for OpenAI's models
-  from GPT-5.2 up) · daimon 1.4.0
+  from GPT-5.2 up, 2.13.0 to ask Claude for its prompt cache) · daimon 1.4.0
   (2.1.0 for resources and prompts) · mneme 1.1.1.
 
 ## Known gaps
 
 The [roadmap](roadmap.md) has the detail.
 
-- **Long work:** it is paid for in full every round, until hoosh caches prompts ([the bar for daily use](roadmap.md#the-bar-for-daily-use)).
+- **Prompt caching** is not yet checked on the real Claude API: only against a stand-in that keeps to its published rules.
 - **Windows** stops on nine names in the vendored t-ron and sit, none reached by thoth.
 - **macOS** has no termios peer for the TUI, and the window is Wayland only.
 - **Waiting on others:** [the table](roadmap.md#waiting-on-upstream-or-the-floor-repairs-owned-elsewhere--re-vendor-as-their-own-patch).
@@ -40,4 +40,4 @@ The [roadmap](roadmap.md) has the detail.
 
 ## In progress
 
-Nothing. Next is prompt caching (gap 10), in hoosh and here, the first step left on [the bar for daily use](roadmap.md#the-bar-for-daily-use).
+Nothing. Next is seeing and steering a turn (gaps 13 and 14), the last step on [the bar for daily use](roadmap.md#the-bar-for-daily-use).
