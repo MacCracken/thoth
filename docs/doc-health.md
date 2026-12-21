@@ -6,6 +6,10 @@ type: state
 
 # Documentation Health — thoth
 
+> **Real files (0.57.0)** (2026-12-21): README, `getting-started.md` (the tools, two module rows), the config example (`[verify]` once a round), ADR-0015 and 0017 (an update each), ADR-0021 (one row), `verification-pass.md` (when to run V-11), the roadmap (the bar has three steps left, the arcs take the next numbers, 0.58 to 0.64), both gap-review twins (gap 12 narrowed), `state.md`, CHANGELOG and the stamps.
+>
+> **Four filings with agnos** (2026-12-21, after 0.56.4): the roadmap's waiting table, whose agnos rows now link to them. No code changed.
+>
 > **Repair batch 22 (0.56.4)** (2026-12-21): `architecture/005` and `006` rewritten and their index lines, `guides/acp.md`, `getting-started.md` (two module rows), `verification-pass.md` (the TUI lane reads the framebuffer, an older kernel's jail, the shared `/tmp` trap), the config example (`timeout_ms`, the two stores' modes), ADR-0012, 0017, 0022 and 0023 on AGNOS's modes and waits, the roadmap (batch 22 out, the agnos row, a hoosh row in, three degradations), both filings under `issues/` archived, `state.md`, CHANGELOG and the stamps.
 >
 > **Repair batch 21 (0.56.3)** (2026-12-20): the config example (when the loop runs, streamed usage, alias refusals, `shell` without daimon, `max_output`), README (the thinking fold, aliases, `--events`), `getting-started.md`, the examples' `--json` envelope, `verification-pass.md` (V-11, the real providers), the roadmap (batch 21 out, the Responses API row measured), both gap-review twins, `state.md`, CHANGELOG and the stamps.

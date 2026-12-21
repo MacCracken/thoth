@@ -13,7 +13,8 @@ GET /v1/models (one model: stub-model) and GET /v1/health. The LAST user message
   think: <x>     reasoning_content, then content "answer about <x>"
   slow: <x>      60 short content deltas 0.5 s apart (a stream to stop, or to close the window on)
   call: <tool>   one tool call of that name with no arguments, then "done" once its result comes back (the result is logged)
-  slowcall: <tool> the same, sent after a 2 s pause (a turn to type ahead into)
+  round: <json>  one round of tool calls, [["edit", {"path": "a.txt", ...}], ...], then "done" once their results come back (all are logged)
+  slowcall: <tool> the same as call:, sent after a 2 s pause (a turn to type ahead into)
   stall: <n>     one content delta, then only `: keep-alive` comments for n seconds: hoosh with a provider gone quiet
   hush: <n>      one content delta, then nothing at all for n seconds: a provider gone quiet, for a run with a real hoosh in front
   md             a markdown reply (heading, bold, inline code, a list, a fenced block, a table, a quote)
@@ -55,10 +56,12 @@ def plan(msgs):
     if any(m.get("role") == "tool" for m in tail):
         for m in tail:
             if m.get("role") == "tool":
-                print("TOOLRESULT", str(m.get("content"))[:300], flush=True)
+                print("TOOLRESULT", str(m.get("content"))[:int(os.environ.get("STUB_RESULT_CHARS", "300"))], flush=True)
         return "text", None, "done"
     if text.strip() == "curly":  # a command the kit cannot type: the confirm card must draw these bytes, not ASCII
         return "tool", None, "echo \u201cquoted\u201d \u2014 done"
+    if "round:" in text:
+        return "round", None, json.loads(text.split("round:", 1)[1])
     if "slowcall:" in text:
         return "slowcalltool", None, text.split("slowcall:", 1)[1].strip()
     if "call:" in text:
@@ -137,11 +140,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             kind, tool_name, tool_args = "tool", "read_file", {"path": arg}
         if kind == "calltool":
             kind, tool_name, tool_args = "tool", arg, {}
+        calls = [[tool_name, tool_args]]
+        if kind == "round":
+            kind, calls = "tool", arg
         finish_word = {"cut": "length", "refuse": "content_filter"}.get(kind, "stop")
         if not stream:
             if kind == "tool":
-                msg = {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function",
-                       "function": {"name": tool_name, "arguments": json.dumps(tool_args)}}]}
+                msg = {"role": "assistant", "content": None, "tool_calls": [{"id": "call_%d" % (k + 1), "type": "function",
+                       "function": {"name": c[0], "arguments": json.dumps(c[1])}} for k, c in enumerate(calls)]}
                 finish = "tool_calls"
             else:
                 msg = {"role": "assistant", "content": "slow reply (not streamed)" if kind == "slow" else arg}
@@ -174,9 +180,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.flush()
         try:
             if kind == "tool":
-                event({"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1", "type": "function",
-                                                            "function": {"name": tool_name, "arguments": ""}}]})
-                event({"tool_calls": [{"index": 0, "function": {"arguments": json.dumps(tool_args)}}]})
+                for k, c in enumerate(calls):
+                    event({"role": "assistant", "tool_calls": [{"index": k, "id": "call_%d" % (k + 1), "type": "function",
+                                                                "function": {"name": c[0], "arguments": ""}}]})
+                    event({"tool_calls": [{"index": k, "function": {"arguments": json.dumps(c[1])}}]})
                 event({}, "tool_calls")
             elif kind == "stall":
                 event({"role": "assistant", "content": "stalled "})

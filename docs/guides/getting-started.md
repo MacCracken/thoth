@@ -118,10 +118,10 @@ unhealthy, ● amber degraded (the routes disagree), ○ disabled or unknown. It
 `[pricing.<model>]` when declared, else the gateway's own, marked `(hoosh)`. The cost tally uses the same two, in that order.
 `/models` and `/models <provider>` print the same facts, with each model's context window, and name a provider whose
 key hoosh's catalog request was refused with. thoth also **reads *and edits*** the project it was launched in: the agent has
-default-on jailed `read_file` / `list_dir` / `search` tools (reads and greps confined to the launch directory,
+default-on jailed `read_file` / `list_dir` / `search` tools (a file by line range, a regular expression, a path glob like `src/**/*.ts`; confined to the launch directory,
 plus any `/allow`-granted roots) and, since 0.50.0, a two-level map of the launch root on every turn
 (`[project].map`), and — opt-in via `[edit].enabled` (off by default) — jailed **`edit`** (surgical
-unique-match replace) and **`create_file`** (create-only) write tools plus an opt-in `shell` tool, each t-ron-gated
+unique-match replace, or every occurrence with `replace_all`) and **`create_file`** (create-only, with the directories it needs) write tools plus an opt-in `shell` tool, each t-ron-gated
 under its own verb, so the model can change code, not just explore it. Every model edit/create shows as a colored
 diff card in the GUI feed.
 
@@ -191,7 +191,7 @@ posture, made real (see [ADR-0001](../adr/0001-os-agnostic-agnos-primary.md) and
 - `src/shell.cyr` — the opt-in, t-ron-gated model-invokable `shell` tool (off by default).
 - `src/mpick.cyr` — the Ctrl-P model-picker palette (0.47.0: rows join the catalog's `owned_by` to hoosh's provider-health table).
 - `src/fsearch.cyr` — in-feed search.
-- `src/search.cyr` — the jailed `search` tool (glob + content grep across the project).
+- `src/search.cyr` — the jailed `search` tool: a regular expression that also matches its own text, path globs, and sit's ignore rules. A line is given to the regular-expression engine only when it holds text every match must (`_search_musts`), because the engine is fifteen times slower than looking for text.
 - `src/checkpoint.cyr` — the file-snapshot store behind `/rewind` (a pre-edit copy per model write, 0.40.0).
 - `src/ask.cyr` — the `ask_user` tool ([ADR-0020](../adr/0020-ask-user-the-tool-that-runs-toward-the-operator.md)): the model asks YOU a question mid-turn and blocks for the answer. Off by default (`[ask].enabled`).
 - `src/gui/gask.cyr` — the T3 question modal (view-builder + key fold; the blocking poll loop is in `gpresent`).
@@ -205,7 +205,7 @@ posture, made real (see [ADR-0001](../adr/0001-os-agnostic-agnos-primary.md) and
 - `src/toolpin.cyr` — trust-on-first-use SHA-256 pinning of tool definitions (the rug-pull defence, `[toolpin]`); since 0.51.0 the pins are durable across runs in a 0600 store at `[toolpin].file` (default `~/.thoth/toolpins`, a global-only authority key — [ADR-0022](../adr/0022-tool-pins-are-durable-defended-without-a-secret.md)): `/tools` marks each row `pinned` / `WITHHELD` and names the store, `/tools trust` accepts changed definitions and rewrites it, `/state` and the greeting box carry a pins row. Since 0.54.4 it compares its digest with daimon's on every probe and takes daimon's pin where it holds none, with a local pin winning.
 - `src/guard.cyr` — the injection-heuristic envelope over untrusted prose (`[guard]`).
 - `src/redact.cyr` — secret/PII redaction of tool results (`[redact]`, on by default).
-- `src/verify.cyr` — the post-edit `[verify].command` gate (run the build/tests after a model write).
+- `src/verify.cyr` — the `[verify].command` gate: the build or tests, once a round, after its last write.
 - `src/events.cyr` — the `--events` NDJSON stream (turn/tool brackets for a driving program).
 - `src/reasonlog.cyr` — the reasoning capture seam behind the Ctrl+R "thinking" fold (0.48.0: the reasoning lives on the assistant message in `session.cyr` and resumes with it; this file is only `reasonlog_record`, the call the reply-finalize sites make — the `/state` count reads `session_history_reason_count` off the store).
 - `src/mdmodel.cyr` — the shared structural-markdown model (facts-not-bytes) the line/TUI/GUI renderers classify with.

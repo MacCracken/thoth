@@ -3,6 +3,7 @@
 # code, not only read it. Surgical semantics — edit(path, old_string, new_string) replaces the UNIQUE occurrence
 # of old_string with new_string. If old_string is absent or matches more than once the edit is REFUSED (never
 # applied): the model must give enough surrounding context to name exactly one site, so it can't blind-clobber.
+# 0.57.0: or it says `replace_all`, and every occurrence goes. A refusal names the lines, so the next call can be right.
 #
 # Safety (writing is consequential, so it degrades CLOSED at every layer):
 #  - opt-in: advertised only when [edit].enabled (config_edit_enabled) — off by default, like [shell].enabled.
@@ -23,11 +24,15 @@
 # forced-serial in the agent loop (never forwarded to daimon). Cyrius forward-refs diff_stats/_params_one
 # (defined in later-included files) — resolved whole-unit, exactly as shell.cyr forward-refs _params_one.
 
-var EDIT_BUF_CAP = 262144;    # 256 KB per side (old snapshot + new content); over-cap -> honest refusal, never a truncated write
+var EDIT_BUF_CAP = 262144;    # where the two buffers start, and the most create_file takes
+var EDIT_FILE_MAX = 4194304;  # 0.57.0: and what they grow to: a file past this is refused, never written from a truncated read. 256 KB was the limit
 var EDIT_RES_CAP = 1024;      # the summary string returned to the model
 var _edit_old = 0;
 var _edit_new = 0;
+var _edit_cap = 0;            # bytes in each of them
 var _edit_res = 0;
+var _edit_count = 0;          # occurrences the last _edit_find saw
+var _edit_first = 0;          # where the first is
 var _edit_last_allowed = 0;   # 1 if the last edit_tool call passed jail+gate (read by the dispatch for roundlog)
 var _edit_last_ok = 0;        # 1 if the last edit_tool call actually applied + wrote
 fn edit_last_allowed() { return _edit_last_allowed; }
@@ -56,36 +61,48 @@ fn _edit_mem_eq(a, b, n) {
     return 1;
 }
 
+# _edit_find: count the non-overlapping occurrences of oldstr, into _edit_count, and note the first. Pure.
+fn _edit_find(old, oldlen, oldstr, oldstrlen) {
+    _edit_count = 0;
+    _edit_first = 0 - 1;
+    var b0 = load8(oldstr);
+    var i = 0;
+    while (i <= (oldlen - oldstrlen)) {
+        var hit = 0;
+        if (load8(old + i) == b0) { hit = _edit_mem_eq(old + i, oldstr, oldstrlen); }
+        if (hit == 1) {
+            if (_edit_first < 0) { _edit_first = i; }
+            _edit_count = _edit_count + 1;
+            i = i + oldstrlen;
+        } else { i = i + 1; }
+    }
+    return _edit_count;
+}
 # _edit_apply: surgical single-occurrence replacement. Writes old[0..oldlen) with the UNIQUE occurrence of oldstr
 # replaced by newstr into out (bounded by outcap). Returns the new length (>= 0), or a negative code:
 #   -1 not found, -2 not unique (ambiguous), -3 result exceeds outcap, -4 oldstr empty (refused).
 # Pure — no I/O. The uniqueness rule is the safety contract: the model must name exactly one site.
 fn _edit_apply(old, oldlen, oldstr, oldstrlen, newstr, newstrlen, out, outcap) {
+    return _edit_apply_n(old, oldlen, oldstr, oldstrlen, newstr, newstrlen, out, outcap, 0);
+}
+# _edit_apply_n: the same, and with `all` 1 every occurrence, left to right. Replaced text is not searched again, so a new_string that holds the old one is safe.
+fn _edit_apply_n(old, oldlen, oldstr, oldstrlen, newstr, newstrlen, out, outcap, all) {
     if (oldstrlen <= 0) { return 0 - 4; }
-    var first = 0 - 1;
-    var count = 0;
-    var i = 0;
-    while (i <= (oldlen - oldstrlen)) {
-        if (_edit_mem_eq(old + i, oldstr, oldstrlen) == 1) {
-            if (first < 0) { first = i; }
-            count = count + 1;
-            i = i + oldstrlen;                 # non-overlapping scan
-        } else {
-            i = i + 1;
-        }
-    }
+    var count = _edit_find(old, oldlen, oldstr, oldstrlen);
     if (count == 0) { return 0 - 1; }
-    if (count > 1) { return 0 - 2; }
-    var tail = first + oldstrlen;
-    var newlen = first + newstrlen + (oldlen - tail);
+    if ((count > 1) && (all == 0)) { return 0 - 2; }
+    var newlen = oldlen + count * (newstrlen - oldstrlen);
     if (newlen > outcap) { return 0 - 3; }
-    var o = 0;
-    var k = 0;
-    while (k < first) { store8(out + o, load8(old + k)); o = o + 1; k = k + 1; }        # prefix
-    k = 0;
-    while (k < newstrlen) { store8(out + o, load8(newstr + k)); o = o + 1; k = k + 1; } # replacement
-    k = tail;
-    while (k < oldlen) { store8(out + o, load8(old + k)); o = o + 1; k = k + 1; }        # suffix
+    var i = _edit_first;
+    memcpy(out, old, i);
+    var o = i;
+    var b0 = load8(oldstr);
+    while (i < oldlen) {
+        var hit = 0;
+        if ((i <= (oldlen - oldstrlen)) && (load8(old + i) == b0)) { hit = _edit_mem_eq(old + i, oldstr, oldstrlen); }
+        if (hit == 1) { memcpy(out + o, newstr, newstrlen); o = o + newstrlen; i = i + oldstrlen; }
+        else { store8(out + o, load8(old + i)); o = o + 1; i = i + 1; }
+    }
     return newlen;
 }
 
@@ -102,15 +119,138 @@ fn _edit_puti(o, n) {
     return _edit_puts(o, &tmp);             # then append the digits with the per-byte bounded copy.
 }
 
+# _edit_line_at: the line number of byte `at`.
+fn _edit_line_at(buf, at) {
+    var n = 1;
+    var i = 0;
+    while (i < at) { if (load8(buf + i) == 10) { n = n + 1; } i = i + 1; }
+    return n;
+}
+# _edit_ambiguous: why an old_string that is there more than once was refused, with the lines it is on.
+fn _edit_ambiguous(old, oldlen, oldstr, oldstrlen) {
+    var o = _edit_puts(0, "(edit: old_string is not unique - it is in the file ");
+    o = _edit_puti(o, _edit_count);
+    o = _edit_puts(o, " times, at line");
+    var i = _edit_first;
+    var shown = 0;
+    var line = _edit_line_at(old, i);
+    while ((i <= (oldlen - oldstrlen)) && (shown < 8)) {
+        if (_edit_mem_eq(old + i, oldstr, oldstrlen) == 1) {
+            if (shown > 0) { o = _edit_puts(o, ","); }
+            o = _edit_puts(o, " ");
+            o = _edit_puti(o, line);
+            shown = shown + 1;
+            var k = 0;
+            while (k < oldstrlen) { if (load8(old + i + k) == 10) { line = line + 1; } k = k + 1; }
+            i = i + oldstrlen;
+        } else {
+            if (load8(old + i) == 10) { line = line + 1; }
+            i = i + 1;
+        }
+    }
+    if (_edit_count > shown) { o = _edit_puts(o, " and more"); }
+    o = _edit_puts(o, ". Add surrounding context so it names exactly one location, or pass \"replace_all\": true to change every one)");
+    store8(_edit_res + o, 0);
+    return _edit_res;
+}
+# _edit_trim: the span of buf[from..to) without the spaces and tabs around it, as a start; its end goes to _edit_te.
+var _edit_te = 0;
+fn _edit_trim(buf, from, to) {
+    while ((to > from) && ((load8(buf + to - 1) == 32) || (load8(buf + to - 1) == 9) || (load8(buf + to - 1) == 13))) { to = to - 1; }
+    while ((from < to) && ((load8(buf + from) == 32) || (load8(buf + from) == 9))) { from = from + 1; }
+    _edit_te = to;
+    return from;
+}
+# _edit_absent: an old_string that is not there. Most near misses are its spacing, or text the model remembers from before another edit, so when its
+# first line is in the file apart from the spaces around it, that line is named: reading there again is what the model needs to do.
+fn _edit_absent(old, oldlen, oldstr, oldstrlen) {
+    var s = 0;
+    var e = 0;
+    var a = 0;
+    var an = 0;
+    while ((e <= oldstrlen) && (an == 0)) {
+        if ((e == oldstrlen) || (load8(oldstr + e) == 10)) {
+            a = _edit_trim(oldstr, s, e);
+            an = _edit_te - a;
+            s = e + 1;
+        }
+        e = e + 1;
+    }
+    var line = 1;
+    var at = 0;
+    var i = 0;
+    s = 0;
+    while ((i <= oldlen) && (at == 0) && (an > 5)) {                          # a `}` is on many lines, and says nothing about where
+        if ((i == oldlen) || (load8(old + i) == 10)) {
+            var b = _edit_trim(old, s, i);
+            if ((_edit_te - b) == an) { if (_edit_mem_eq(old + b, oldstr + a, an) == 1) { at = line; } }
+            line = line + 1;
+            s = i + 1;
+        }
+        i = i + 1;
+    }
+    if (at == 0) { return "(edit: old_string not found in the file)"; }
+    var o = _edit_puts(0, "(edit: old_string not found in the file. Its first line is at line ");
+    o = _edit_puti(o, at);
+    o = _edit_puts(o, ", so the spacing or what follows differs: read the file there and copy the text exactly)");
+    store8(_edit_res + o, 0);
+    return _edit_res;
+}
+# _edit_crlf: `s` with each lone newline as CR LF, on the heap, its length in _edit_te. 0 when there is no newline to change.
+fn _edit_crlf(s, n) {
+    var extra = 0;
+    var i = 0;
+    while (i < n) { if (load8(s + i) == 10) { if ((i == 0) || (load8(s + i - 1) != 13)) { extra = extra + 1; } } i = i + 1; }
+    if (extra == 0) { return 0; }
+    var d = alloc(n + extra + 1);
+    if (d == 0) { return 0; }
+    var o = 0;
+    i = 0;
+    while (i < n) {
+        if (load8(s + i) == 10) { if ((i == 0) || (load8(s + i - 1) != 13)) { store8(d + o, 13); o = o + 1; } }
+        store8(d + o, load8(s + i));
+        o = o + 1;
+        i = i + 1;
+    }
+    store8(d + o, 0);
+    _edit_te = o;
+    return d;
+}
+# _edit_has_crlf: 1 when the file's first line ends in CR LF.
+fn _edit_has_crlf(p, n) {
+    var i = 0;
+    while (i < n) {
+        if (load8(p + i) == 10) { if ((i > 0) && (load8(p + i - 1) == 13)) { return 1; } return 0; }
+        i = i + 1;
+    }
+    return 0;
+}
+# _edit_room: both buffers at least `n` bytes. They grow and are never given back: the heap does not take memory back.
+fn _edit_room(n) {
+    if ((_edit_old != 0) && (_edit_new != 0) && (_edit_cap >= n)) { return 1; }
+    var cap = EDIT_BUF_CAP;
+    while (cap < n) { cap = cap * 2; }
+    var a = alloc(cap);
+    var b = alloc(cap);
+    if ((a == 0) || (b == 0)) { return 0; }
+    _edit_old = a;
+    _edit_new = b;
+    _edit_cap = cap;
+    return 1;
+}
+
 # _edit_summary: build "(edit: <path> - +A -D lines, N bytes written)" into _edit_res (diff_stats gives the
-# add/del counts; -1 over the diff line cap -> counts omitted honestly). Returns the buffer.
-fn _edit_summary(path, ob, ol, nb, nl, wr) {
+# add/del counts; -1 when the change itself spans more than the diff's line cap -> counts omitted honestly). Returns the buffer.
+fn _edit_summary(path, ob, ol, nb, nl, wr) { return _edit_summary_n(path, ob, ol, nb, nl, wr, 1); }
+fn _edit_summary_n(path, ob, ol, nb, nl, wr, times) {
     var packed = diff_stats(ob, ol, nb, nl);
     var o = 0;
     o = _edit_puts(o, "(edit: ");
     o = _edit_puts(o, path);
+    if ((packed >= 0) || (times > 1)) { o = _edit_puts(o, " -"); }
+    if (times > 1) { o = _edit_puts(o, " "); o = _edit_puti(o, times); o = _edit_puts(o, " replacements,"); }
     if (packed >= 0) {
-        o = _edit_puts(o, " - +");
+        o = _edit_puts(o, " +");
         o = _edit_puti(o, packed / 1000000);
         o = _edit_puts(o, " -");
         o = _edit_puti(o, packed - (packed / 1000000) * 1000000);
@@ -147,24 +287,43 @@ fn _edit_has_redaction(p, n) {
 # back, sets _edit_last_ok, and returns the summary — OR an honest "(edit: ...)" refusal (no write) on any
 # failure. The caller has ALREADY jailed + gated. Split out so the disk path is unit-testable without the gate
 # (which denies in a non-interactive test). Sets only _edit_last_ok; the caller owns _edit_last_allowed.
-fn _edit_do(path, oldstr, oldstrlen, newstr, newstrlen) {
+fn _edit_do(path, oldstr, oldstrlen, newstr, newstrlen) { return _edit_do_n(path, oldstr, oldstrlen, newstr, newstrlen, 0); }
+fn _edit_do_n(path, oldstr, oldstrlen, newstr, newstrlen, all) {
     _edit_last_ok = 0;
-    if (_edit_old == 0) { _edit_old = alloc(EDIT_BUF_CAP); }
-    if (_edit_new == 0) { _edit_new = alloc(EDIT_BUF_CAP); }
     if (_edit_res == 0) { _edit_res = alloc(EDIT_RES_CAP); }
     var fp = fs_path(path);
     if (file_exists_noblock(fp) == 0) { return "(edit: file does not exist - use create_file to make a new file, or check the path)"; }
     if (file_is_regular(fp) == 0) { return "(edit: that path is not a regular file)"; }
-    var oldlen = file_read_all(fp, _edit_old, EDIT_BUF_CAP - 1);
+    var size = file_bytes(fp);
+    if (size < 0) { return "(edit: could not read the file)"; }
+    if (size >= EDIT_FILE_MAX) { return "(edit: file too large (over 4 MB) - refused rather than edit a truncated read)"; }
+    if (_edit_room(size + newstrlen + 2) == 0) { return "(edit: out of memory for a file this size)"; }
+    var oldlen = file_read_all(fp, _edit_old, _edit_cap - 1);
     if (oldlen < 0) { return "(edit: could not read the file)"; }
-    if (oldlen >= (EDIT_BUF_CAP - 1)) { return "(edit: file too large (> 256KB) - refused rather than edit a truncated read)"; }
-    var newlen = _edit_apply(_edit_old, oldlen, oldstr, oldstrlen, newstr, newstrlen, _edit_new, EDIT_BUF_CAP);
+    if (oldlen >= (_edit_cap - 1)) { return "(edit: the file grew while it was being read - try again)"; }
+    var newlen = _edit_apply_n(_edit_old, oldlen, oldstr, oldstrlen, newstr, newstrlen, _edit_new, _edit_cap, all);
+    # 0.57.0: a file with CR LF line ends. The model writes plain newlines, so no old_string of two lines was ever found in one, and a new_string
+    # would have left it with both kinds.
+    if (_edit_has_crlf(_edit_old, oldlen) == 1) {
+        var cn = _edit_crlf(newstr, newstrlen);
+        if (cn != 0) { newstr = cn; newstrlen = _edit_te; }
+        var co = 0;
+        if (newlen == (0 - 1)) { co = _edit_crlf(oldstr, oldstrlen); if (co != 0) { oldstr = co; oldstrlen = _edit_te; } }
+        if ((cn != 0) || (co != 0)) { newlen = _edit_apply_n(_edit_old, oldlen, oldstr, oldstrlen, newstr, newstrlen, _edit_new, _edit_cap, all); }
+    }
+    if ((newlen == (0 - 3)) && ((oldlen + _edit_count * (newstrlen - oldstrlen)) < EDIT_FILE_MAX)) {
+        var ob = _edit_old;                                    # many replacements by something longer: the buffers move, and the file's bytes with them
+        if (_edit_room(oldlen + _edit_count * (newstrlen - oldstrlen) + 2) == 0) { return "(edit: out of memory for a file this size)"; }
+        memcpy(_edit_old, ob, oldlen);
+        newlen = _edit_apply_n(_edit_old, oldlen, oldstr, oldstrlen, newstr, newstrlen, _edit_new, _edit_cap, all);
+    }
     if (newlen == (0 - 1)) {
         if (_edit_has_redaction(oldstr, oldstrlen) == 1) { return "(edit: old_string not found - it holds [REDACTED], which is what thoth showed you in place of a secret or an address, not what the file says. Use an old_string that stops before that part)"; }
-        return "(edit: old_string not found in the file)";
+        return _edit_absent(_edit_old, oldlen, oldstr, oldstrlen);
     }
-    if (newlen == (0 - 2)) { return "(edit: old_string is not unique - it matches more than once; add surrounding context so it names exactly one location)"; }
-    if (newlen == (0 - 3)) { return "(edit: the edited result would exceed the 256KB buffer)"; }
+    if (newlen == (0 - 2)) { return _edit_ambiguous(_edit_old, oldlen, oldstr, oldstrlen); }
+    if ((newlen == (0 - 3)) || (newlen >= EDIT_FILE_MAX)) { return "(edit: the edited file would be over 4 MB, which is as much as /rewind can bring back)"; }
+    var times = _edit_count;
     if (newlen < 0) { return "(edit: could not apply the edit)"; }
     # 0.56.2: the mark is thoth's, so a new_string carrying one the file does not have would write it over the real value.
     if ((_edit_has_redaction(newstr, newstrlen) == 1) && (_edit_has_redaction(_edit_old, oldlen) == 0)) {
@@ -178,7 +337,7 @@ fn _edit_do(path, oldstr, oldstrlen, newstr, newstrlen) {
     # direction is the point — performing an unprotected edit while /rewind sits in the help text would
     # promise an undo that does not exist. A file too large to snapshot is refused for the same reason.
     if (ckpt_capture(path, session_turns()) == 0) {
-        return "(edit: refused - could not checkpoint the file first, so the edit would not be undoable; is .thoth/ writable, or the file over 256KB?)";
+        return "(edit: refused - could not checkpoint the file first, so the edit would not be undoable; is .thoth/ writable?)";
     }
     var rc = file_write_atomic(fs_path(path), _edit_new, newlen);
     if (rc != 0) { return "(edit: the write to disk failed (disk full?) - the file is unchanged)"; }
@@ -189,17 +348,15 @@ fn _edit_do(path, oldstr, oldstrlen, newstr, newstrlen) {
     _edit_stash_path(path);
     _edit_last_oldlen = oldlen;
     _edit_last_newlen = newlen;
-    return _edit_summary(path, _edit_old, oldlen, _edit_new, newlen, newlen);
+    return _edit_summary_n(path, _edit_old, oldlen, _edit_new, newlen, newlen, times);
 }
 
-# edit_tool: the agentic-loop entry. Parses {path, old_string, new_string}, jails, gates, then applies via
+# edit_tool: the agentic-loop entry. Parses {path, old_string, new_string, replace_all?}, jails, gates, then applies via
 # _edit_do. Returns an honest "(edit: ...)" refusal string (with rl left DENIED / not-ok via the last_* flags)
 # on any failure — never a partial write.
 fn edit_tool(args_cstr) {
     _edit_last_allowed = 0;
     _edit_last_ok = 0;
-    if (_edit_old == 0) { _edit_old = alloc(EDIT_BUF_CAP); }
-    if (_edit_new == 0) { _edit_new = alloc(EDIT_BUF_CAP); }
     if (_edit_res == 0) { _edit_res = alloc(EDIT_RES_CAP); }
     if (args_cstr == 0) { return "(edit: missing arguments)"; }
     var v = bayan_json_v_parse_buf(args_cstr, strlen(args_cstr));
@@ -222,6 +379,9 @@ fn edit_tool(args_cstr) {
     var newstr = str_cstr(nvs);
     var newstrlen = str_len(nvs);
     if (oldstrlen == 0) { return "(edit: 'old_string' must not be empty)"; }
+    var all = 0;
+    var av = bayan_json_v_obj_get_by_cstr(v, "replace_all");
+    if (av != 0) { if (bayan_json_v_bool(av) == 1) { all = 1; } }      # 0 for anything but a JSON true: the safe reading is one site
     # jail FIRST (cheap deterministic boundary), then t-ron (the authority) — mirrors shell's filter-before-gate.
     if (_project_jail_ok(path) == 0) { return "(edit: refused - path is outside the project (no absolute, no '~', no '..'))"; }
     if (_project_no_symlink(path) == 0) { return "(edit: refused - a path component is a symlink; a write must not follow a link out of the project)"; }
@@ -231,7 +391,7 @@ fn edit_tool(args_cstr) {
     if (gate_authorize("thoth_edit", _params_one("path", path), "edit", path) == 0) { return "denied by authorization policy"; }
     _edit_last_allowed = 1;
     if (_project_no_symlink(path) == 0) { return "(edit: refused - a path component became a symlink while the prompt was up)"; }   # 0.53.3: checked before the gate, used after it
-    return _edit_do(path, oldstr, oldstrlen, newstr, newstrlen);
+    return _edit_do_n(path, oldstr, oldstrlen, newstr, newstrlen, all);
 }
 
 # --- create_file: make a NEW file (0.31.3) -----------------------------------------------------------------
@@ -253,16 +413,46 @@ fn _write_summary(path, clen) {
     return _edit_res;
 }
 
+# _write_parents (0.57.0): make the directories `path` needs, inside the project. Returns how many bytes of the path were there already (-1 when nothing had
+# to be made), or -2 when one could not be. The caller has jailed the path; a link that takes a directory's place meanwhile is caught by its check afterwards.
+fn _write_parents(path) {
+    var n = strlen(path);
+    var b = alloc(n + 1);
+    if (b == 0) { return 0 - 2; }
+    memcpy(b, path, n + 1);
+    var there = 0 - 1;
+    var last = 0;                                              # the end of the last directory that was there
+    var i = 1;
+    while (i < n) {
+        if (load8(b + i) == 47) {
+            store8(b + i, 0);
+            if (is_dir(str_from(fs_path(b))) == 1) { last = i; }
+            else {
+                if (xmkdir(fs_path(b), 0x1ED) != 0) {          # 0755
+                    if (there >= 0) { _ckpt_unmake(path, there); }
+                    return 0 - 2;
+                }
+                if (there < 0) { there = last; }
+            }
+            store8(b + i, 47);
+        }
+        i = i + 1;
+    }
+    return there;
+}
+
 # _write_do: the post-gate create-to-disk half. REFUSES an existing file (no clobber). Writes `content` (clen
 # bytes) into a brand-new file, sets _edit_last_ok, and stashes {path, old="" (oldlen 0), new=content} for
 # editlog_record (so the card diffs "" -> content = all adds). Caller has ALREADY jailed + gated. Unit-testable
 # without the gate. content may be empty (creates an empty file).
 fn _write_do(path, content, clen) {
     _edit_last_ok = 0;
-    if (_edit_old == 0) { _edit_old = alloc(EDIT_BUF_CAP); }   # edit_last_old() must be a valid buffer (read for 0 bytes)
-    if (_edit_new == 0) { _edit_new = alloc(EDIT_BUF_CAP); }
+    if (_edit_room(EDIT_BUF_CAP) == 0) { return "(create_file: out of memory)"; }   # edit_last_old() must be a valid buffer (read for 0 bytes)
     if (_edit_res == 0) { _edit_res = alloc(EDIT_RES_CAP); }
     if (clen > (EDIT_BUF_CAP - 1)) { return "(create_file: content too large (> 256KB))"; }
+    var there = _write_parents(path);
+    if (there == (0 - 2)) { return "(create_file: could not make the directory it goes in (part of the path may be a file, or unwritable))"; }
+    if ((there >= 0) && (_project_no_symlink(path) == 0)) { return "(create_file: refused - a path component became a symlink)"; }
     # 0.31.6: portable no-clobber create (cyrius 6.4.57 file_create_exclusive). Returns -EEXIST (-17) if the path
     # exists, else the new write fd. On POSIX this is O_CREAT|O_EXCL — the kernel refuses if the path exists
     # regardless of read permission (so it also covers the writable-but-UNREADABLE mode-0200 file that a plain
@@ -270,15 +460,17 @@ fn _write_do(path, content, clen) {
     # the same way, through their own exclusive-create bits; that per-target handling lives in the stdlib, not here.
     var fd = file_create_exclusive(fs_path(path), 0x1A4);
     if (fd == (0 - 17)) { return "(create_file: that file already exists - use edit to modify it)"; }
-    if (fd < 0) { return "(create_file: could not create the file (the path may be unwritable))"; }
+    if (fd < 0) { _ckpt_unmake(path, there); return "(create_file: could not create the file (the path may be unwritable))"; }
     # 0.40.0 (T1-4): record the checkpoint AFTER the exclusive create proves the file did not exist, so
     # the recorded undo ("remove it") is true. Recording before would leave an entry claiming a file was
     # created when the create then failed — a /rewind that deletes someone else's file.
     # 0.53.3: as a NEW file, which is what the exclusive create just proved. ckpt_capture looked and found it there, empty, so
     # the "remove it" undo was dead and /rewind left an empty file behind.
+    ckpt_made_dirs(there);
     if (ckpt_capture_new(path, session_turns()) == 0) {
         file_close(fd);
         xunlink(fs_path(path));                                 # roll back the empty file we just created
+        _ckpt_unmake(path, there);
         return "(create_file: refused - could not checkpoint, so the new file would not be undoable; is .thoth/ writable?)";
     }
     var wr = clen;

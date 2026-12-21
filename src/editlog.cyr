@@ -6,7 +6,7 @@
 #
 # Bounded: the last EDITLOG_CAP edits; per edit up to EL_LINES_MAX changed lines, each truncated to EL_LINE_CAP
 # bytes (control bytes -> space, so a diff line can't break a one-line card). An edit whose diff exceeds sit's LCS
-# cap (only a near-EDIT_BUF_CAP, heavily-rewritten file) records path with nlines=0, adds=dels=0 and the TRUNCATED
+# cap (only a very large, heavily-rewritten file) records path with nlines=0, adds=dels=0 and the TRUNCATED
 # flag set — distinguishing "diff unavailable, too large" from a genuine no-op (nlines=0, truncated=0), so the
 # card can say so honestly rather than showing a misleading +0/-0.
 
@@ -71,7 +71,10 @@ fn editlog_record(turn, round, call, path, old, oldlen, new, newlen) {
     var dels = 0;
     var nlines = 0;
     var trunc = 0;
-    var ops = compute_file_diff(old, oldlen, new, newlen);
+    # 0.57.0: only the lines from the first difference to the last. The whole file was compared: a change of one line in 4,000 filled a 128 MB table, and
+    # every line of both sides stayed on the heap, for each edit.
+    _diff_trim(old, oldlen, new, newlen);
+    var ops = compute_file_diff(old + _dt_head, oldlen - _dt_head - _dt_tail, new + _dt_head, newlen - _dt_head - _dt_tail);
     if (ops == 0) { trunc = 1; }               # diff uncomputable (over sit's LCS cap) -> flag it, distinct from a no-op
     if (ops != 0) {
         var n = vec_len(ops);

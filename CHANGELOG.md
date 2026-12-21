@@ -4,6 +4,48 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.57.0] - 2026-12-21
+
+**Real files.** The model could not read past the first 64 KB of a file, search by pattern, change a name everywhere, or start a file in a new directory. It can now, so a job in an ordinary repository no longer stops on the size of its files.
+
+**What changes for you:**
+
+- **`read_file` reaches all of a file.** It takes `offset` and `limit` in lines, and a part says which lines it is, of how many, and where to read on. A file under 64 KB comes back as it did. A binary file is named as one; it came back cut at its first zero byte, as if whole.
+- **`search` takes a regular expression.** The pattern's own text matches as well, so code pasted as it is, `arr[0]` or `if (x)`, is still found. What the engine cannot do, lookaround and backreferences, is searched for as plain text and the result says so.
+- **`search` understands paths.** `src/**/*.ts` and `*.{ts,tsx}` work; the first answered "no matches". `path` can be a single file.
+- **`search` leaves out what `.gitignore` does,** nested ones and `.git/info/exclude` included. Naming an ignored directory searches it, and so does `include_ignored`. When nothing is found, the result says that paths were left out.
+- **`edit` can change every occurrence,** with `replace_all`. A refused edit says which lines hold the text, or where its first line is with other spacing.
+- **`edit` works on files up to 4 MB,** from 256 KB, and `/rewind` with it. A file with Windows line ends can be edited over several lines, and keeps them.
+- **`create_file` makes the directories a file needs.** `/rewind` takes them away again if nothing else is in them.
+- **`[verify]` runs once a round,** after its last change. It ran after every one, so a change over five files ran your tests five times, four of them on a change half made. Without a policy it asks once a round too.
+
+### Fixed
+
+- **A one-line change in a long file has a diff.** Any file over 256 lines had none, and no `+1 -1`. Only the lines from the first change to the last are compared now, which also spares the window's cards a 128 MB table on a file of 4,000 lines.
+- **A search reads a file to its end.** It stopped at 1 MB.
+- **A long search result keeps its last line,** the one that says it is incomplete. It fell off the end.
+- **A match far along a line is shown.** The line was cut at 400 bytes from its start.
+
+### Changed
+
+- The room kept for each of thoth's own tool descriptions is 6 KB, from 4.
+- `scripts/live/stubhoosh.py` has `round:`, several tool calls at once. `agnos-hostile.py` has six cases on real files, and `real-providers.py` two: a line far into a long file, and a rename.
+
+### Known
+
+- **Nothing moves or deletes a file,** except through `shell`.
+- **A reply stops at 4,096 tokens** unless `[hoosh].max_tokens` says otherwise, about 16 KB, so a longer new file takes a `create_file` and then edits.
+- **A pattern with no fixed text in it** is slow on a very large tree: `(foo|bar)\w+` reads about 6 MB a second, and a search stops at 20 s and says so. Most patterns hold some text, and take about a second over 90 MB.
+
+### Verified
+
+- 990 (gui) + 2760 (core) + 2362 (agent) + 1060 (tui) + 190 (render) = 7,362 assertions, 0 failures, on Linux with stdin closed and held open, under `qemu-aarch64` and on a Raspberry Pi. macOS passes natively (7,303).
+- **On AGNOS** (1.57.20): ring 3, `--turn` (hoosh 2.12.5, daimon 2.5.6), `--hostile` (211 runs, 0 flagged, the six new cases among them) and `--tui` (75 steps) pass.
+- The new code was broken on purpose in 32 ways. The tests caught 27, were strengthened, and now catch them all.
+- A pattern's shortcut (only lines that hold its fixed text go to the engine) gives the same answer with and without it on 750 pairs of pattern and line.
+- A real run each in one-shot, the line REPL, the TUI and the window, against a scripted gateway: a change over several files in one round, one check, and `/rewind`. `hostile-wire.py` and `acp-drive.py` pass on Linux.
+- **Not run:** a real model with the new arguments (`scripts/live/real-providers.py --only long-file,rename,edit`), iron, and Windows past the build lane.
+
 ## [0.56.4] - 2026-12-21
 
 **Repair batch 22: what AGNOS closed.** agnos 1.57.18 gave its programs a working directory, a console that is most of a terminal, channels that wait and an fd that can be waited on. thoth stood in for each, and now uses the kernel's.

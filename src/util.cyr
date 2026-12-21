@@ -578,6 +578,13 @@ fn file_is_regular(path) {
     #endif
 }
 
+# file_bytes (0.57.0): a file's size, or -1.
+fn file_bytes(path) {
+    var st[256];
+    if (xstat(path, &st) != 0) { return 0 - 1; }
+    return load64(&st + STAT_SIZE);
+}
+
 # file_is_private (0.53.3): 0 when `path` is another user's, or group or others can reach it, else 1 (and 1 for a file that is
 # not there: nothing to refuse). thoth writes its stores 0600, and git checks files out 0644 or 0755, so a clone cannot carry one.
 fn file_is_private(path) {
@@ -1032,4 +1039,45 @@ fn _sat_add(a, b) {
     if (b < 0) { b = 0; }
     if (a > (SAT_MAX - b)) { return SAT_MAX; }
     return a + b;
+}
+
+# _diff_trim (0.57.0): what a diff of two long files need not compare, for diff.cyr and editlog.cyr: the lines two long files share at the front and at the back. Sets _dt_head (bytes of both to skip), _dt_lines (how many lines
+# that is) and _dt_tail (bytes of both to leave off), short of the change by DIFF_AROUND lines each.
+var DIFF_AROUND = 3;
+var _dt_head = 0;
+var _dt_lines = 0;
+var _dt_tail = 0;
+fn _diff_trim(ob, ol, nb, nl) {
+    var min = ol;
+    if (nl < min) { min = nl; }
+    var i = 0;
+    var lsb[32];                                            # the last DIFF_AROUND + 1 places a line begins, oldest first
+    var ls = &lsb;
+    store64(ls, 0); store64(ls + 8, 0); store64(ls + 16, 0); store64(ls + 24, 0);
+    var lines = 0;
+    while ((i < min) && (load8(ob + i) == load8(nb + i))) {
+        if (load8(ob + i) == 10) {
+            store64(ls, load64(ls + 8)); store64(ls + 8, load64(ls + 16)); store64(ls + 16, load64(ls + 24)); store64(ls + 24, i + 1);
+            lines = lines + 1;
+        }
+        i = i + 1;
+    }
+    _dt_head = load64(ls);
+    _dt_lines = 0;
+    if (lines > DIFF_AROUND) { _dt_lines = lines - DIFF_AROUND; } else { _dt_head = 0; }
+    var t = 0;
+    var room = min - _dt_head;
+    var ends = 0;
+    var tail = 0;
+    # from the back, a whole line at a time: the tail starts after a newline both have
+    while ((t < room) && (load8(ob + ol - 1 - t) == load8(nb + nl - 1 - t))) {
+        t = t + 1;
+        if ((t < room) && (load8(ob + ol - 1 - t) == 10) && (load8(nb + nl - 1 - t) == 10)) {
+            store64(ls, load64(ls + 8)); store64(ls + 8, load64(ls + 16)); store64(ls + 16, load64(ls + 24)); store64(ls + 24, t);
+            ends = ends + 1;
+        }
+    }
+    if (ends > DIFF_AROUND) { tail = load64(ls); }
+    _dt_tail = tail;
+    return 0;
 }

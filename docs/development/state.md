@@ -4,7 +4,7 @@
 
 ## Version
 
-**0.56.4**, 2026-12-21. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored.
+**0.57.0**, 2026-12-21. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored.
 
 ## Platforms
 
@@ -16,7 +16,7 @@
 | AGNOS x86_64 | the line tier and the TUI, under QEMU; not yet on iron | 2026-12-21 |
 | Windows | nothing yet: it does not link. With nine names stubbed, a command runs | 2026-12-21: the lane; a run 2026-12-20 |
 
-The suites hold 7,175 assertions. How each platform is checked is in the [verification pass](../guides/verification-pass.md).
+The suites hold 7,362 assertions. How each platform is checked is in the [verification pass](../guides/verification-pass.md).
 
 ## Toolchain and dependencies
 
@@ -31,7 +31,7 @@ The suites hold 7,175 assertions. How each platform is checked is in the [verifi
 
 The [roadmap](roadmap.md) has the detail.
 
-- **Long work:** files past 64 KB, tool results between turns, prompt caching ([the bar for daily use](roadmap.md#the-bar-for-daily-use)).
+- **Long work:** tool results between turns, prompt caching ([the bar for daily use](roadmap.md#the-bar-for-daily-use)).
 - **Windows** stops on nine names in the vendored t-ron and sit, none reached by thoth.
 - **macOS** has no termios peer for the TUI, and the window is Wayland only.
 - **Waiting on others:** [the table](roadmap.md#waiting-on-upstream-or-the-floor-repairs-owned-elsewhere--re-vendor-as-their-own-patch).
@@ -40,4 +40,4 @@ The [roadmap](roadmap.md) has the detail.
 
 ## In progress
 
-Nothing. The repair batches are done, and F13's remaining cuts are next ([the plan](roadmap.md#scheduled-work)).
+Nothing. Next is what a turn leaves behind (gap 11), the first step left on [the bar for daily use](roadmap.md#the-bar-for-daily-use).

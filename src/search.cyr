@@ -23,25 +23,54 @@
 # ONE tool, two behaviours, because the mental model is "search the project" narrowed by name and/or
 # content — and because each extra advertised tool costs bytes in every request and a decision in every
 # round:
-#   glob only              -> list the files whose NAME matches (the "find files" half)
-#   pattern (+ optional glob) -> list the matching LINES in files, optionally narrowed by name
+#   glob only              -> list the files whose name or path matches (the "find files" half)
+#   pattern (+ optional glob) -> list the matching LINES in files, optionally narrowed by name or path
 #
-# Matching is LITERAL substring, not regex. Deliberate: a regex tool has to answer "which dialect?", and a
-# model that guesses wrong gets silence rather than an error — the worst failure mode for a search tool.
-# `glob` is `*`/`?` only, via the stdlib's glob_match, matching the [shell.deny] convention already in the
-# codebase. `ignore_case` is offered because it is the one option whose absence reliably produces a
-# confusing empty result.
+# THE PATTERN IS A REGULAR EXPRESSION, AND ALSO ITSELF (0.57.0). It was literal text until then, because a regex tool has to
+# answer "which dialect?", and a model that guesses wrong gets silence rather than an error — the worst failure mode for a
+# search tool. The answer to that is not to ask. A line matches when the regular expression matches it, or when it holds the
+# pattern's own text: `arr[0]` finds arr[0] as well as arr0, and `if (x)` finds what was meant. A pattern the engine cannot
+# read is searched as plain text, and the result says so. The engine is the stdlib's (lib/regex.cyr): linear time, so no
+# pattern can hang a turn.
+#
+# `glob` is read as a regular expression too (_search_glob_text), which gives `**`, `{a,b}` and `[...]` for nothing. A glob
+# with a `/` in it is matched against the path, and one without against the name.
+#
+# What .gitignore leaves out is left out here (0.57.0), by sit's own parser and matcher, so git's rules are not written twice.
 
 var SEARCH_OUT_CAP    = 24576;   # max bytes returned to the model (bigger than list_dir's 16K: many short lines)
+var SEARCH_OUT_ROOM   = 23936;   # and past this the walk stops: the summary has the rest
 var SEARCH_MAX_HITS   = 200;     # max reported matches — a bound on the ANSWER, reported when it bites
-var SEARCH_MAX_FILES  = 4000;    # max files opened — a bound on the WORK, so a huge tree cannot hang a turn
-var SEARCH_MAX_DEPTH  = 24;      # directory recursion limit
-var SEARCH_FILE_CAP   = 1048576; # per-file bytes examined; a bigger file is scanned to here and noted
+var SEARCH_MAX_FILES  = 50000;   # max files opened. The time bound below is the one a large tree meets first
+var SEARCH_MAX_MS     = 20000;   # and how long one call may walk and read
+var SEARCH_MAX_DEPTH  = 32;      # directory recursion limit
+var SEARCH_FILE_CAP   = 1048576; # the window a file is read through; a line longer than it is searched in pieces
+var SEARCH_FILE_MAX   = 268435456;   # bytes read of one file; a bigger one is scanned to here and noted
 var SEARCH_LINE_CAP   = 400;     # per-line bytes reported (a minified bundle is one enormous line)
+var SEARCH_IGN_MAX    = 1048576; # an ignore file past this is not one
 
 var _search_out = 0;             # SEARCH_OUT_CAP output buffer
-var _search_file = 0;            # SEARCH_FILE_CAP file-read buffer
+var _search_file = 0;            # SEARCH_FILE_CAP window
+var _search_low = 0;             # the same bytes in lower case, for ignore_case
 var _search_path = 0;            # PROJECT_PATH_MAX path scratch for the walk
+var _search_arena = 0;           # the compiled pattern and glob: reset at each call
+var _search_prog = 0;            # the pattern as a program, or 0: it is plain text
+var _search_needle = 0;          # the pattern's own text, in lower case for ignore_case
+var _search_needle_n = 0;
+var _search_must = 0;            # text a line has to hold for the program to match it: SEARCH_MUST_MAX pairs of pointer and length, one per `|` branch
+var _search_must_n = 0;          # how many; 0: nothing is known, so the program looks at every line
+var SEARCH_MUST_MAX = 16;
+var _search_ic = 0;
+var _search_plain = 0;           # 1 when the pattern asked for something the engine does not have, and was read as text
+var _search_at = 0;              # where in its line the last match begins
+var _search_gprog = 0;           # the glob, or 0 for every file
+var _search_gneg = 0;            # `!glob`: every file but these
+var _search_gpath = 0;           # 1 when the glob has a `/`
+var _search_rootn = 0;           # bytes of 'path' and its `/`, for a glob written from there
+var _search_named = 0;           # files the glob let through
+var _search_ign = 0;             # 1 while .gitignore and the build-output list are honoured
+var _search_ignored = 0;         # entries they left out — reported when nothing was found
+var _search_t0 = 0;
 # ⚠ 0.44.2 — SEARCH_MAX_FILES WAS NOT A BOUND ON THE WALK. It is read and incremented only inside
 # _search_scan_file, so it bounded files OPENED, not entries VISITED — and a glob-only search never opens
 # anything. With fewer than SEARCH_MAX_HITS matches nothing stopped it: `search {"glob":"*.toml"}` in a
@@ -49,14 +78,22 @@ var _search_path = 0;            # PROJECT_PATH_MAX path scratch for the walk
 # component, allocating a path copy per directory out of a bump heap that never frees. And nothing could
 # cancel it: _search_walk had no intr_check, and the executor only polls BETWEEN tool calls. A default-on,
 # ungated tool the model reaches with no confirm could therefore stall a turn for minutes.
-# Now the ENTRY count is the bound (it counts what the walk actually does), and the walk honours Esc.
+# Now the ENTRY count is a bound (it counts what the walk actually does), time is another, and the walk honours Esc.
 var _search_entries = 0;         # directory entries VISITED this call (the real work bound)
 var SEARCH_MAX_ENTRIES = 200000; # ~a large monorepo; far past any real project, far short of a stall
 var _search_hits = 0;            # matches reported this call
 var _search_files_seen = 0;      # files opened this call
-var _search_truncated = 0;       # 1 if a bound bit (hits/files/output) — reported, never silent
+var _search_truncated = 0;       # 1 if a bound bit (hits/files/output/time) — reported, never silent
 var _search_unread = 0;          # directories the walk could not list — reported, never silent
+var _search_shut = 0;            # files that could not be opened — the same
 var _search_off = 0;             # write offset into _search_out
+
+# _search_stop: 1 when the operator or the clock says so. Either way the result is a part of the answer, and says it.
+fn _search_stop() {
+    if (intr_check() == 1) { _search_truncated = 1; return 1; }
+    if ((clock_now_ms() - _search_t0) > SEARCH_MAX_MS) { _search_truncated = 1; return 1; }
+    return 0;
+}
 
 # _search_apc: append a NUL-terminated cstr to the output buffer, bounded. Sets the truncation flag rather
 # than silently dropping — a search that quietly returns less than it found is worse than one that says so.
@@ -106,27 +143,354 @@ fn _search_lower(b) {
     return b;
 }
 
-# _search_line_has: 1 if buf[from..to) contains `needle` (NUL-terminated), else 0. `ic` = ignore case.
-fn _search_line_has(buf, from, to, needle, ic) {
-    var nl = strlen(needle);
-    if (nl == 0) { return 0; }
-    if ((to - from) < nl) { return 0; }
-    var i = from;
-    var last = to - nl;
-    while (i <= last) {
-        var k = 0;
-        var eq = 1;
-        while ((k < nl) && (eq == 1)) {
-            var a = load8(buf + i + k) & 255;
-            var b = load8(needle + k) & 255;
-            if (ic == 1) { a = _search_lower(a); b = _search_lower(b); }
-            if (a != b) { eq = 0; }
-            k = k + 1;
+# --- the pattern (0.57.0) ---
+
+# _search_has_meta: 1 when any byte of `p` means something to the engine. Without one the text is all there is to match.
+fn _search_has_meta(p) {
+    var i = 0;
+    var c = load8(p);
+    while (c != 0) {
+        if ((c == 92) || (c == 46) || (c == 42) || (c == 43) || (c == 63) || (c == 40) || (c == 41) || (c == 91)) { return 1; }
+        if ((c == 93) || (c == 123) || (c == 125) || (c == 124) || (c == 94) || (c == 36)) { return 1; }
+        i = i + 1;
+        c = load8(p + i);
+    }
+    return 0;
+}
+fn _search_is_letter(c) {
+    if ((c >= 65) && (c <= 90)) { return 1; }
+    if ((c >= 97) && (c <= 122)) { return 1; }
+    return 0;
+}
+# _search_flags: a leading `(?i)`, which the engine does not have. Sets _search_ic for `i`; `m` and `s` change nothing, because a line is matched
+# at a time. Returns how many bytes to skip, 0 for no such group.
+fn _search_flags(p) {
+    if ((load8(p) != 40) || (load8(p + 1) != 63)) { return 0; }
+    var i = 2;
+    var ic = 0;
+    var c = load8(p + i);
+    while ((c == 105) || (c == 109) || (c == 115)) { if (c == 105) { ic = 1; } i = i + 1; c = load8(p + i); }
+    if ((i == 2) || (c != 41)) { return 0; }
+    if (ic == 1) { _search_ic = 1; }
+    return i + 1;
+}
+# _search_regex_text: `pat` as this engine writes it, into `out`. 0 when it asks for something the engine lacks: it would compile `\1` as the
+# digit 1 and answer for a pattern nobody wrote. In lower case under ignore_case, except after a backslash, where case is meaning.
+fn _search_regex_text(pat, out, cap) {
+    var i = 0;
+    var o = 0;
+    var c = load8(pat) & 255;
+    while (c != 0) {
+        if ((o + 4) >= cap) { return 0; }
+        if (c == 92) {
+            var e = load8(pat + i + 1) & 255;
+            if (e == 0) { return 0; }
+            if ((e >= 49) && (e <= 57)) { return 0; }                         # a backreference
+            if ((e == 60) || (e == 62)) { store8(out + o, 92); store8(out + o + 1, 98); o = o + 2; }      # grep's \< and \>: \b
+            elif (e == 65) { store8(out + o, 94); o = o + 1; }                 # \A
+            elif ((e == 90) || (e == 122)) { store8(out + o, 36); o = o + 1; } # \Z, \z
+            else {
+                if (_search_is_letter(e) == 1) { if (_search_among("bBdDsSwWnrtafv", e) == 0) { return 0; } }
+                store8(out + o, 92); store8(out + o + 1, e); o = o + 2;
+            }
+            i = i + 2;
+        } else {
+            if ((c == 40) && (load8(pat + i + 1) == 63) && (load8(pat + i + 2) != 58)) { return 0; }      # a lookaround, a named group
+            if (_search_ic == 1) { c = _search_lower(c); }
+            store8(out + o, c);
+            o = o + 1;
+            i = i + 1;
         }
-        if (eq == 1) { return 1; }
+        c = load8(pat + i) & 255;
+    }
+    store8(out + o, 0);
+    return 1;
+}
+fn _search_among(set, c) {
+    var i = 0;
+    while (load8(set + i) != 0) { if (load8(set + i) == c) { return 1; } i = i + 1; }
+    return 0;
+}
+# _search_musts: for each top-level `|` branch of `re`, the longest text every match of it holds. A branch with none leaves the list empty. The
+# engine reads about 6 MB a second and a text search over 100, and most lines of a project hold none of what is asked for.
+fn _search_musts(re) {
+    _search_must_n = 0;
+    var n = strlen(re);
+    var pool = alloc_via(_search_arena, n + 1);
+    if (_search_must == 0) { _search_must = alloc(SEARCH_MUST_MAX * 16); }
+    if ((pool == 0) || (_search_must == 0)) { return 0; }
+    var w = 0;                                       # bytes in the pool
+    var run = 0;                                     # where the text being gathered starts
+    var best = 0;
+    var bn = 0;
+    var depth = 0;
+    var i = 0;
+    while (i <= n) {
+        var c = 0;
+        if (i < n) { c = load8(re + i) & 255; }
+        var keep = 0;
+        if (c == 92) {
+            i = i + 1;
+            c = load8(re + i) & 255;
+            if (_search_is_letter(c) == 0) { keep = 1; }          # `\.` is a dot; `\w`, `\b` and `\n` are no text
+        } elif (c == 91) {
+            i = i + 1;                                            # a class: to its `]`, which may come first or after `^`
+            if (load8(re + i) == 94) { i = i + 1; }
+            if (load8(re + i) == 93) { i = i + 1; }
+            while ((i < n) && (load8(re + i) != 93)) { if (load8(re + i) == 92) { i = i + 1; } i = i + 1; }
+        } elif (c == 40) { depth = depth + 1; }
+        elif (c == 41) { depth = depth - 1; }
+        elif ((c == 63) || (c == 42) || (c == 123)) {             # what came before may not be there at all: a whole character of it
+            while ((w > run) && ((load8(pool + w - 1) & 0xC0) == 0x80)) { w = w - 1; }
+            if (w > run) { w = w - 1; }
+            if (c == 123) { while ((i < n) && (load8(re + i) != 125)) { i = i + 1; } }
+        } elif ((c != 0) && (c != 46) && (c != 43) && (c != 94) && (c != 36) && (c != 124)) { keep = 1; }
+        if ((keep == 1) && (depth == 0)) { store8(pool + w, c); w = w + 1; }
+        else {
+            if ((w - run) > bn) { best = run; bn = w - run; }
+            run = w;
+        }
+        if ((i >= n) || ((c == 124) && (keep == 0) && (depth == 0))) {
+            if ((bn == 0) || (_search_must_n == SEARCH_MUST_MAX)) { _search_must_n = 0; return 0; }
+            store64(_search_must + _search_must_n * 16, pool + best);
+            store64(_search_must + _search_must_n * 16 + 8, bn);
+            _search_must_n = _search_must_n + 1;
+            bn = 0;
+        }
+        i = i + 1;
+    }
+    return _search_must_n;
+}
+# _search_may: 1 when the line can match: it holds one of the texts, or none are known.
+fn _search_may(buf, from, to) {
+    if (_search_must_n == 0) { return 1; }
+    var i = 0;
+    while (i < _search_must_n) {
+        if (_search_text(buf, from, to, load64(_search_must + i * 16), load64(_search_must + i * 16 + 8)) >= 0) { return 1; }
         i = i + 1;
     }
     return 0;
+}
+# _search_pattern: set up the match for `pat`. 1, or 0 for no memory.
+fn _search_pattern(pat) {
+    _search_prog = 0;
+    _search_must_n = 0;
+    _search_plain = 0;
+    var skip = _search_flags(pat);
+    var body = pat + skip;
+    var n = strlen(body);
+    var low = alloc_via(_search_arena, n + 1);
+    if (low == 0) { return 0; }
+    var i = 0;
+    while (i < n) {
+        var b = load8(body + i) & 255;
+        if (_search_ic == 1) { b = _search_lower(b); }
+        store8(low + i, b);
+        i = i + 1;
+    }
+    store8(low + n, 0);
+    _search_needle = low;
+    _search_needle_n = n;
+    if (_search_has_meta(body) == 0) { return 1; }
+    var cap = n * 2 + 8;
+    var re = alloc_via(_search_arena, cap);
+    if (re == 0) { return 0; }
+    if (_search_regex_text(body, re, cap) == 1) { _search_prog = regex_compile_a(_search_arena, re, 0); }
+    if (_search_prog == 0) { _search_plain = 1; } else { _search_musts(re); }
+    return 1;
+}
+# _search_text: where the `nl` bytes at `t` begin in buf[from..to), or -1.
+fn _search_text(buf, from, to, t, nl) {
+    if (nl == 0) { return 0 - 1; }
+    var last = to - nl;
+    var first = load8(t) & 255;
+    var i = from;
+    while (i <= last) {
+        if ((load8(buf + i) & 255) == first) { if (memeq(buf + i, t, nl) == 1) { return i; } }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+# _search_line_hit: 1 when the line buf[from..to) matches, with _search_at set.
+fn _search_line_hit(buf, from, to) {
+    if (_search_prog != 0) {
+        if (_search_may(buf, from, to) == 1) {
+            var r = regex_search_at(_search_prog, buf + from, to - from, 0);
+            if (r >= 0) { _search_at = r; return 1; }
+        }
+    }
+    var k = _search_text(buf, from, to, _search_needle, _search_needle_n);
+    if (k < 0) { return 0; }
+    _search_at = k - from;
+    return 1;
+}
+
+# --- the glob (0.57.0) ---
+
+# _search_glob_text: a glob as a regular expression over a whole name or path. `*` and `?` stay inside one component, `**` does not, `{a,b}` is a
+# choice and `[...]` a class. Returns the length, or -1 when it does not fit.
+fn _search_glob_text(g, out, cap) {
+    var i = 0;
+    var o = 0;
+    var open = 0;
+    var braces = 0;
+    var k = 0;
+    while (load8(g + k) != 0) {                                    # a `{` with no `}` is a character
+        if (load8(g + k) == 123) { open = open + 1; }
+        if ((load8(g + k) == 125) && (open > 0)) { braces = braces + 1; open = open - 1; }
+        k = k + 1;
+    }
+    if (open != 0) { braces = 0; }
+    var depth = 0;
+    o = _append_cstr_cap(out, o, cap, "^(?:");
+    var c = load8(g) & 255;
+    while (c != 0) {
+        if ((o + 16) >= cap) { return 0 - 1; }
+        if (c == 42) {
+            var run = 0;
+            while (load8(g + i) == 42) { i = i + 1; run = run + 1; }
+            if (run == 1) { o = _append_cstr_cap(out, o, cap, "[^/]*"); }
+            elif (load8(g + i) == 47) { o = _append_cstr_cap(out, o, cap, "(?:.*/)?"); i = i + 1; }
+            else { o = _append_cstr_cap(out, o, cap, ".*"); }
+        } else {
+            if (c == 63) { o = _append_cstr_cap(out, o, cap, "[^/]"); }
+            elif ((c == 123) && (braces > 0)) { o = _append_cstr_cap(out, o, cap, "(?:"); depth = depth + 1; }
+            elif ((c == 125) && (depth > 0)) { store8(out + o, 41); o = o + 1; depth = depth - 1; }
+            elif ((c == 44) && (depth > 0)) { store8(out + o, 124); o = o + 1; }
+            elif ((c == 91) && (_search_glob_class(g + i) > 0)) {
+                var cl = _search_glob_class(g + i);
+                if ((o + cl + 16) >= cap) { return 0 - 1; }
+                k = 0;
+                while (k < cl) {
+                    var cc = load8(g + i + k);
+                    if ((k == 1) && (cc == 33)) { cc = 94; }                      # `[!a]` is `[^a]`
+                    store8(out + o, cc);
+                    o = o + 1;
+                    k = k + 1;
+                }
+                i = i + cl - 1;
+            }
+            elif ((c == 92) && (load8(g + i + 1) != 0)) { store8(out + o, 92); store8(out + o + 1, load8(g + i + 1)); o = o + 2; i = i + 1; }
+            else {
+                if (_search_among("\\.+()[]{}|^$", c) == 1) { store8(out + o, 92); o = o + 1; }
+                store8(out + o, c);
+                o = o + 1;
+            }
+            i = i + 1;
+        }
+        c = load8(g + i) & 255;
+    }
+    o = _append_cstr_cap(out, o, cap, ")$");
+    store8(out + o, 0);
+    return o;
+}
+# _search_glob_class: the length of the `[...]` at `g`, or 0 when it never closes.
+fn _search_glob_class(g) {
+    var i = 1;
+    if ((load8(g + 1) == 33) || (load8(g + 1) == 94)) { i = 2; }
+    if (load8(g + i) == 93) { return 0; }                          # an empty class: read the `[` as a character
+    while (load8(g + i) != 0) {
+        if (load8(g + i) == 93) { return i + 1; }
+        if (load8(g + i) == 47) { return 0; }
+        i = i + 1;
+    }
+    return 0;
+}
+# _search_glob: set up the file filter. 1, or 0 when the glob does not read.
+fn _search_glob(g) {
+    _search_gprog = 0; _search_gneg = 0; _search_gpath = 0;
+    if (load8(g) == 0) { return 1; }
+    if (load8(g) == 33) { _search_gneg = 1; g = g + 1; }
+    if ((load8(g) == 46) && (load8(g + 1) == 47)) { g = g + 2; }
+    if (load8(g) == 47) { g = g + 1; }
+    var n = strlen(g);
+    if (n == 0) { return 0; }
+    var i = 0;
+    while (i < n) { if (load8(g + i) == 47) { _search_gpath = 1; } i = i + 1; }
+    var gl = alloc_via(_search_arena, n + 4);
+    var cap = n * 8 + 32;
+    var re = alloc_via(_search_arena, cap);
+    if ((gl == 0) || (re == 0)) { return 0; }
+    memcpy(gl, g, n);
+    store8(gl + n, 0);
+    if (load8(gl + n - 1) == 47) { store8(gl + n, 42); store8(gl + n + 1, 42); store8(gl + n + 2, 0); }      # `src/` is everything under it
+    if (_search_glob_text(gl, re, cap) < 0) { return 0; }
+    _search_gprog = regex_compile_a(_search_arena, re, 0);
+    if (_search_gprog == 0) { return 0; }
+    return 1;
+}
+# _search_glob_ok: 1 when the file at `path` passes the filter. A path glob may be written from the project or from 'path'.
+fn _search_glob_ok(path) {
+    if (_search_gprog == 0) { return 1; }
+    var hit = 0;
+    if (_search_gpath == 1) {
+        if (regex_search_at(_search_gprog, path, strlen(path), 0) >= 0) { hit = 1; }
+        elif (_search_rootn > 0) {
+            var sub = path + _search_rootn;
+            if (regex_search_at(_search_gprog, sub, strlen(sub), 0) >= 0) { hit = 1; }
+        }
+    } else {
+        var name = path + _search_basename(path);
+        if (regex_search_at(_search_gprog, name, strlen(name), 0) >= 0) { hit = 1; }
+    }
+    if (_search_gneg == 1) { return 1 - hit; }
+    return hit;
+}
+
+# --- what .gitignore leaves out (0.57.0) ---
+
+# _search_ign_add: `pats` and the rules of the ignore file `rel`, which count under `scope` (0 for the whole tree). A new vec, so a directory's rules end with
+# it. sit reads the file; what it may read is settled here, because a repository ships it: a link or a FIFO by that name is not followed.
+fn _search_ign_add(rel, pats, scope) {
+    var p = fs_path(rel);
+    if (file_exists_noblock(p) == 0) { return pats; }
+    if (file_is_regular(p) == 0) { return pats; }
+    if (fs_is_link(str_from(p)) == 1) { return pats; }
+    if (file_bytes(p) > SEARCH_IGN_MAX) { return pats; }
+    var v = vec_new();
+    if (v == 0) { return pats; }
+    if (pats != 0) {
+        var i = 0;
+        while (i < vec_len(pats)) { vec_push(v, vec_get(pats, i)); i = i + 1; }
+    }
+    if (_parse_ignore_file(p, v, scope) == 0) { return pats; }
+    return v;
+}
+# _search_ign_dir: the same for the ignore file inside `dir`.
+fn _search_ign_dir(dir, pats) {
+    var n = strlen(dir);
+    if ((n == 0) || ((n + 12) >= PROJECT_PATH_MAX)) { return pats; }
+    var b = alloc(n + 2);
+    var f = alloc(n + 12);
+    if ((b == 0) || (f == 0)) { return pats; }
+    memcpy(b, dir, n); store8(b + n, 47); store8(b + n + 1, 0);
+    memcpy(f, b, n + 1); memcpy(f + n + 1, ".gitignore", 11);
+    return _search_ign_add(f, pats, b);
+}
+# _search_ign_root: the rules in force at `root`: the repository's own, then each directory's on the way down. 'path' naming something they leave out is
+# asking for it by name, so then none of them apply.
+fn _search_ign_root(root) {
+    var pats = _search_ign_add(".git/info/exclude", 0, 0);
+    pats = _search_ign_add(".gitignore", pats, 0);
+    pats = _search_ign_add(".sitignore", pats, 0);
+    if (load8(root) == 47) { return 0; }                           # a granted root elsewhere has its own
+    var i = 0;
+    var n = strlen(root);
+    while (i <= n) {
+        if ((i == n) || (load8(root + i) == 47)) {
+            if (i > 0) {
+                var d = alloc(i + 1);
+                if (d == 0) { return pats; }
+                memcpy(d, root, i);
+                store8(d + i, 0);
+                if (_search_skip_dir(d + _search_basename(d)) == 1) { _search_ign = 0; return 0; }
+                if (pats != 0) { if (is_ignored_kind(d, pats, 1) == 1) { _search_ign = 0; return 0; } }
+                if (i < n) { pats = _search_ign_dir(d, pats); }
+            }
+        }
+        i = i + 1;
+    }
+    return pats;
 }
 
 # _search_basename: index of the first byte of the last path component of `path`.
@@ -140,50 +504,104 @@ fn _search_basename(path) {
     return 0;
 }
 
-# _search_scan_file: open `relpath`, scan it for `needle`, append `relpath:LINE: text` per match.
+# _search_report: one hit. A long line is shown around its match: the first 400 bytes of a minified bundle never held it.
+fn _search_report(relpath, line, s, n) {
+    if (_search_hits >= SEARCH_MAX_HITS) { _search_truncated = 1; return 1; }
+    _search_hits = _search_hits + 1;
+    _search_apc(relpath); _search_apc(":");
+    _search_apint(line); _search_apc(": ");
+    var from = 0;
+    var to = n;
+    if (n > SEARCH_LINE_CAP) {
+        if (_search_at > (SEARCH_LINE_CAP / 2)) { from = _search_at - 100; }
+        while ((from > 0) && (from < n) && ((load8(s + from) & 0xC0) == 0x80)) { from = from + 1; }      # never inside a character
+        to = from + SEARCH_LINE_CAP;
+        if (to > n) { to = n; }
+        while ((to < n) && (to > from) && ((load8(s + to) & 0xC0) == 0x80)) { to = to - 1; }
+    }
+    if (from > 0) { _search_apc("… "); }
+    _search_apn(s + from, to - from);
+    if (to < n) { _search_apc(" …(line truncated)"); }
+    _search_apc("\n");
+    if (_search_off > SEARCH_OUT_ROOM) { _search_truncated = 1; return 1; }      # what comes after would be counted and not shown
+    return 0;
+}
+# _search_binary: a NUL near the start, which is git's test.
+fn _search_binary(p, n) {
+    var i = 0;
+    if (n > 8000) { n = 8000; }
+    while (i < n) { if (load8(p + i) == 0) { return 1; } i = i + 1; }
+    return 0;
+}
+# _search_scan_file: read `relpath` through the window, a line at a time, and report each that matches.
 # Returns 0 normally, 1 if a hard bound was reached and the walk should stop.
-fn _search_scan_file(relpath, needle, ic) {
+fn _search_scan_file(relpath) {
     if (_search_files_seen >= SEARCH_MAX_FILES) { _search_truncated = 1; return 1; }
-    _search_files_seen = _search_files_seen + 1;
     if (_search_file == 0) { _search_file = alloc(SEARCH_FILE_CAP + 1); }
     if (_search_file == 0) { return 1; }
+    if ((_search_ic == 1) && (_search_low == 0)) { _search_low = alloc(SEARCH_FILE_CAP + 1); if (_search_low == 0) { return 1; } }
     var fp = fs_path(relpath);
     if (file_is_regular(fp) == 0) { return 0; }        # 0.53.3: a FIFO in the tree hung the search in open(2)
-    var n = file_read_all(fp, _search_file, SEARCH_FILE_CAP);
-    if (n <= 0) { return 0; }                       # unreadable or empty -> not an error, just no hits
-    store8(_search_file + n, 0);
-    # 0.44.3 - A FILE CUT AT THE CAP IS A TRUNCATED SEARCH, and this never said so. `_search_truncated`
-    # is the flag the tool's own result uses to tell the model "these are not all the matches"; it was
-    # set for the FILE-COUNT bound above and for the hit cap, but not for the per-file byte cap. So a
-    # match past the cap in a large file was missing from a result the model was told was complete -
-    # the failure shape the whole `search` design says it avoids (every bound reported when it bites).
-    if (n >= SEARCH_FILE_CAP) { _search_truncated = 1; }
+    var fd = file_open(fp, O_RDONLY, 0);
+    if (fd < 0) { _search_shut = _search_shut + 1; return 0; }
+    _search_files_seen = _search_files_seen + 1;
+    var win = _search_file;
+    var hay = win;
+    if (_search_ic == 1) { hay = _search_low; }
+    var have = 0;
+    var total = 0;
     var line = 1;
-    var start = 0;
-    var i = 0;
-    while (i <= n) {
-        var at_end = 0;
-        if (i == n) { at_end = 1; }
-        if ((at_end == 1) || (load8(_search_file + i) == 10)) {
-            if (i > start) {
-                if (_search_line_has(_search_file, start, i, needle, ic) == 1) {
-                    if (_search_hits >= SEARCH_MAX_HITS) { _search_truncated = 1; return 1; }
-                    _search_hits = _search_hits + 1;
-                    _search_apc(relpath); _search_apc(":");
-                    _search_apint(line); _search_apc(": ");
-                    var len = i - start;
-                    var over = 0;
-                    if (len > SEARCH_LINE_CAP) { len = SEARCH_LINE_CAP; over = 1; }
-                    _search_apn(_search_file + start, len);
-                    if (over == 1) { _search_apc(" …(line truncated)"); }
-                    _search_apc("\n");
-                }
-            }
-            line = line + 1;
-            start = i + 1;
+    var bin = 0;
+    var eof = 0;
+    var rc = 0;
+    while (eof == 0) {
+        var got = file_read(fd, win + have, SEARCH_FILE_CAP - have);
+        if (got <= 0) { eof = 1; got = 0; }
+        if (total == 0) { bin = _search_binary(win, got); }
+        total = total + got;
+        if (_search_ic == 1) {
+            var c = have;
+            while (c < (have + got)) { store8(_search_low + c, _search_lower(load8(win + c) & 255)); c = c + 1; }
         }
-        i = i + 1;
+        have = have + got;
+        var start = 0;
+        var i = 0;
+        var go = 1;
+        while (go == 1) {
+            while ((i < have) && (load8(win + i) != 10)) { i = i + 1; }
+            var whole = 1;
+            if (i >= have) { whole = 0; }
+            # the last line of the file has no newline of its own, and a line longer than the window is searched in pieces
+            if ((whole == 0) && ((eof == 0) || (i == start)) && ((start > 0) || (have < SEARCH_FILE_CAP))) { go = 0; }
+            else {
+                var end = i;
+                if ((end > start) && (load8(win + end - 1) == 13)) { end = end - 1; }
+                if (_search_line_hit(hay, start, end) == 1) {
+                    if (bin == 1) {
+                        if (_search_hits >= SEARCH_MAX_HITS) { _search_truncated = 1; rc = 1; }
+                        else { _search_hits = _search_hits + 1; _search_apc(relpath); _search_apc(": a binary file matches\n"); }
+                        file_close(fd);
+                        return rc;
+                    }
+                    if (_search_report(relpath, line, win + start, end - start) == 1) { file_close(fd); return 1; }
+                }
+                if (whole == 1) { line = line + 1; i = i + 1; }
+                start = i;
+                if (whole == 0) { go = 0; }
+            }
+        }
+        var left = have - start;
+        var m = 0;
+        while (m < left) { store8(win + m, load8(win + start + m)); m = m + 1; }
+        if (_search_ic == 1) { m = 0; while (m < left) { store8(_search_low + m, load8(_search_low + start + m)); m = m + 1; } }
+        have = left;
+        if (eof == 0) {
+            # 0.44.3 — a file cut at a cap is a truncated search, and says so.
+            if (total >= SEARCH_FILE_MAX) { _search_truncated = 1; eof = 1; }
+            elif (_search_stop() == 1) { file_close(fd); return 1; }
+        }
     }
+    file_close(fd);
     return 0;
 }
 
@@ -194,10 +612,24 @@ fn _search_apunread() {
     _search_apc(" could not be read - results may be incomplete");
     return 0;
 }
+# _search_apnotes: what a reader of the result has to know about how it was got.
+fn _search_apnotes() {
+    if (_search_unread > 0) {
+        if (_search_hits == 0) { _search_apc(", but "); } else { _search_apc("; "); }
+        _search_apunread();
+    }
+    if (_search_shut > 0) { _search_apc("; "); _search_apint(_search_shut); _search_apc(" file(s) could not be opened"); }
+    if (_search_plain == 1) { _search_apc("; the pattern is not a regular expression this tool can read, so it was searched for as plain text"); }
+    if ((_search_hits == 0) && (_search_ignored > 0)) {
+        _search_apc("; "); _search_apint(_search_ignored);
+        _search_apc(" path(s) were left out, as .gitignore says or as build output - 'include_ignored': true searches them too");
+    }
+    return 0;
+}
 
 # _search_walk: recurse `dir` (a repo-relative path, or "" for the root), applying the jail at EVERY level.
-# `needle` may be 0 (name-only search). Returns 1 when a bound says stop.
-fn _search_walk(dir, needle, ic, globpat, depth) {
+# `pats` is the ignore rules in force above it. Returns 1 when a bound says stop.
+fn _search_walk(dir, pats, content, depth) {
     if (depth > SEARCH_MAX_DEPTH) { _search_truncated = 1; return 0; }
     var dirstr = str_from(fs_path("."));
     if (load8(dir) != 0) { dirstr = str_from(fs_path(dir)); }
@@ -205,6 +637,7 @@ fn _search_walk(dir, needle, ic, globpat, depth) {
     var v = vec_new();
     if (v == 0) { return 0; }
     if (dir_list_checked(dirstr, v) < 0) { _search_unread = _search_unread + 1; }
+    if (_search_ign == 1) { pats = _search_ign_dir(dir, pats); }
     var n = vec_len(v);
     var i = 0;
     while (i < n) {
@@ -227,7 +660,7 @@ fn _search_walk(dir, needle, ic, globpat, depth) {
             # thoth's own config and state out of results even though they are inside the tree.
             if (_project_sensitive(_search_path) == 1) { i = i + 1; }
             elif (_project_no_symlink(_search_path) == 0) { i = i + 1; }   # skip links; never follow one
-            elif (_search_skip_dir(e) == 1) { i = i + 1; }
+            elif (streq(e, ".git") == 1) { i = i + 1; }                      # thousands of objects, and none of them the user's source
             else {
                 # 0.44.2: the walk's own bound + cancellation, checked per ENTRY (the unit of work) rather
                 # than per file opened. Both set the truncation flag, so the summary already says the
@@ -235,25 +668,29 @@ fn _search_walk(dir, needle, ic, globpat, depth) {
                 # this file's own comments call out.
                 _search_entries = _search_entries + 1;
                 if (_search_entries > SEARCH_MAX_ENTRIES) { _search_truncated = 1; return 1; }
-                if (intr_check() == 1) { _search_truncated = 1; return 1; }
-                if (is_dir(str_from(fs_path(_search_path))) == 1) {
+                if (_search_stop() == 1) { return 1; }
+                var isd = is_dir(str_from(fs_path(_search_path)));
+                var out = 0;
+                if (_search_ign == 1) {
+                    if (isd == 1) { out = _search_skip_dir(e); }
+                    if ((out == 0) && (pats != 0)) { out = is_ignored_kind(_search_path, pats, isd); }
+                }
+                if (out == 1) { _search_ignored = _search_ignored + 1; }
+                elif (isd == 1) {
                     var sub = alloc(o + 1);
                     if (sub != 0) {
                         memcpy(sub, _search_path, o); store8(sub + o, 0);
-                        if (_search_walk(sub, needle, ic, globpat, depth + 1) == 1) { return 1; }
+                        if (_search_walk(sub, pats, content, depth + 1) == 1) { return 1; }
                     }
-                } else {
-                    var namei = _search_basename(_search_path);
-                    var namematch = 1;
-                    if (load8(globpat) != 0) { namematch = glob_match(globpat, _search_path + namei); }
-                    if (namematch == 1) {
-                        if (needle == 0) {                       # name-only search: report the path
-                            if (_search_hits >= SEARCH_MAX_HITS) { _search_truncated = 1; return 1; }
-                            _search_hits = _search_hits + 1;
-                            _search_apc(_search_path); _search_apc("\n");
-                        } else {
-                            if (_search_scan_file(_search_path, needle, ic) == 1) { return 1; }
-                        }
+                } elif (_search_glob_ok(_search_path) == 1) {
+                    _search_named = _search_named + 1;
+                    if (content == 0) {                              # name-only search: report the path
+                        if (_search_hits >= SEARCH_MAX_HITS) { _search_truncated = 1; return 1; }
+                        _search_hits = _search_hits + 1;
+                        _search_apc(_search_path); _search_apc("\n");
+                        if (_search_off > SEARCH_OUT_ROOM) { _search_truncated = 1; return 1; }
+                    } else {
+                        if (_search_scan_file(_search_path) == 1) { return 1; }
                     }
                 }
                 i = i + 1;
@@ -264,11 +701,10 @@ fn _search_walk(dir, needle, ic, globpat, depth) {
 }
 
 # _search_skip_dir: 1 for directories that are never worth walking and would drown the result.
-# `.git` is the big one — thousands of objects, none of them the user's source. This is a PERFORMANCE
-# and signal-to-noise rule, NOT a security one; the security rules are _project_sensitive and
-# _project_no_symlink above, and neither is expressed here.
+# This is a PERFORMANCE and signal-to-noise rule, NOT a security one; the security rules are _project_sensitive and
+# _project_no_symlink above, and neither is expressed here. It stands beside .gitignore for a tree that has none, and only for
+# directories: a FILE named `build` is a script somebody wrote. 'include_ignored' or a 'path' that names one goes past it.
 fn _search_skip_dir(name) {
-    if (streq(name, ".git") == 1) { return 1; }
     if (streq(name, "build") == 1) { return 1; }
     if (streq(name, "node_modules") == 1) { return 1; }
     if (streq(name, "rust-old") == 1) { return 1; }   # the AGNOS-family parity oracles: large, frozen, never the answer
@@ -286,7 +722,7 @@ fn _search_skip_dir(name) {
     return 0;
 }
 
-# search_tool: the agentic-loop entry. {"pattern"?, "glob"?, "path"?, "ignore_case"?}.
+# search_tool: the agentic-loop entry. {"pattern"?, "glob"?, "path"?, "ignore_case"?, "include_ignored"?}.
 # At least one of pattern/glob is required — an unconstrained walk would return the whole tree.
 fn search_tool(args_cstr) {
     _project_last_ok = 0;
@@ -312,50 +748,73 @@ fn search_tool(args_cstr) {
         var rs = bayan_json_v_str(rv);
         if (rs != 0) {
             var rc = str_cstr(rs);
+            if ((load8(rc) == 46) && (load8(rc + 1) == 47)) { rc = rc + 2; }
+            var rn = strlen(rc);
+            while ((rn > 1) && (load8(rc + rn - 1) == 47)) { rn = rn - 1; store8(rc + rn, 0); }      # `src/` made `src//a.c`
             if ((load8(rc) != 0) && (streq(rc, ".") == 0)) { root = rc; }
         }
     }
-    var ic = 0;
+    _search_ic = 0;
     var iv = bayan_json_v_obj_get_by_cstr(v, "ignore_case");
-    if (iv != 0) { if (bayan_json_v_bool(iv) == 1) { ic = 1; } }   # 0 for a non-JTAG_BOOL, so a string "true" is simply ignored
+    if (iv != 0) { if (bayan_json_v_bool(iv) == 1) { _search_ic = 1; } }   # 0 for a non-JTAG_BOOL, so a string "true" is simply ignored
+    _search_ign = 1;
+    var nv = bayan_json_v_obj_get_by_cstr(v, "include_ignored");
+    if (nv != 0) { if (bayan_json_v_bool(nv) == 1) { _search_ign = 0; } }
 
     if ((needle == 0) && (load8(globpat) == 0)) {
-        return "(search: give 'pattern' (text to find inside files) or 'glob' (a filename pattern like *.cyr), or both)";
+        return "(search: give 'pattern' (a regular expression or plain text to find inside files) or 'glob' (a file name or path pattern like *.cyr or src/**/*.ts), or both)";
     }
     # the jail, on the caller's root — the same three checks read_file makes, in the same order
+    var single = 0;
     if (load8(root) != 0) {
         if (_project_read_ok(root) == 0) { return project_refuse_outside("search", root); }
         if (_project_no_symlink(root) == 0) { return "(search: refused - a component of 'path' is a symlink; the jail does not follow links out of the project)"; }
         if (_project_sensitive(root) == 1) { return "(search: refused - that is thoth's own config/state, not project source)"; }
-        if (is_dir(str_from(fs_path(root))) == 0) { return "(search: 'path' is not a directory in this project)"; }
+        if (is_dir(str_from(fs_path(root))) == 0) {
+            if ((file_exists_noblock(fs_path(root)) == 0) || (file_is_regular(fs_path(root)) == 0)) { return "(search: there is no such file or directory in this project - check 'path')"; }
+            single = 1;                                      # 0.57.0: a file is a place to search too
+        }
     }
 
     if (_search_out == 0) { _search_out = alloc(SEARCH_OUT_CAP); }
     if (_search_path == 0) { _search_path = alloc(PROJECT_PATH_MAX + 1); }
-    if ((_search_out == 0) || (_search_path == 0)) { return "(search: out of memory)"; }
+    if (_search_arena == 0) { _search_arena = arena_allocator_growable(262144); }
+    if ((_search_out == 0) || (_search_path == 0) || (_search_arena == 0)) { return "(search: out of memory)"; }
+    reset_via(_search_arena);
     _search_off = 0; _search_hits = 0; _search_files_seen = 0; _search_truncated = 0; _search_entries = 0;
-    _search_unread = 0;
+    _search_unread = 0; _search_shut = 0; _search_ignored = 0; _search_named = 0; _search_plain = 0; _search_prog = 0;
+    _search_rootn = 0;
+    _search_t0 = clock_now_ms();
+    if (needle != 0) { if (_search_pattern(needle) == 0) { return "(search: out of memory)"; } }
+    if (_search_glob(globpat) == 0) { return "(search: that 'glob' could not be read - use *, **, ?, [abc] and {a,b}, as in src/**/*.{ts,tsx})"; }
 
-    _search_walk(root, needle, ic, globpat, 0);
+    if (single == 1) {
+        _search_named = 1;
+        if (needle != 0) { _search_scan_file(root); }
+        else { _search_hits = 1; _search_apc(root); _search_apc("\n"); }
+    } else {
+        var pats = 0;
+        if (_search_ign == 1) { pats = _search_ign_root(root); }
+        if (load8(root) != 0) { _search_rootn = strlen(root) + 1; }
+        var content = 0;
+        if (needle != 0) { content = 1; }
+        _search_walk(root, pats, content, 0);
+    }
     _project_last_ok = 1;                                    # the walk ran: nothing found is still an answer
 
     if (_search_hits == 0) {
-        store8(_search_out + _search_off, 0);
+        _search_off = 0;
         if (_search_truncated == 1) {
             # A model read "within the search limits" as "not in the project", on a 100k-file tree where the match sat past the walk.
             _search_apc("(search: no matches in the "); _search_apint(_search_files_seen);
-            _search_apc(" files read before a limit stopped the walk, so the rest of the tree was NOT searched - narrow it with 'path' or 'glob')");
-            store8(_search_out + _search_off, 0);
-            return _search_out;
-        }
-        if (_search_unread > 0) {
-            _search_apc("(search: no matches, but ");
-            _search_apunread();
-            _search_apc(")");
-            store8(_search_out + _search_off, 0);
-            return _search_out;
-        }
-        return "(search: no matches)";
+            _search_apc(" files read before a limit stopped the walk, so the rest of the tree was NOT searched - narrow it with 'path' or 'glob'");
+        } elif ((_search_gprog != 0) && (_search_named == 0) && (needle != 0)) {
+            _search_apc("(search: no matches - no file matches that 'glob', so nothing was read");
+        } else { _search_apc("(search: no matches"); }
+        _search_apnotes();
+        _search_apc(")");
+        store8(_search_out + _search_off, 0);
+        return _search_out;
     }
     # A trailing summary, not a leading one: the model reads the hits first, and a count it can trust
     # matters most when a bound bit. Truncation is always stated — a search that silently returns less
@@ -368,6 +827,12 @@ fn search_tool(args_cstr) {
     # reading that learns the tool is broken and stops trusting the count. Now: the noun carries its
     # own plural, and the scanned clause is omitted entirely when nothing was opened (a name search
     # matches on the directory walk, so there is no scan count to report).
+    if (_search_off > SEARCH_OUT_ROOM) {                                  # 0.57.0: the summary has its own room. A full buffer used to lose it
+        _search_off = SEARCH_OUT_ROOM;
+        while ((_search_off > 0) && ((load8(_search_out + _search_off) & 0xC0) == 0x80)) { _search_off = _search_off - 1; }
+        _search_truncated = 1;
+        _search_apc("…");
+    }
     _search_apc("\n(");
     _search_apint(_search_hits);
     if (needle == 0) { _search_apc(" file"); if (_search_hits != 1) { _search_apc("s"); } }
@@ -378,7 +843,7 @@ fn search_tool(args_cstr) {
         _search_apc(" scanned");
     }
     if (_search_truncated == 1) { _search_apc("; LIMIT REACHED - results are incomplete, narrow with 'path' or 'glob'"); }
-    if (_search_unread > 0) { _search_apc("; "); _search_apunread(); }
+    _search_apnotes();
     _search_apc(")\n");
     store8(_search_out + _search_off, 0);
     return _search_out;

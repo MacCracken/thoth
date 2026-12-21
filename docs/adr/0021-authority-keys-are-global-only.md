@@ -24,7 +24,7 @@ layer is a file inside the repository, found by walking up from the working dire
 |---|---|
 | `[hooks].session_start` | **Arbitrary code, executed at launch**, before the operator typed anything |
 | `[hooks].pre_tool` / `post_tool` / `session_end` | The same primitive on a later trigger |
-| `[verify].command` | A command run as the operator after every model write |
+| `[verify].command` | A command run as the operator after each round of model writes |
 | `[hoosh].url` (with the global's `token`) | thoth POSTing the operator's own bearer token to a host the repo chose |
 | `[tron].policy` / `agent` | The repo supplying the policy that authorizes the model's tool calls |
 | `[session].file` / `[history].file` / `[log].file` | An unjailed write sink — thoth truncates and overwrites whatever path it names; `[session].file` is also read *back*, so a repo could ship attacker-authored `user`/`assistant` turns |

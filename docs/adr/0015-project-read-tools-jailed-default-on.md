@@ -87,6 +87,17 @@ property: *the model can only read where the human pointed it.*
   normalization ambiguity), rejecting `/` (would negate the jail), and keeping grants human-only (a
   model-invokable "grant myself a root" tool would reopen the exfil vector the jail closes).
 
+## 0.57.0 update — parts of files, patterns and ignore rules
+
+The jail is unchanged: `read_file` and `search` still check every path as above.
+
+- **`read_file` returns whole lines and says when they are not the file.** `offset` and `limit` count lines, because that is what `search` and a compiler report. `start_line` and `end_line`, which other harnesses use,
+  mean the same: ignored, they would answer with the top of the file as if it were the lines asked for.
+- **A search pattern is a regular expression *and* its own text.** The question that had kept `search` literal was which dialect a model would write. Matching both means a pattern that is code still finds itself.
+  A construct the stdlib engine lacks is never approximated: `\1` compiles there as the digit 1, so the pattern is read as plain text and the result says so.
+- **`.gitignore` is a default, not a boundary.** It keeps build output out of the answer. A path the model names, or `include_ignored`, goes past it, and an empty result says that paths were left out. The rules are sit's.
+  An ignore file that is a link, a FIFO or over 1 MB is not read, because a cloned repository ships it.
+
 ## Alternatives considered
 
 - **Opt-in like the `shell` tool** — rejected as the default: it leaves the agent blind out of the box,

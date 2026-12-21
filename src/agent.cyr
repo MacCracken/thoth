@@ -168,12 +168,12 @@ fn _agent_add_assistant(raw_tcs) {
 # _agent_verify_append: run the configured verification and fold its summary onto a write tool's result
 # (0.41.0, T2-5). Returns the ORIGINAL result unchanged when verification is not configured.
 #
-# ⚠ ONE VERIFICATION PER WRITE, and one buffer, so the result must be copied out before the next write
-# reuses it. The concatenation lands in _agent_verify_buf rather than mutating the tool's own result
-# buffer, which the caller may still hold.
+# ⚠ ONE VERIFICATION PER ROUND (0.57.0), on the result of its last write. It ran after every one, so a change over five files built the project five
+# times, four of them half done, and each failure came back as something to fix. One buffer: the concatenation lands in _agent_verify_buf rather than
+# mutating the tool's own result buffer, which the caller may still hold.
 var AGENT_VERIFY_CAP = 24576;
 var _agent_verify_buf = 0;
-fn _agent_verify_append(res) {
+fn _agent_verify_append(res, writes) {
     # 0.43.0 (T2-1, ADR-0018 D8): a child does NOT run the verification loop. Two reasons, both real:
     # every child write would trigger a full project build, N x M times per turn; and _verify_last_ok /
     # _verify_runs are single globals whose child values would overwrite what /state reports about the
@@ -188,9 +188,35 @@ fn _agent_verify_append(res) {
     var off = 0;
     if (res != 0) { off = _append_cstr_cap(_agent_verify_buf, off, cap, res); }
     off = _append_cstr_cap(_agent_verify_buf, off, cap, v);
+    if (writes > 1) {
+        off = _append_cstr_cap(_agent_verify_buf, off, cap, "\n(run once, after the ");
+        off = _append_int_cap(_agent_verify_buf, off, cap, writes);
+        off = _append_cstr_cap(_agent_verify_buf, off, cap, " changes of this round)");
+    }
     if (off > (cap - 1)) { off = cap - 1; }
     store8(_agent_verify_buf + off, 0);
     return _agent_verify_buf;
+}
+# _agent_is_write: 1 for the tools whose success [verify] follows.
+fn _agent_is_write(nm) {
+    if (nm == 0) { return 0; }
+    if ((streq(nm, "edit") == 1) || (streq(nm, "create_file") == 1)) { return 1; }
+    return 0;
+}
+# _agent_writes_after: 1 when a later call of the round is a write too, whatever comes of it.
+fn _agent_writes_after(tcs, nc, ci) {
+    var i = ci + 1;
+    while (i < nc) { if (_agent_is_write(agent_tc_name(tcs, i)) == 1) { return 1; } i = i + 1; }
+    return 0;
+}
+# _agent_verify_part: where the verification starts in a result that carries one.
+fn _agent_verify_part(res) {
+    var i = 0;
+    while (load8(res + i) != 0) {
+        if (load8(res + i) == 91) { if (cstr_starts_with(res + i, "[verification] ") == 1) { return res + i; } }
+        i = i + 1;
+    }
+    return res;
 }
 
 # Append a tool-result message for a given tool_call id.
@@ -453,7 +479,7 @@ fn _agent_tools_fits(tl, need) {
     if ((tl + need) < (AGENT_TOOLS_CAP - 2)) { return 1; }
     return 0;
 }
-var AGENT_TOOL_ELEM_RESERVE = 4096;   # generous: the largest literal below is ~2.5 KB
+var AGENT_TOOL_ELEM_RESERVE = 6144;   # generous: the largest of the add_* helpers below writes ~4.4 KB (0.57.0, held by a test)
 
 # agent_tools_add_memory: append the thoth-native memory_write tool to the daimon
 # tools array in dst (0.12.2). tl == the current array length ("[...]" or 0 for an
@@ -509,13 +535,13 @@ fn agent_tools_add_project(dst, tl) {
     var off = tl;
     if (tl == 0) { off = _append_cstr_cap(dst, off, cap, "["); }
     else { off = tl - 1; off = _append_cstr_cap(dst, off, cap, ","); }   # back over the trailing "]"
-    off = _append_cstr_cap(dst, off, cap, "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a text file and return its contents. Give a path relative to THIS project's root, or an absolute path inside a directory the user has granted read access to. Reads outside those (and any '..') are refused. Use to inspect the code you are working in.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"path relative to the project root, or an absolute path under a user-granted root\"}},\"required\":[\"path\"]}}}");
+    off = _append_cstr_cap(dst, off, cap, "{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a text file and return its contents, at most 64 KB a call. Give a path relative to THIS project's root, or an absolute path inside a directory the user has granted read access to. Reads outside those (and any '..') are refused. For a long file, or a part of one, give 'offset' (the first line, counted from 1) and 'limit' (how many lines). A result that is not the whole file ends by saying which lines it is and where to read on. 'search' gives you line numbers to start from.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"path relative to the project root, or an absolute path under a user-granted root\"},\"offset\":{\"type\":\"integer\",\"description\":\"the first line to read, from 1 (optional; defaults to 1)\"},\"limit\":{\"type\":\"integer\",\"description\":\"how many lines to read (optional; defaults to as many as fit)\"}},\"required\":[\"path\"]}}}");
     off = _append_cstr_cap(dst, off, cap, ",");
     off = _append_cstr_cap(dst, off, cap, "{\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"description\":\"List a directory (files, and subdirectories suffixed with '/'). Give a path relative to THIS project's root (defaults to the root), or an absolute path inside a user-granted root. Use to explore the code structure.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"path relative to the project root, or an absolute path under a user-granted root (optional; defaults to the root)\"}}}}}");
     off = _append_cstr_cap(dst, off, cap, ",");
     # 0.40.0 (T1-1): SEARCH. The description leads with when to reach for it, because the failure this
     # closes is a model that never thinks to look — it walked list_dir one level at a time instead.
-    off = _append_cstr_cap(dst, off, cap, "{\"type\":\"function\",\"function\":{\"name\":\"search\",\"description\":\"Search THIS project. Use this FIRST to locate code - it is far cheaper than listing directories one at a time. Give 'pattern' to find a LITERAL substring inside files (returns 'path:line: text' for each match); give 'glob' to find files whose NAME matches a pattern like '*.cyr' or 'test_*'; give both to search only inside matching files. Matching is literal text, NOT a regular expression. Results are capped and say so when a limit is reached.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"literal text to find inside files (not a regex)\"},\"glob\":{\"type\":\"string\",\"description\":\"filename pattern, '*' and '?' only, e.g. '*.cyr'\"},\"path\":{\"type\":\"string\",\"description\":\"subdirectory to search under, relative to the project root (optional; defaults to the whole project)\"},\"ignore_case\":{\"type\":\"boolean\",\"description\":\"match 'pattern' case-insensitively (ASCII only)\"}}}}}");
+    off = _append_cstr_cap(dst, off, cap, "{\"type\":\"function\",\"function\":{\"name\":\"search\",\"description\":\"Search THIS project. Use this FIRST to locate code - it is far cheaper than listing directories one at a time. Give 'pattern' to find lines inside files (returns 'path:line: text' for each match): a regular expression matched against one line at a time, and a line that holds the pattern's own text matches too, so code can be pasted as it is. Give 'glob' to find files by name or path. Give both to search only inside matching files. What .gitignore leaves out is skipped, and so are build and dependency directories. Results are capped and say so when a limit is reached.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"a regular expression, or plain text, to find inside files. No lookaround or backreferences\"},\"glob\":{\"type\":\"string\",\"description\":\"a file name pattern like '*.cyr' or '*.{ts,tsx}', or a path pattern like 'src/**/*.ts'\"},\"path\":{\"type\":\"string\",\"description\":\"a directory to search under, or one file, relative to the project root (optional; defaults to the whole project)\"},\"ignore_case\":{\"type\":\"boolean\",\"description\":\"match 'pattern' case-insensitively (ASCII only)\"},\"include_ignored\":{\"type\":\"boolean\",\"description\":\"also search what .gitignore leaves out, and build and dependency directories\"}}}}}");
     off = _append_cstr_cap(dst, off, cap, "]");
     store8(dst + off, 0);
     return off;
@@ -572,9 +598,9 @@ fn agent_tools_add_edit(dst, tl) {
     var off = tl;
     if (tl == 0) { off = _append_cstr_cap(dst, off, cap, "["); }
     else { off = tl - 1; off = _append_cstr_cap(dst, off, cap, ","); }   # back over the trailing "]"
-    off = _append_cstr_cap(dst, off, cap, "{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"description\":\"Edit an EXISTING text file in THIS project by replacing an exact snippet. Give 'path' relative to the project root (absolute paths, '~' and '..' are refused; writes stay inside the project). 'old_string' must appear EXACTLY ONCE in the file - include enough surrounding lines to make it unique, or the edit is refused. 'new_string' replaces it (use an empty string to delete). Preserve exact indentation/whitespace. This applies the change to disk.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"path relative to the project root\"},\"old_string\":{\"type\":\"string\",\"description\":\"the exact text to replace; must be unique in the file\"},\"new_string\":{\"type\":\"string\",\"description\":\"the replacement text (empty to delete the old text)\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}}");
+    off = _append_cstr_cap(dst, off, cap, "{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"description\":\"Edit an EXISTING text file in THIS project by replacing an exact snippet. Give 'path' relative to the project root (absolute paths, '~' and '..' are refused; writes stay inside the project). 'old_string' must appear EXACTLY ONCE in the file - include enough surrounding lines to make it unique, or the edit is refused - unless 'replace_all' is true, which changes every occurrence (a rename). 'new_string' replaces it (use an empty string to delete). Preserve exact indentation/whitespace. This applies the change to disk. Several edits can go in one round.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"path relative to the project root\"},\"old_string\":{\"type\":\"string\",\"description\":\"the exact text to replace; must be unique in the file unless replace_all is true\"},\"new_string\":{\"type\":\"string\",\"description\":\"the replacement text (empty to delete the old text)\"},\"replace_all\":{\"type\":\"boolean\",\"description\":\"replace every occurrence of old_string (optional; defaults to false)\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}}}");
     off = _append_cstr_cap(dst, off, cap, ",");
-    off = _append_cstr_cap(dst, off, cap, "{\"type\":\"function\",\"function\":{\"name\":\"create_file\",\"description\":\"Create a NEW text file in THIS project with the given content. Give 'path' relative to the project root (absolute paths, '~' and '..' are refused). REFUSES if the file already exists - use edit to modify an existing file. Writes the content verbatim to disk.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"path relative to the project root; must not already exist\"},\"content\":{\"type\":\"string\",\"description\":\"the full text content of the new file\"}},\"required\":[\"path\",\"content\"]}}}");
+    off = _append_cstr_cap(dst, off, cap, "{\"type\":\"function\",\"function\":{\"name\":\"create_file\",\"description\":\"Create a NEW text file in THIS project with the given content. Give 'path' relative to the project root (absolute paths, '~' and '..' are refused); directories it needs are made. REFUSES if the file already exists - use edit to modify an existing file. Writes the content verbatim to disk.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"path relative to the project root; must not already exist\"},\"content\":{\"type\":\"string\",\"description\":\"the full text content of the new file\"}},\"required\":[\"path\",\"content\"]}}}");
     off = _append_cstr_cap(dst, off, cap, "]");
     store8(dst + off, 0);
     return off;
@@ -1692,6 +1718,8 @@ fn _agent_emit_args(ar) {
     return 0;
 }
 fn _agent_run_calls_serial(tcs, nc) {
+    var writes = 0;                              # writes that landed since the last [verify] (0.57.0)
+    var mark = ckpt_taken();
     var ci = 0;
     while (ci < nc) {
         if (intr_check() == 1) { return 0; }    # 0.34.1: Esc between tool calls -> stop this round's remaining calls (armed by agent_turn during the tool phase)
@@ -1803,7 +1831,7 @@ fn _agent_run_calls_serial(tcs, nc) {
                 rl_ok = edit_last_ok();
                 if (edit_last_ok() == 1) {                            # 0.31.1: record the edit's diff for the feed card
                     editlog_record(session_turns(), roundlog_cur_round(), ci, edit_last_path(), edit_last_old(), edit_last_old_len(), edit_last_new(), edit_last_new_len());
-                    res = _agent_verify_append(res);                   # 0.41.0 (T2-5): run the project's check, fold it in
+                    writes = writes + 1;
                 }
             } else {
                 res = "(edit tool is not enabled in this session)";
@@ -1820,7 +1848,7 @@ fn _agent_run_calls_serial(tcs, nc) {
                 rl_ok = edit_last_ok();
                 if (edit_last_ok() == 1) {
                     editlog_record(session_turns(), roundlog_cur_round(), ci, edit_last_path(), edit_last_old(), edit_last_old_len(), edit_last_new(), edit_last_new_len());
-                    res = _agent_verify_append(res);                   # 0.41.0 (T2-5): same loop for a new file
+                    writes = writes + 1;
                 }
             } else {
                 res = "(create_file tool is not enabled in this session)";
@@ -1897,6 +1925,18 @@ fn _agent_run_calls_serial(tcs, nc) {
         } else {
             res = "denied by authorization policy";
         }
+        # 0.41.0 (T2-5): run the project's check and fold it in. 0.57.0: at the round's last write, whatever came of that one, for all of them.
+        var checked = 0;
+        if ((writes > 0) && (_agent_writes_after(tcs, nc, ci) == 0)) {
+            var plain = res;
+            res = _agent_verify_append(res, writes);
+            if (res != plain) {
+                checked = 1;
+                res = _agent_redact_shown(res);
+                emit_clean_text(_agent_verify_part(res)); oprintln("");
+            }
+            writes = 0;
+        }
         var ms = clock_now_ms() - t0;           # 0.19.1: invoke wall-time
         spin_label_clear();
         var bytes = 0; if (res != 0) { bytes = strlen(res); }   # 0.19.1: result byte count
@@ -1904,6 +1944,7 @@ fn _agent_run_calls_serial(tcs, nc) {
         events_tool_result(session_turns(), nm, rl_ok, bytes);  # 0.42.0 (T3)
         if (nm != 0) { hooks_post_tool(nm, gp); }                # 0.41.0 (T2-4): after the work; cannot block
         if ((nm != 0) && (rl_ok == 1)) { if ((streq(nm, "edit") == 1) || (streq(nm, "create_file") == 1)) { ckpt_settled(); } }   # 0.56.2
+        if (checked == 1) { ckpt_settle_since(mark); }
         _agent_call_telem(rl_kind, rl_ok, ms, bytes);           # 0.19.1: faint telemetry sub-line
         log_tool(nm, ar, roundlog_kind_str(rl_kind), rl_ok, ms, bytes);   # 0.44.2: session log
         roundlog_add_call(nm, rl_kind, rl_ok, ms, bytes, ar);   # 0.30.17: + the raw args for the card/audit summary

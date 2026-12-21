@@ -238,7 +238,7 @@ python3 -I scripts/live/real-providers.py --thoth "$PWD/build/thoth" --hoosh ../
 ```
 
 It costs a few cents. `--only loop,edit` picks scenarios, and models can be named after the options. `theirs` marks a refusal that is the provider's own business, such as an account with no credit. Keys go from `AGNOS_KEY_FILE`
-to hoosh's environment and nowhere else. Run it when hoosh moves, a provider adds a model, or a request's shape changes, and A/B a surprise against the last release's binary.
+to hoosh's environment and nowhere else. Run it when hoosh moves, a provider adds a model, or a request's shape or a tool's description changes, and A/B a surprise against the last release's binary.
 
 ## The ring-3 smoke
 

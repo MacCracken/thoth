@@ -30,7 +30,7 @@
 #    unprotected — see ckpt_capture's contract.
 
 var CKPT_MAX = 64;                # checkpoints retained per session
-var CKPT_FILE_CAP = 262144;       # matches EDIT_BUF_CAP: anything edit can write, this can snapshot
+var CKPT_FILE_CAP = 4194304;      # matches EDIT_FILE_MAX: anything edit can write, this can snapshot
 var CKPT_PATH_CAP = 512;
 
 var _ckpt_n = 0;                  # entries recorded this session
@@ -43,7 +43,10 @@ var _ckpt_state = 0;              # CKPT_MAX bytes — CKPT_OPEN / CKPT_WROTE / 
 var CKPT_OPEN = 0;                # captured, and the write has not been reported: nothing is known of what is there now
 var CKPT_WROTE = 1;
 var CKPT_HELD = 2;                # a rewind left it alone because the file is not what thoth wrote
-var _ckpt_buf = 0;                # CKPT_FILE_CAP read/write scratch
+var _ckpt_buf = 0;                # read/write scratch, _ckpt_buf_cap bytes: as big as the largest file met so far (_ckpt_load)
+var _ckpt_buf_cap = 0;
+var _ckpt_made = 0;               # CKPT_MAX * 8 — for a new file whose directories thoth made, how many bytes of its path were there before; else -1 (0.57.0)
+var _ckpt_made_next = 0 - 1;
 var _ckpt_pathbuf = 0;            # scratch for building `.thoth/checkpoints/NNNN.snap`
 var _ckpt_ready = 0;              # 1 once the directory exists (or we know it cannot)
 
@@ -63,15 +66,32 @@ fn _ckpt_bufs() {
     if (_ckpt_turn == 0) { _ckpt_turn = alloc(CKPT_MAX * 8); }
     if (_ckpt_after == 0) { _ckpt_after = alloc(CKPT_MAX * 32); }
     if (_ckpt_state == 0) { _ckpt_state = alloc(CKPT_MAX); }
-    if ((_ckpt_after == 0) || (_ckpt_state == 0)) { return 0; }
-    if (_ckpt_buf == 0) { _ckpt_buf = alloc(CKPT_FILE_CAP + 1); }
+    if (_ckpt_made == 0) { _ckpt_made = alloc(CKPT_MAX * 8); }
+    if ((_ckpt_after == 0) || (_ckpt_state == 0) || (_ckpt_made == 0)) { return 0; }
     if (_ckpt_pathbuf == 0) { _ckpt_pathbuf = alloc(CKPT_PATH_CAP); }
     if (_ckpt_paths == 0) { return 0; }
     if (_ckpt_snap == 0) { return 0; }
     if (_ckpt_turn == 0) { return 0; }
-    if (_ckpt_buf == 0) { return 0; }
     if (_ckpt_pathbuf == 0) { return 0; }
     return 1;
+}
+
+# _ckpt_load (0.57.0): the file at `p` whole into _ckpt_buf, which grows to hold it. Its length, or -1: it is not there, it cannot be read, or it is past
+# CKPT_FILE_CAP. The buffer was one size for every file, and an edit of anything over 256 KB was refused for it.
+fn _ckpt_load(p) {
+    var want = file_bytes(p);
+    if ((want < 0) || (want >= CKPT_FILE_CAP)) { return 0 - 1; }
+    if ((_ckpt_buf == 0) || (want >= _ckpt_buf_cap)) {
+        var cap = 262144;
+        while (cap <= want) { cap = cap * 2; }
+        var b = alloc(cap + 1);
+        if (b == 0) { return 0 - 1; }
+        _ckpt_buf = b;
+        _ckpt_buf_cap = cap;
+    }
+    var n = file_read_all(p, _ckpt_buf, _ckpt_buf_cap);
+    if (n >= _ckpt_buf_cap) { return 0 - 1; }             # it grew meanwhile: what was read may be a part of it
+    return n;
 }
 
 # _ckpt_dir_ensure: make `.thoth/checkpoints/` if it is not there. 1 on success.
@@ -121,15 +141,16 @@ fn ckpt_capture_new(path, turn) {
     return r;
 }
 fn ckpt_capture(path, turn) {
+    var made = _ckpt_made_next;
+    _ckpt_made_next = 0 - 1;
     if (path == 0) { return 0; }
     if (_ckpt_bufs() == 0) { return 0; }
     if (strlen(path) >= CKPT_PATH_CAP) { return 0; }
     if (_ckpt_dir_ensure() == 0) { return 0; }
     var seq = 0 - 1;
     if ((_ckpt_is_new == 0) && (file_exists(fs_path(path)) == 1)) {
-        var n = file_read_all(fs_path(path), _ckpt_buf, CKPT_FILE_CAP);
-        if (n < 0) { return 0; }
-        if (n >= CKPT_FILE_CAP) { return 0; }        # too large to snapshot -> refuse the write, do not risk it
+        var n = _ckpt_load(fs_path(path));
+        if (n < 0) { return 0; }                     # unreadable, or too large to snapshot -> refuse the write, do not risk it
         _ckpt_seq = _ckpt_seq + 1;
         seq = _ckpt_seq;
         if (file_write_atomic(fs_path(_ckpt_snap_path(seq)), _ckpt_buf, n) != 0) { return 0; }
@@ -144,6 +165,7 @@ fn ckpt_capture(path, turn) {
             while (k < CKPT_PATH_CAP) { store8(dp + k, load8(sp + k)); k = k + 1; }
             store64(_ckpt_snap + (s - 1) * 8, load64(_ckpt_snap + s * 8));
             store64(_ckpt_turn + (s - 1) * 8, load64(_ckpt_turn + s * 8));
+            store64(_ckpt_made + (s - 1) * 8, load64(_ckpt_made + s * 8));
             memcpy(_ckpt_after + (s - 1) * 32, _ckpt_after + s * 32, 32);
             store8(_ckpt_state + (s - 1), load8(_ckpt_state + s));
             s = s + 1;
@@ -157,9 +179,17 @@ fn ckpt_capture(path, turn) {
     store64(_ckpt_snap + _ckpt_n * 8, seq);
     store64(_ckpt_turn + _ckpt_n * 8, turn);
     store8(_ckpt_state + _ckpt_n, CKPT_OPEN);
+    store64(_ckpt_made + _ckpt_n * 8, made);
     _ckpt_n = _ckpt_n + 1;
+    _ckpt_taken = _ckpt_taken + 1;
     return 1;
 }
+# ckpt_made_dirs (0.57.0): the next checkpoint is of a new file, and thoth made the directories of its path past the first `there` bytes. Undoing the file takes
+# them away again, as far as they are empty.
+fn ckpt_made_dirs(there) { _ckpt_made_next = there; return 0; }
+# ckpt_taken: how many checkpoints there have ever been: a mark for ckpt_settle_since.
+var _ckpt_taken = 0;
+fn ckpt_taken() { return _ckpt_taken; }
 # ckpt_wrote (0.56.2): the write the newest checkpoint was taken for landed, and these are its bytes. A rewind undoes THAT, and a file
 # holding anything else has had work done on it since.
 fn ckpt_wrote(data, len) {
@@ -170,21 +200,42 @@ fn ckpt_wrote(data, len) {
 }
 # ckpt_settled: the operator's own post_tool hook or [verify] ran on that write. What they made of the file, a formatter's changes most of
 # all, is part of the write: without this every rewind of a formatted file would be refused.
-fn ckpt_settled() {
-    if ((_ckpt_n == 0) || (load8(_ckpt_state + (_ckpt_n - 1)) != CKPT_WROTE)) { return 0; }
-    var p = fs_path(_ckpt_paths + (_ckpt_n - 1) * CKPT_PATH_CAP);
+fn ckpt_settled() { return _ckpt_settle(_ckpt_n - 1); }
+fn _ckpt_settle(i) {
+    if ((i < 0) || (i >= _ckpt_n)) { return 0; }
+    if (load8(_ckpt_state + i) != CKPT_WROTE) { return 0; }
+    var p = fs_path(_ckpt_paths + i * CKPT_PATH_CAP);
     if ((file_exists_noblock(p) == 0) || (file_is_regular(p) == 0)) { return 0; }
-    var n = file_read_all(p, _ckpt_buf, CKPT_FILE_CAP);
-    if ((n < 0) || (n >= CKPT_FILE_CAP)) { return 0; }
-    return ckpt_wrote(_ckpt_buf, n);
+    var n = _ckpt_load(p);
+    if (n < 0) { return 0; }
+    sha256(_ckpt_buf, n, _ckpt_after + i * 32);
+    return 1;
+}
+# ckpt_settle_since (0.57.0): the same for every write since `mark` (a ckpt_taken): [verify] runs once for a round's writes, so what it made of the files is
+# part of all of them. The newest checkpoint of a file is the one that says what is there now. An older one says what the newest one's snapshot holds.
+fn ckpt_settle_since(mark) {
+    var i = _ckpt_n - 1;
+    var ord = _ckpt_taken;                                   # the ordinal of entry i, from 1
+    while ((i >= 0) && (ord > mark)) {
+        var newest = 1;
+        var k = i + 1;
+        while (k < _ckpt_n) {
+            if (streq(_ckpt_paths + k * CKPT_PATH_CAP, _ckpt_paths + i * CKPT_PATH_CAP) == 1) { newest = 0; }
+            k = k + 1;
+        }
+        if (newest == 1) { _ckpt_settle(i); }
+        i = i - 1;
+        ord = ord - 1;
+    }
+    return 0;
 }
 # _ckpt_untouched: 1 when entry `i`'s file is byte for byte what thoth left there.
 fn _ckpt_untouched(i) {
     if (load8(_ckpt_state + i) == CKPT_OPEN) { return 0; }
     var p = fs_path(_ckpt_paths + i * CKPT_PATH_CAP);
     if ((file_exists_noblock(p) == 0) || (file_is_regular(p) == 0)) { return 0; }
-    var n = file_read_all(p, _ckpt_buf, CKPT_FILE_CAP);
-    if ((n < 0) || (n >= CKPT_FILE_CAP)) { return 0; }
+    var n = _ckpt_load(p);
+    if (n < 0) { return 0; }
     var d[32];
     sha256(_ckpt_buf, n, &d);
     return memeq(&d, _ckpt_after + i * 32, 32);
@@ -196,6 +247,7 @@ fn _ckpt_drop(i) {
         memcpy(_ckpt_paths + (s - 1) * CKPT_PATH_CAP, _ckpt_paths + s * CKPT_PATH_CAP, CKPT_PATH_CAP);
         store64(_ckpt_snap + (s - 1) * 8, load64(_ckpt_snap + s * 8));
         store64(_ckpt_turn + (s - 1) * 8, load64(_ckpt_turn + s * 8));
+        store64(_ckpt_made + (s - 1) * 8, load64(_ckpt_made + s * 8));
         memcpy(_ckpt_after + (s - 1) * 32, _ckpt_after + s * 32, 32);
         store8(_ckpt_state + (s - 1), load8(_ckpt_state + s));
         s = s + 1;
@@ -212,6 +264,24 @@ fn _ckpt_drop(i) {
 # what thoth left there is refused and named, and its snapshot stays where the message points. An entry that is undone leaves the
 # index, so `/rewind last` again goes one turn further back; it used to undo the same turn every time.
 var CKPT_CHANGED = 0 - 1;
+# _ckpt_unmake: remove the directories thoth made for the file at `path`, deepest first. rmdir takes an empty one only, so anything put there since stays, and
+# the walk ends.
+fn _ckpt_unmake(path, there) {
+    if (there < 0) { return 0; }
+    var b[512];
+    var n = strlen(path);
+    if (n >= 512) { return 0; }
+    memcpy(&b, path, n + 1);
+    var i = n - 1;
+    while (i > there) {
+        if (load8(&b + i) == 47) {
+            store8(&b + i, 0);
+            if (xrmdir(fs_path(&b)) != 0) { return 0; }
+        }
+        i = i - 1;
+    }
+    return 0;
+}
 fn ckpt_restore_one(i) {
     if (i < 0) { return 0; }
     if (i >= _ckpt_n) { return 0; }
@@ -226,10 +296,11 @@ fn ckpt_restore_one(i) {
     if (_ckpt_untouched(i) == 0) { store8(_ckpt_state + i, CKPT_HELD); return CKPT_CHANGED; }
     if (seq < 0) {
         if (xunlink(fs_path(path)) != 0) { return 0; }   # it did not exist before; undo = remove it
+        _ckpt_unmake(path, load64(_ckpt_made + i * 8));
         _ckpt_drop(i);
         return 1;
     }
-    var n = file_read_all(fs_path(_ckpt_snap_path(seq)), _ckpt_buf, CKPT_FILE_CAP);
+    var n = _ckpt_load(fs_path(_ckpt_snap_path(seq)));
     if (n < 0) { return 0; }
     if (file_write_atomic(fs_path(path), _ckpt_buf, n) != 0) { return 0; }
     _ckpt_drop(i);

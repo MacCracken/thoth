@@ -33,6 +33,8 @@
 # the same footing as one inside the project.
 
 var PROJECT_READ_CAP = 65536;    # max file bytes returned to the model (bounded, like the shell cap)
+var PROJECT_READ_ROOM = 384;     # 0.57.0: of which a partial read keeps this much for the line that says so
+var PROJECT_SCAN_CAP = 268435456;   # and how far a file is read to count its lines
 var PROJECT_LIST_CAP = 16384;    # max list_dir output bytes
 var _project_read_buf = 0;
 var _project_out_buf = 0;
@@ -937,9 +939,118 @@ fn _proj_apc(off, s) {
 var _project_last_ok = 0;
 fn project_last_ok() { return _project_last_ok; }
 
-# read_file_tool: the agentic-loop tool (0.23.0). Extracts "path" from {"path":"..."}, jail-checks it,
-# and returns the file's contents (bounded to PROJECT_READ_CAP) as a plain string for the model — or an
-# honest error/refusal string. Rides /read's substrate (file_exists + file_read_all). No t-ron gate: the
+# --- read_file's window (0.57.0) ---
+#
+# The tool returned the first 64 KB of a file and nothing could reach the rest, so the model could not read most of a file like thoth's own
+# agent.cyr. A call names its first line and how many it wants. The answer is whole lines, at most 64 KB of them, and unless it is the whole file it
+# ends by saying which lines these are, of how many, and where to go on. The file is read through in one pass, a chunk at a time, so its size costs
+# time and not memory.
+var _prw_len = 0;                # bytes in _project_read_buf
+var _prw_last = 0;               # the last line in it
+var _prw_total = 0;              # lines in the file
+var _prw_all = 0;                # 1: the file ended before the count did, so _prw_total is exact
+var _prw_whole = 0;              # 1: this is the whole file, as it is
+var _prw_cut = 0;                # 1: a line longer than the window, so only its head is here
+var _prw_nul = 0;                # NULs shown as `?`
+var _prw_bin = 0;
+var _project_chunk = 0;
+fn _project_read_window(fp, from, count) {
+    _prw_len = 0; _prw_last = from - 1; _prw_total = 0; _prw_all = 0; _prw_whole = 0; _prw_cut = 0; _prw_nul = 0; _prw_bin = 0;
+    if (_project_chunk == 0) { _project_chunk = alloc(65536); }
+    if ((_project_chunk == 0) || (_project_read_buf == 0)) { return 0 - 1; }
+    var fd = file_open(fp, O_RDONLY, 0);
+    if (fd < 0) { return 0 - 1; }
+    var until = from + count;                             # the first line not wanted
+    var limit = PROJECT_READ_CAP - PROJECT_READ_ROOM;
+    var line = 1;
+    var n = 0;                                            # bytes taken
+    var full = 0;
+    var kept = 0;                                         # of them, up to the end of the last line that fits beside the note
+    var kept_line = from - 1;
+    var saw = 0;
+    var lastb = 10;
+    var go = 1;
+    while (go == 1) {
+        var got = file_read(fd, _project_chunk, 65536);
+        if (got < 0) { file_close(fd); return 0 - 1; }
+        if (got == 0) { go = 0; _prw_all = 1; }
+        var i = 0;
+        while (i < got) {
+            var b = load8(_project_chunk + i) & 255;
+            if (b == 0) {
+                if ((saw + i) < 8000) { file_close(fd); _prw_bin = 1; return 0; }      # git's test for a file that is not text
+                b = 63;
+                if ((line >= from) && (line < until)) { _prw_nul = 1; }
+            }
+            if ((line >= from) && (line < until) && (full == 0)) {
+                if (n < (PROJECT_READ_CAP - 1)) {
+                    store8(_project_read_buf + n, b);
+                    n = n + 1;
+                    if ((b == 10) && (n <= limit)) { kept = n; kept_line = line; }
+                } else { full = 1; }
+            }
+            if (b == 10) { line = line + 1; }
+            lastb = b;
+            i = i + 1;
+        }
+        saw = saw + got;
+        if ((go == 1) && ((saw >= PROJECT_SCAN_CAP) || (intr_check() == 1))) { go = 0; }
+    }
+    file_close(fd);
+    _prw_total = line;
+    if (lastb == 10) { _prw_total = line - 1; }           # no line begins after the last newline
+    if ((from == 1) && (_prw_all == 1) && (until > _prw_total) && (full == 0) && (_prw_nul == 0)) {
+        _prw_whole = 1;
+        _prw_len = n;
+        _prw_last = _prw_total;
+        return 0;
+    }
+    if (from > _prw_total) { return 0; }
+    if ((full == 0) && (n <= limit)) {
+        _prw_len = n;
+        _prw_last = until - 1;
+        if (_prw_last > _prw_total) { _prw_last = _prw_total; }
+        return 0;
+    }
+    if (kept > 0) { _prw_len = kept; _prw_last = kept_line; return 0; }
+    _prw_cut = 1;                                         # not one whole line fits
+    _prw_last = from;
+    n = limit;
+    while ((n > 0) && ((load8(_project_read_buf + n) & 0xC0) == 0x80)) { n = n - 1; }      # never inside a character
+    _prw_len = n;
+    return 0;
+}
+# _proj_line_arg: a line number under `key`, as a number or as digits in a string. `def` when it is absent, -1 when it is something else.
+fn _proj_line_arg(v, key, def) {
+    var a = bayan_json_v_obj_get_by_cstr(v, key);
+    if (a == 0) { return def; }
+    var t = bayan_json_v_tag(a);
+    if (t == JTAG_NULL) { return def; }
+    var n = 0 - 1;
+    if (t == JTAG_INT) { n = bayan_json_v_int(a); }
+    elif (t == JTAG_STR) {
+        var s = bayan_json_v_str(a);
+        var l = str_len(s);
+        if ((l > 0) && (l < 12)) {
+            n = 0;
+            var i = 0;
+            while (i < l) {
+                var c = load8(str_data(s) + i);
+                if ((c < 48) || (c > 57)) { return 0 - 1; }
+                n = n * 10 + (c - 48);
+                i = i + 1;
+            }
+        }
+    }
+    if (n < 0) { return 0 - 1; }
+    if (n > 1000000000) { n = 1000000000; }
+    return n;
+}
+fn _prw_note(o, s) { return _append_cstr_cap(_project_read_buf, o, PROJECT_READ_CAP, s); }
+fn _prw_noten(o, n) { return _append_int_cap(_project_read_buf, o, PROJECT_READ_CAP, n); }
+
+# read_file_tool: the agentic-loop tool (0.23.0). {"path", "offset"?, "limit"?}: jail-checks the path and returns the file's contents, or the lines asked for,
+# bounded to PROJECT_READ_CAP, as a plain string for the model — or an honest error/refusal string. No t-ron gate: the
 # jail is the safety boundary (read-only, project-confined). Dispatched LOCALLY in src/agent.cyr.
 fn read_file_tool(args_cstr) {
     _project_last_ok = 0;
@@ -958,24 +1069,51 @@ fn read_file_tool(args_cstr) {
     if (is_dir(str_from(fp)) == 1) { return "(read_file: that path is a directory - use list_dir)"; }
     if (file_exists_noblock(fp) == 0) { return "(read_file: no such file)"; }
     if (file_is_regular(fp) == 0) { return "(read_file: that path is not a regular file)"; }
+    # `start_line` and `end_line` are what other harnesses call them, and a model that has met those asks for lines by that name. Ignored, they
+    # would answer with the top of the file as if it were line 3000.
+    var from = _proj_line_arg(v, "offset", 0 - 2);
+    if (from == (0 - 2)) { from = _proj_line_arg(v, "start_line", 1); }
+    var count = _proj_line_arg(v, "limit", 0 - 2);
+    if ((from == (0 - 1)) || (count == (0 - 1))) { return "(read_file: 'offset' is the first line to read, from 1, and 'limit' how many lines: whole numbers)"; }
+    if (from < 1) { from = 1; }
+    if (count == (0 - 2)) {
+        var last = _proj_line_arg(v, "end_line", 0 - 2);
+        if (last >= from) { count = last - from + 1; }
+    }
+    if (count < 1) { count = 1000000000; }
     if (_project_read_buf == 0) { _project_read_buf = alloc(PROJECT_READ_CAP + 1); }
-    var n = file_read_all(fp, _project_read_buf, PROJECT_READ_CAP);
-    if (n < 0) { return "(read_file: could not read the file)"; }
-    store8(_project_read_buf + n, 0);
-    # ⚠ 0.44.3 — SAY WHEN IT IS A PREFIX. A file at or over the cap came back as an unmarked prefix, and
-    # the model was told that WAS the file: it then reasons about a function it cannot see the end of,
-    # reports a symbol as absent when it is on line 3000, or edits against a truncated view. Every other
-    # bound in this tree announces itself when it bites (`search`, `shell`, the working set); this one
-    # did not. Appending the marker is safe — the buffer is allocated at CAP+1 and the marker replaces
-    # the tail of the content, so the note can never itself overflow.
-    if (n >= PROJECT_READ_CAP) {
-        var mk = "\n[... read_file: TRUNCATED — this is only the first ";
-        var mo = PROJECT_READ_CAP - 96;
-        if (mo < 0) { mo = 0; }
-        mo = _append_cstr_cap(_project_read_buf, mo, PROJECT_READ_CAP, mk);
-        mo = _append_int_cap(_project_read_buf, mo, PROJECT_READ_CAP, PROJECT_READ_CAP);
-        mo = _append_cstr_cap(_project_read_buf, mo, PROJECT_READ_CAP, " bytes of a larger file]");
-        store8(_project_read_buf + mo, 0);
+    if (_project_read_window(fp, from, count) < 0) { return "(read_file: could not read the file)"; }
+    if (_prw_bin == 1) { return "(read_file: that is not a text file: it holds NUL bytes. Nothing was read)"; }
+    var o = _prw_len;
+    store8(_project_read_buf + o, 0);
+    # ⚠ 0.44.3 — SAY WHEN IT IS NOT ALL OF IT. A file over the cap came back as an unmarked prefix, and the model was told that WAS the file: it
+    # reported a symbol as absent when it was on line 3000. 0.57.0: which lines these are, and the call that reads on.
+    if (_prw_whole == 0) {
+        if (from > _prw_total) {
+            o = _prw_note(0, "(read_file: the file has ");
+            o = _prw_noten(o, _prw_total);
+            o = _prw_note(o, " lines, so there is nothing at line ");
+            o = _prw_noten(o, from);
+            o = _prw_note(o, ")");
+            store8(_project_read_buf + o, 0);
+            return _project_read_buf;
+        }
+        o = _prw_note(o, "\n[... read_file: ");
+        if (_prw_cut == 1) {
+            o = _prw_note(o, "TRUNCATED: line "); o = _prw_noten(o, from);
+            o = _prw_note(o, " is longer than one call returns, and only its start is above. It is line "); o = _prw_noten(o, from);
+        } else {
+            o = _prw_note(o, "these are lines "); o = _prw_noten(o, from); o = _prw_note(o, " to "); o = _prw_noten(o, _prw_last);
+        }
+        o = _prw_note(o, " of ");
+        if (_prw_all == 0) { o = _prw_note(o, "more than "); }
+        o = _prw_noten(o, _prw_total);
+        if (_prw_last < _prw_total) {
+            o = _prw_note(o, ", so NOT the whole file. Read on with offset "); o = _prw_noten(o, _prw_last + 1);
+        }
+        if (_prw_nul == 1) { o = _prw_note(o, "; NUL bytes are shown as ?"); }
+        o = _prw_note(o, "]");
+        store8(_project_read_buf + o, 0);
     }
     _project_last_ok = 1;
     return _project_read_buf;

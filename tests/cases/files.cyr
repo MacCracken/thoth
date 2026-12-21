@@ -1,0 +1,588 @@
+# tests/cases/files.cyr — read_file, search, edit, create_file and [verify] on real files (0.57.0, gap 12).
+#
+# Everything runs inside a project of its own, build/.thoth_files, entered with fs_enter, so its .gitignore, its .git and its paths are the tests' and not
+# this repository's.
+
+var _fl_root = "build/.thoth_files";
+fn _fl_file(path, text) { return file_write_all(path, text, strlen(text)); }
+fn _fl_read(path) {
+    var n = file_bytes(path);
+    if (n < 0) { return "(absent)"; }
+    var b = alloc(n + 2);
+    n = file_read_all(path, b, n + 1);
+    store8(b + n, 0);
+    return b;
+}
+fn _fl_has(s, needle) { return _ui_contains(s, needle); }
+# _fl_at: where `needle` is in `s`, or -1.
+fn _fl_at(s, needle) {
+    var i = 0;
+    while (load8(s + i) != 0) { if (cstr_starts_with(s + i, needle) == 1) { return i; } i = i + 1; }
+    return 0 - 1;
+}
+# _fl_feed_count: how many lines of the feed hold `needle`, their styling taken off.
+fn _fl_feed_count(needle) {
+    var n = 0;
+    var i = 0;
+    var pl = alloc(FEED_LINE_CAP + 1);
+    while (i < feed_count()) {
+        _t_strip_sgr(pl, feed_line_ptr(i), feed_line_len(i));
+        if (_ui_contains(pl, needle) == 1) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+# _fl_lines: `n` lines, `<k>: <pad>\n`, on the heap; the length goes to _fl_len.
+var _fl_len = 0;
+fn _fl_lines(n, pad) {
+    var pl = strlen(pad);
+    var b = alloc(n * (pl + 24) + 1);
+    var o = 0;
+    var k = 1;
+    while (k <= n) {
+        o = _append_int(b, o, k);
+        o = _append_cstr(b, o, ": ");
+        memcpy(b + o, pad, pl); o = o + pl;
+        store8(b + o, 10); o = o + 1;
+        k = k + 1;
+    }
+    store8(b + o, 0);
+    _fl_len = o;
+    return b;
+}
+fn _fl_enter() {
+    xmkdir(_fl_root, 448);
+    assert_eq(fs_enter(_fl_root), 1, "premise: in the fixture project");
+    _ckpt_ready = 0;
+    ckpt_reset();
+    return 0;
+}
+fn _fl_leave() {
+    assert_eq(fs_enter("../.."), 1, "premise for the rest of the suite: back");
+    assert_eq(file_exists("cyrius.cyml"), 1, "...at the start");
+    _ckpt_ready = 0;
+    ckpt_reset();
+    return 0;
+}
+
+fn test_files_read() {
+    test_group("read_file: a file of any length, a part at a time (project.cyr, 0.57.0)");
+    var small = "one\ntwo\nthree\n";
+    _fl_file("small.txt", small);
+    assert(streq(read_file_tool("{\"path\":\"small.txt\"}"), small) == 1, "a file that fits comes back as it is, with nothing added");
+    assert_eq(project_last_ok(), 1, "...and is a success");
+    _fl_file("empty.txt", "");
+    assert(streq(read_file_tool("{\"path\":\"empty.txt\"}"), "") == 1, "an empty file is empty");
+    _fl_file("noeol.txt", "one\ntwo");
+    assert(streq(read_file_tool("{\"path\":\"noeol.txt\"}"), "one\ntwo") == 1, "a last line with no newline is kept as it is");
+
+    # the whole of a long file, by following what each answer says
+    var big = _fl_lines(5000, "a line of ordinary length, as code has");
+    var bl = _fl_len;
+    file_write_all("big.txt", big, bl);
+    var first = read_file_tool("{\"path\":\"big.txt\"}");
+    assert_eq(memeq(first, big, 60000), 1, "with no offset it starts at the top");
+    assert_eq(_fl_has(first, "these are lines 1 to "), 1, "...says which lines it is");
+    assert_eq(_fl_has(first, " of 5000, so NOT the whole file. Read on with offset "), 1, "...of how many, and where to go on");
+    assert(strlen(first) < PROJECT_READ_CAP, "...inside the cap, the note included");
+    var got = alloc(bl + 70000);
+    var go = 0;
+    var from = 1;
+    var calls = 0;
+    var a = alloc(128);
+    while ((from <= 5000) && (calls < 20)) {
+        var o = _append_cstr(a, 0, "{\"path\":\"big.txt\",\"offset\":");
+        o = _append_int(a, o, from);
+        o = _append_cstr(a, o, "}");
+        store8(a + o, 0);
+        read_file_tool(a);
+        memcpy(got + go, _project_read_buf, _prw_len);
+        go = go + _prw_len;
+        from = _prw_last + 1;
+        calls = calls + 1;
+    }
+    assert_eq(go, bl, "following the offsets gives every byte");
+    assert_eq(memeq(got, big, bl), 1, "...once each, in order");
+    assert(calls < 6, "...in as few calls as its size asks for");
+
+    var mid = read_file_tool("{\"path\":\"big.txt\",\"offset\":3000,\"limit\":2}");
+    assert_eq(cstr_starts_with(mid, "3000: a line of ordinary length, as code has\n3001: a line of ordinary length, as code has\n\n[... read_file: these are lines 3000 to 3001 of 5000, so NOT the whole file. Read on with offset 3002]"), 1, "offset and limit give those lines and no others");
+    var kept = alloc(strlen(mid) + 1);
+    memcpy(kept, mid, strlen(mid) + 1);
+    read_file_tool("{\"path\":\"small.txt\"}");                    # both answers are in the one buffer
+    assert(streq(read_file_tool("{\"path\":\"big.txt\",\"start_line\":3000,\"end_line\":3001}"), kept) == 1, "start_line and end_line, which other harnesses use, mean the same");
+    mid = read_file_tool("{\"path\":\"big.txt\",\"offset\":\"4999\",\"limit\":\"50\"}");
+    assert_eq(cstr_starts_with(mid, "4999: "), 1, "digits in a string are a number");
+    assert_eq(_fl_has(mid, "these are lines 4999 to 5000 of 5000]"), 1, "...and a limit past the end stops at the end, with nowhere to go on to");
+    mid = read_file_tool("{\"path\":\"big.txt\",\"offset\":5001}");
+    assert(streq(mid, "(read_file: the file has 5000 lines, so there is nothing at line 5001)") == 1, "a line past the end is said to be");
+    assert_eq(project_last_ok(), 0, "...and is no success");
+    assert_eq(_fl_has(read_file_tool("{\"path\":\"big.txt\",\"offset\":\"top\"}"), "whole numbers"), 1, "an offset that is no number is refused, not read as the top");
+    assert_eq(_fl_has(read_file_tool("{\"path\":\"big.txt\",\"limit\":-5}"), "whole numbers"), 1, "...nor a negative limit as everything");
+    assert(streq(read_file_tool("{\"path\":\"small.txt\",\"offset\":0,\"limit\":0}"), small) == 1, "zeros are the defaults");
+    assert(streq(read_file_tool("{\"path\":\"small.txt\",\"offset\":null}"), small) == 1, "...and so is null");
+    mid = read_file_tool("{\"path\":\"noeol.txt\",\"offset\":2}");
+    assert_eq(cstr_starts_with(mid, "two\n[... read_file: these are lines 2 to 2 of 2]"), 1, "the last line counts with no newline after it");
+
+    # the edges of the cap
+    var e = alloc(PROJECT_READ_CAP + 8);
+    memset(e, 120, PROJECT_READ_CAP + 4);
+    var k = 99;
+    while (k < PROJECT_READ_CAP) { store8(e + k, 10); k = k + 100; }
+    file_write_all("edge.txt", e, PROJECT_READ_CAP - 1);
+    var er = read_file_tool("{\"path\":\"edge.txt\"}");
+    assert_eq(strlen(er), PROJECT_READ_CAP - 1, "a file one byte under the cap is whole");
+    file_write_all("edge.txt", e, PROJECT_READ_CAP);
+    er = read_file_tool("{\"path\":\"edge.txt\"}");
+    assert_eq(_fl_has(er, "NOT the whole file"), 1, "one at the cap is a part, and says so");
+    assert_eq(load8(er + _prw_len - 1), 10, "...and ends at the end of a line");
+
+    # one line longer than a call returns, in two-byte characters
+    var wide = alloc(200008);
+    store8(wide, 97);
+    k = 0;
+    while (k < 100000) { store8(wide + 1 + k * 2, 0xC3); store8(wide + 2 + k * 2, 0xA9); k = k + 1; }
+    store8(wide + 200001, 10); store8(wide + 200002, 122); store8(wide + 200003, 10);
+    file_write_all("wide.txt", wide, 200004);
+    er = read_file_tool("{\"path\":\"wide.txt\"}");
+    assert_eq(_fl_has(er, "TRUNCATED: line 1 is longer than one call returns"), 1, "a line past the cap is cut, and said to be");
+    assert_eq(_fl_has(er, "Read on with offset 2]"), 1, "...with the next line's number");
+    assert(_prw_len > 60000, "...keeps what fits");
+    assert_eq(load8(er + _prw_len - 1), 0xA9, "...and is not cut inside a character");
+    assert_eq(cstr_starts_with(read_file_tool("{\"path\":\"wide.txt\",\"offset\":2}"), "z\n"), 1, "...which can be read");
+
+    file_write_all("bin.dat", "MZ\x00\x01\x02", 5);
+    assert_eq(_fl_has(read_file_tool("{\"path\":\"bin.dat\"}"), "not a text file"), 1, "a file with a NUL at its start is not text. It came back cut at the NUL, as if whole");
+    memset(e, 120, 9000);
+    store8(e + 8500, 0); store8(e + 8999, 10);
+    file_write_all("stray.txt", e, 9000);
+    er = read_file_tool("{\"path\":\"stray.txt\"}");
+    assert_eq(load8(er + 8500), 63, "a stray one further in is shown");
+    assert_eq(load8(er + 8501), 120, "...with what follows it");
+    assert_eq(_fl_has(er, "NUL bytes are shown as ?"), 1, "...and named");
+    return 0;
+}
+
+fn test_files_search_pattern() {
+    test_group("search: a pattern is a regular expression, and also its own text (search.cyr, 0.57.0)");
+    xmkdir("src", 448);
+    _fl_file("src/a.c", "int main(void) {\n    int arr[10];\n    arr[0] = 1;\n    if (x) return a+b;\n}\nstatic int arr0;\n\nFooBar();\r\n");
+    var r = search_tool("{\"pattern\":\"^(static )?int \\\\w+\"}");
+    assert_eq(_fl_has(r, "src/a.c:1: int main(void) {"), 1, "a regular expression finds its lines");
+    assert_eq(_fl_has(r, "src/a.c:6: static int arr0;"), 1, "...each of them");
+    assert_eq(_fl_has(r, "a.c:2:"), 0, "...and `^` is the start of a line");
+    r = search_tool("{\"pattern\":\"arr[0]\"}");
+    assert_eq(_fl_has(r, "a.c:3:"), 1, "code pasted as it is finds itself, where a regular expression alone would not");
+    assert_eq(_fl_has(r, "a.c:6:"), 1, "...beside what the expression finds");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"if (x)\"}"), "a.c:4:"), 1, "so do parentheses");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"a+b\"}"), "a.c:4:"), 1, "...and a plus");
+    r = search_tool("{\"pattern\":\"main(void\"}");
+    assert_eq(_fl_has(r, "a.c:1:"), 1, "a pattern that is no expression is searched for as text");
+    assert_eq(_fl_has(r, "searched for as plain text"), 1, "...and the result says so");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"int main\"}"), "plain text"), 0, "...only then");
+    r = search_tool("{\"pattern\":\"(a)\\\\1\"}");
+    assert_eq(_fl_has(r, "no matches"), 1, "a backreference is not answered for as the digit 1");
+    assert_eq(_fl_has(r, "plain text"), 1, "...it is named as something this cannot read");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"(?=int)main\"}"), "plain text"), 1, "...as a lookaround is");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"\\\\<arr\\\\>\"}"), "a.c:2:"), 1, "grep's word marks are read as \\b");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"\\\\Aint\\\\b\"}"), "a.c:1:"), 1, "...and \\A as ^");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"FooBar\\\\(\\\\);$\"}"), "a.c:8:"), 1, "`$` is the end of a line that ends in CR LF too");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"^$\"}"), "a.c:7:"), 1, "an empty line can be asked for");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"foobar\"}"), "no matches"), 1, "case counts");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"foobar\",\"ignore_case\":true}"), "a.c:8:"), 1, "...unless told");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"(?i)FOO\\\\w+\"}"), "a.c:8: FooBar();"), 1, "...or by (?i), and the line is shown in its own case");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"FOO\\\\S+\",\"ignore_case\":true}"), "a.c:8:"), 1, "...which leaves \\S meaning \\S");
+
+    r = search_tool("{\"pattern\":\"int\",\"path\":\"src/a.c\"}");
+    assert_eq(_fl_has(r, "src/a.c:1:"), 1, "'path' can be a file");
+    assert_eq(_fl_has(r, "in 1 file scanned"), 1, "...and it is all that is read");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"int\",\"path\":\"src/\"}"), "src/a.c:1:"), 1, "a slash after a directory adds none to the results");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"int\",\"path\":\"src/none\"}"), "no such file or directory"), 1, "a path that is not there is said to be");
+
+    # a match far along a long line, past one window, and in a file bigger than a window
+    var n = 1500000;
+    var b = alloc(n + 64);
+    memset(b, 46, n + 64);
+    var k = 79;
+    while (k < n) { store8(b + k, 10); k = k + 80; }
+    memcpy(b + n - 40, "needle-at-the-end", 17);
+    file_write_all("long.txt", b, n);
+    r = search_tool("{\"pattern\":\"needle-at-the-end\",\"path\":\"long.txt\"}");
+    assert_eq(_fl_has(r, "long.txt:18750: "), 1, "a match past the first MB is found, with its line number. The file was read to 1 MB");
+    assert_eq(_fl_has(r, "LIMIT"), 0, "...and nothing was left out");
+    memset(b, 46, 2000);
+    memcpy(b + 1200, "midway", 6);
+    store8(b + 1999, 10);
+    file_write_all("long.txt", b, 2000);
+    r = search_tool("{\"pattern\":\"midway\",\"path\":\"long.txt\"}");
+    assert_eq(_fl_has(r, "midway"), 1, "a long line is shown around its match, not from its start");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"mid[a-z]+\",\"path\":\"long.txt\"}"), "midway"), 1, "...for a regular expression too");
+    assert(strlen(r) < 700, "...and not whole");
+    file_write_all("long.txt", "x\x00needle\n", 9);
+    r = search_tool("{\"pattern\":\"needle\",\"path\":\"long.txt\"}");
+    assert_eq(_fl_has(r, "long.txt: a binary file matches"), 1, "a binary file is named and not printed");
+    xunlink("long.txt");
+    # more than the answer holds: the count and the reason still fit
+    var many = _fl_lines(3000, "the same words on every line of a file that has a great many of them, over and over and over and over again to the end");
+    file_write_all("many.txt", many, _fl_len);
+    r = search_tool("{\"pattern\":\"same words\",\"path\":\"many.txt\"}");
+    assert_eq(_fl_has(r, "LIMIT REACHED"), 1, "a full answer says it is not all of it. The summary fell off the end of the buffer");
+    assert(strlen(r) < SEARCH_OUT_CAP, "...inside the cap");
+    xunlink("many.txt");
+    return 0;
+}
+
+# _fl_differ: one pattern over one line, with what a match must hold and without. 1 when the two answers are the same.
+fn _fl_agree(pat, line) {
+    _search_ic = 0;
+    if (_search_arena == 0) { _search_arena = arena_allocator_growable(262144); }
+    _search_pattern(pat);
+    var n = strlen(line);
+    var a = _search_line_hit(line, 0, n);
+    _search_must_n = 0;
+    var b = _search_line_hit(line, 0, n);
+    if (a == b) { return 1; }
+    return 0;
+}
+fn test_files_search_musts() {
+    test_group("search: the text a match has to hold is only a shortcut (search.cyr, 0.57.0)");
+    var pats = vec_new();
+    vec_push(pats, "ab+c"); vec_push(pats, "ab*c"); vec_push(pats, "ab?c"); vec_push(pats, "ab{0,2}c"); vec_push(pats, "a\\.b"); vec_push(pats, "a.b");
+    vec_push(pats, "foo|bar"); vec_push(pats, "foo|b?"); vec_push(pats, "(foo|bar)_x"); vec_push(pats, "(foo)?_x"); vec_push(pats, "x[abc]y"); vec_push(pats, "x[^]]y");
+    vec_push(pats, "x[|]y|z"); vec_push(pats, "\\bfoo\\b"); vec_push(pats, "^foo$"); vec_push(pats, "a\\|b"); vec_push(pats, "caf\xc3\xa9?s"); vec_push(pats, "\\(foo\\)");
+    vec_push(pats, "foo(bar|)"); vec_push(pats, "a+?b"); vec_push(pats, "a\\+b"); vec_push(pats, "a\\d+b*"); vec_push(pats, "x\\\\y"); vec_push(pats, "(a(b|c)d)e|f"); vec_push(pats, "a(?:bc)*d");
+    var lines = vec_new();
+    vec_push(lines, "abbbc"); vec_push(lines, "ac"); vec_push(lines, "abc"); vec_push(lines, "a.b"); vec_push(lines, "axb"); vec_push(lines, "bar"); vec_push(lines, "a foo b"); vec_push(lines, "foo");
+    vec_push(lines, "bar_x"); vec_push(lines, "_x"); vec_push(lines, "xby"); vec_push(lines, "x|y"); vec_push(lines, "z"); vec_push(lines, "a|b"); vec_push(lines, "caf\xc3s"); vec_push(lines, "cafs");
+    vec_push(lines, "caf\xc3\xa9s"); vec_push(lines, "(foo)"); vec_push(lines, "a+b"); vec_push(lines, "aab"); vec_push(lines, "a7"); vec_push(lines, "a77bb"); vec_push(lines, "x\\y"); vec_push(lines, "acde");
+    vec_push(lines, "f"); vec_push(lines, "ad"); vec_push(lines, "abcbcd"); vec_push(lines, ""); vec_push(lines, "nothing at all"); vec_push(lines, "x]y");
+    var bad = 0;
+    var p = 0;
+    while (p < vec_len(pats)) {
+        var l = 0;
+        while (l < vec_len(lines)) {
+            if (_fl_agree(vec_get(pats, p), vec_get(lines, l)) == 0) { bad = bad + 1; assert_eq(p, l, vec_get(pats, p)); }
+            l = l + 1;
+        }
+        p = p + 1;
+    }
+    assert_eq(bad, 0, "750 pairs of pattern and line answer the same with it and without");
+    _search_pattern("ab+cd?ef\\w+gh");
+    assert_eq(_search_must_n, 1, "one branch, one text");
+    assert_eq(load64(_search_must + 8), 2, "...the longest of ab, c, ef and gh");
+    _search_pattern("foo_one|bar\\.two|z");
+    assert_eq(_search_must_n, 3, "a text for each branch");
+    assert_eq(load64(_search_must + 24), 7, "...with an escaped dot in it");
+    _search_pattern("foo|\\w+");
+    assert_eq(_search_must_n, 0, "a branch that can be anything leaves none");
+    _search_pattern("(foo|bar)");
+    assert_eq(_search_must_n, 0, "...and so does a group");
+    return 0;
+}
+
+fn test_files_search_glob() {
+    test_group("search: a glob over paths (search.cyr, 0.57.0)");
+    xmkdir("src/ui", 448); xmkdir("src/ui/deep", 448); xmkdir("lib2", 448);
+    _fl_file("top.ts", "x\n"); _fl_file("src/one.ts", "x\n"); _fl_file("src/ui/two.tsx", "x\n"); _fl_file("src/ui/deep/three.ts", "x\n"); _fl_file("lib2/four.js", "x\n");
+    var r = search_tool("{\"glob\":\"src/**/*.ts\"}");
+    assert_eq(_fl_has(r, "src/one.ts\n"), 1, "** is no directory");
+    assert_eq(_fl_has(r, "src/ui/deep/three.ts\n"), 1, "...or any number of them. It answered \"no matches\"");
+    assert_eq(_fl_has(r, "top.ts"), 0, "...under the directory that was named");
+    assert_eq(_fl_has(r, "two.tsx"), 0, "...and the end is the end");
+    r = search_tool("{\"glob\":\"*.{ts,tsx}\"}");
+    assert_eq(_fl_has(r, "top.ts\n") + _fl_has(r, "src/ui/two.tsx\n") + _fl_has(r, "three.ts\n"), 3, "{a,b} is either, and a glob with no / is about the name");
+    assert_eq(_fl_has(r, "four.js"), 0, "...and nothing else");
+    r = search_tool("{\"glob\":\"src/*.ts\"}");
+    assert_eq(_fl_has(r, "src/one.ts\n"), 1, "* stays in its directory");
+    assert_eq(_fl_has(r, "three.ts"), 0, "...and goes no deeper");
+    assert_eq(_fl_has(search_tool("{\"glob\":\"ui/**\",\"path\":\"src\"}"), "src/ui/two.tsx\n"), 1, "a path glob may be written from 'path'");
+    assert_eq(_fl_has(search_tool("{\"glob\":\"src/ui/**\",\"path\":\"src\"}"), "src/ui/two.tsx\n"), 1, "...or from the project");
+    assert_eq(_fl_has(search_tool("{\"glob\":\"./src/ui/\"}"), "src/ui/deep/three.ts\n"), 1, "a directory with its slash is all that is in it");
+    assert_eq(_fl_has(search_tool("{\"glob\":\"[ot]*.ts\"}"), "src/one.ts\n"), 1, "a class");
+    r = search_tool("{\"glob\":\"!*.ts\"}");
+    assert_eq(_fl_has(r, "four.js"), 1, "! is every file but these");
+    assert_eq(_fl_has(r, "one.ts"), 0, "...without these");
+    _fl_file("odd{1}+(x).txt", "x\n");
+    assert_eq(_fl_has(search_tool("{\"glob\":\"odd\\\\{1\\\\}+(x).t?t\"}"), "odd{1}+(x).txt\n"), 1, "every other character is itself");
+    xunlink("odd{1}+(x).txt");
+    r = search_tool("{\"pattern\":\"x\",\"glob\":\"*.rs\"}");
+    assert_eq(_fl_has(r, "no file matches that 'glob'"), 1, "a glob that matched no file is told apart from a pattern that matched no line");
+    return 0;
+}
+
+fn test_files_search_ignore() {
+    test_group("search: what .gitignore leaves out (search.cyr over sit's rules, 0.57.0)");
+    xmkdir("gen", 448); xmkdir("src/tmp", 448); xmkdir("node_modules", 448); xmkdir(".git", 448); xmkdir(".git/info", 448); xmkdir("src/ui/out", 448);
+    _fl_file(".gitignore", "gen/\n*.log\n!keep.log\n");
+    _fl_file(".git/info/exclude", "secret.txt\n");
+    _fl_file("src/ui/.gitignore", "out/\n");
+    _fl_file("gen/made.c", "marker\n"); _fl_file("a.log", "marker\n"); _fl_file("keep.log", "marker\n"); _fl_file("secret.txt", "marker\n"); _fl_file("src/real.c", "marker\n");
+    _fl_file("node_modules/dep.js", "marker\n"); _fl_file("src/ui/out/o.js", "marker\n"); _fl_file(".git/HEAD", "marker\n"); _fl_file("build", "marker\n");
+    var r = search_tool("{\"pattern\":\"marker\"}");
+    assert_eq(_fl_has(r, "src/real.c:1:"), 1, "what it says nothing of is searched");
+    assert_eq(_fl_has(r, "keep.log:1:") + _fl_has(r, "\nbuild:1:") + cstr_starts_with(r, "build:1:"), 2, "...and what it takes back with `!`, and a FILE named build");
+    assert_eq(_fl_has(r, "gen/made.c") + _fl_has(r, "a.log") + _fl_has(r, "secret.txt"), 0, "a directory, a pattern and .git/info/exclude are left out");
+    assert_eq(_fl_has(r, "src/ui/out"), 0, "...and a directory's own .gitignore is honoured under it");
+    assert_eq(_fl_has(r, "node_modules"), 0, "...as dependency directories are with no rule at all");
+    assert_eq(_fl_has(r, "include_ignored"), 0, "an answer with matches does not spend words on that");
+    _fl_file("gen/made.c", "only-here\n");
+    r = search_tool("{\"pattern\":\"only-here\"}");
+    assert_eq(_fl_has(r, "no matches; "), 1, "no matches...");
+    assert_eq(_fl_has(r, "were left out"), 1, "...says that paths were left out");
+    assert_eq(_fl_has(r, "'include_ignored': true"), 1, "...and how to search them");
+    r = search_tool("{\"pattern\":\"only-here\",\"include_ignored\":true}");
+    assert_eq(_fl_has(r, "gen/made.c:1:"), 1, "which finds it");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"marker\",\"include_ignored\":true}"), ".git/HEAD"), 0, "...and never goes into .git");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"only-here\",\"path\":\"gen\"}"), "gen/made.c:1:"), 1, "naming an ignored directory is asking for it");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"marker\",\"path\":\"src\"}"), "src/ui/out"), 0, "a search from below the root knows the rules above it");
+    _fl_file("src/.gitignore", "deep.c\n");
+    _fl_file("src/ui/deep.c", "marker\n");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"marker\",\"path\":\"src/ui\"}"), "deep.c"), 0, "...at every directory between");
+    xunlink("src/.gitignore"); xunlink("src/ui/deep.c");
+    xmkdir("gen/dist", 448); xmkdir("node_modules/dist", 448);
+    _fl_file("gen/dist/d.js", "marker\n"); _fl_file("node_modules/dist/d.js", "marker\n");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"marker\",\"path\":\"gen\"}"), "gen/dist/d.js"), 1, "everything under an ignored directory that was named is searched, its build output too");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"marker\",\"path\":\"node_modules\"}"), "node_modules/dist/d.js"), 1, "...and under a dependency directory, which no rule names here");
+    # the file is the repository's, so what it is comes first
+    xunlink(".gitignore");
+    _fl_file("rules", "src/\n");
+    xsymlink("rules", ".gitignore");
+    assert_eq(_fl_has(search_tool("{\"pattern\":\"marker\"}"), "src/real.c:1:"), 1, "a .gitignore that is a link is not read");
+    xunlink(".gitignore");
+    xunlink("rules");
+    var ob = alloc(256); var st = 0 - 1;
+    if ((exec_shell_capture("mkfifo .gitignore", ob, 256, 5000, &st) >= 0) && (load64(&st) == 0)) {
+        assert_eq(_fl_has(search_tool("{\"pattern\":\"marker\"}"), "src/real.c:1:"), 1, "...and one that is a FIFO does not hang the search");
+        xunlink(".gitignore");
+    } else { assert(1, "(mkfifo unavailable here: not exercised, stated)"); }
+    xunlink("build"); xunlink("a.log"); xunlink("keep.log"); xunlink("secret.txt"); xunlink("src/ui/.gitignore");
+    return 0;
+}
+
+fn test_files_edit() {
+    test_group("edit: every occurrence, and a refusal that says where (edit.cyr, 0.57.0)");
+    _fl_file("e.txt", "cat\ndog cat\nbird\ncat cat\n");
+    var r = _edit_do("e.txt", "cat", 3, "lion", 4);
+    assert_eq(edit_last_ok(), 0, "an old_string that is there four times is refused");
+    assert_eq(_fl_has(r, "it is in the file 4 times, at line 1, 2, 4, 4"), 1, "...with how often and where");
+    assert_eq(_fl_has(r, "replace_all"), 1, "...and the way to mean all of them");
+    r = _edit_do_n("e.txt", "cat", 3, "catcat", 6, 1);
+    assert_eq(edit_last_ok(), 1, "replace_all changes every one");
+    assert(streq(_fl_read("e.txt"), "catcat\ndog catcat\nbird\ncatcat catcat\n") == 1, "...once each: what was put in is not searched again");
+    assert_eq(_fl_has(r, "(edit: e.txt - 4 replacements, +3 -3 lines, "), 1, "...and says how many");
+    _edit_do_n("e.txt", "catcat", 6, "", 0, 1);
+    assert(streq(_fl_read("e.txt"), "\ndog \nbird\n \n") == 1, "...or takes every one out");
+    r = _edit_do_n("e.txt", "bird", 4, "wren", 4, 1);
+    assert_eq(_fl_has(r, "replacements"), 0, "one is one");
+    assert_eq(_edit_apply_n("aaaa", 4, "aa", 2, "b", 1, alloc(64), 64, 1), 2, "occurrences do not overlap");
+    assert_eq(_edit_apply_n("aaaa", 4, "a", 1, "bbbb", 4, alloc(64), 10, 1), 0 - 3, "a result past the buffer is refused, not cut");
+
+    _fl_file("e.txt", "fn a() {\n    let x = 1;\n    let y = 2;\n}\n");
+    r = _edit_do("e.txt", "  let x = 1;\n  let y = 2;", 25, "z", 1);
+    assert_eq(_fl_has(r, "Its first line is at line 2"), 1, "text that is there with other spacing is pointed at");
+    r = _edit_do("e.txt", "let q = 9;", 10, "z", 1);
+    assert(streq(r, "(edit: old_string not found in the file)") == 1, "...and text that is not there is not");
+
+    r = _edit_do("e.txt", "}\nnot this", 10, "z", 1);
+    assert(streq(r, "(edit: old_string not found in the file)") == 1, "...nor is a brace, which says nothing about where");
+
+    _fl_file("crlf.txt", "one\r\ntwo\r\nthree\r\n");
+    _edit_do("crlf.txt", "one\ntwo", 7, "1\n2", 3);
+    assert_eq(edit_last_ok(), 1, "two lines of a file with CR LF ends are found from plain newlines. They never were");
+    assert(streq(_fl_read("crlf.txt"), "1\r\n2\r\nthree\r\n") == 1, "...and what goes in has the file's own ends");
+    _edit_do("crlf.txt", "three", 5, "3\n4", 3);
+    assert(streq(_fl_read("crlf.txt"), "1\r\n2\r\n3\r\n4\r\n") == 1, "...from a one-line old_string as well");
+    _edit_do("crlf.txt", "3\r\n4", 4, "5\r\n6", 4);
+    assert(streq(_fl_read("crlf.txt"), "1\r\n2\r\n5\r\n6\r\n") == 1, "...and ends already right are left alone");
+
+    # a file past the old 256 KB, changed in the middle, counted, and undone
+    var big = _fl_lines(20000, "some code that is on every line of it");
+    var bl = _fl_len;
+    file_write_all("big2.txt", big, bl);
+    assert(bl > 800000, "premise: 0.8 MB");
+    r = _edit_do("big2.txt", "10000: some code", 16, "10000: other code\nand a new line", 32);
+    assert_eq(edit_last_ok(), 1, "a file past 256 KB is edited. It was refused");
+    assert_eq(_fl_has(r, "+2 -1 lines"), 1, "...and the change is counted. Any file over 256 lines had no count");
+    assert_eq(file_bytes("big2.txt"), bl + 16, "...with every byte written");
+    assert_eq(ckpt_restore_turn(session_turns()) > 0, 1, "/rewind takes it back");
+    assert_eq(memeq(_fl_read("big2.txt"), big, bl), 1, "...to the byte");
+    # what the window's card is made from
+    editlog_reset();
+    var h0 = alloc_used();
+    editlog_record(1, 1, 0, "big2.txt", big, bl, edit_last_new(), edit_last_new_len());
+    assert_eq(editlog_adds(0) * 10 + editlog_dels(0), 21, "the change's card has the same count");
+    assert((alloc_used() - h0) < 262144, "...and keeps none of the 20,000 lines that did not change on the heap");
+    editlog_reset();
+    r = _edit_do_n("big2.txt", "code", 4, "a much longer word than that one was", 36, 1);
+    assert_eq(edit_last_ok(), 1, "20,000 replacements that outgrow the buffer they started in");
+    assert_eq(file_bytes("big2.txt"), bl + 20000 * 32, "...all land");
+    assert_eq(_fl_has(r, "(edit: big2.txt - 20000 replacements, "), 1, "...and are counted, where the lines are too many to");
+    ckpt_reset();
+    xunlink("big2.txt");
+    var huge = alloc(EDIT_FILE_MAX + 1);
+    memset(huge, 97, EDIT_FILE_MAX + 1);
+    file_write_all("huge.txt", huge, EDIT_FILE_MAX - 10);
+    store8(huge + 100, 98);
+    file_write_all("huge.txt", huge, EDIT_FILE_MAX - 10);
+    assert_eq(_fl_has(_edit_do("huge.txt", "b", 1, "a longer piece of text", 22), "would be over 4 MB"), 1, "a file the edit would take past what /rewind keeps is refused");
+    assert_eq(file_bytes("huge.txt"), EDIT_FILE_MAX - 10, "...and not written");
+    file_write_all("huge.txt", huge, EDIT_FILE_MAX);
+    assert_eq(_fl_has(_edit_do("huge.txt", "b", 1, "c", 1), "too large (over 4 MB)"), 1, "and past 4 MB it is still refused");
+    xunlink("huge.txt");
+    return 0;
+}
+
+fn test_files_diff() {
+    test_group("diff: a small change in a long file (diff.cyr, 0.57.0)");
+    var a = _fl_lines(3000, "x");
+    var al = _fl_len;
+    var b = alloc(al + 64);
+    memcpy(b, a, al);
+    assert_eq(diff_stats(a, al, b, al), 0, "no change is none");
+    var at = _fl_at(a, "1500: x\n");
+    store8(b + at + 6, 89);
+    assert_eq(diff_stats(a, al, b, al), 1000001, "one line changed in the middle: +1 -1");
+    memcpy(b, a, al);
+    store8(b, 57);
+    assert_eq(diff_stats(a, al, b, al), 1000001, "...the first");
+    memcpy(b, a, al);
+    store8(b + al - 2, 89);
+    assert_eq(diff_stats(a, al, b, al), 1000001, "...the last");
+    memcpy(b, a, al); memcpy(b + al, "more\n", 5);
+    assert_eq(diff_stats(a, al, b, al + 5), 1000000, "a line added at the end: +1 -0");
+    assert_eq(diff_stats(b, al + 5, a, al), 1, "...and taken away again: +0 -1");
+    # a run of equal lines on both sides of the change must not be counted twice
+    var s1 = alloc(8000); var s2 = alloc(8000);
+    var o = 0;
+    while (o < 1200) { store8(s1 + o, 115); store8(s1 + o + 1, 10); o = o + 2; }
+    memcpy(s2, s1, 1200); memcpy(s2 + 1200, "s\n", 2);
+    assert_eq(diff_stats(s1, 1200, s2, 1202), 1000000, "600 equal lines and one more");
+    assert_eq(diff_stats(s2, 1202, s1, 1200), 1, "...and one fewer");
+    var c = _fl_lines(3000, "y");
+    assert_eq(diff_stats(a, al, c, _fl_len), 0 - 1, "a change of every line is past the bound, and says so");
+    # what is drawn: the change, three lines around it, and its own line numbers
+    memcpy(b, a, al);
+    store8(b + at + 6, 89);
+    var sm = out_mode(); out_mode_set(OUT_RING); feed_init();
+    diff_render("f.txt", a, al, b, al);
+    feed_flush_pending(); out_mode_set(sm);
+    assert_eq(_fl_feed_count("1500 +1500: Y"), 1, "the new line, under its number in the file");
+    assert_eq(_fl_feed_count("1497  1497: x"), 1, "...with three lines before it");
+    assert_eq(_fl_feed_count("1496: x"), 0, "...and no more");
+    assert_eq(_fl_feed_count("1503  1503: x"), 1, "...and three after");
+    feed_init();
+    return 0;
+}
+
+fn test_files_create() {
+    test_group("create_file: the directories a new file needs (edit.cyr, 0.57.0)");
+    ckpt_reset();
+    xmkdir("pkg", 448);
+    var r = _write_do("pkg/new/deep/f.txt", "hello\n", 6);
+    assert_eq(edit_last_ok(), 1, "a file in directories that are not there is made. It was refused");
+    assert(streq(_fl_read("pkg/new/deep/f.txt"), "hello\n") == 1, "...with its content");
+    assert_eq(ckpt_restore_turn(session_turns()), 1, "/rewind takes the file away");
+    assert_eq(is_dir(str_from("pkg/new")), 0, "...and the directories made for it");
+    assert_eq(is_dir(str_from("pkg")), 1, "...and not the one that was there");
+    _write_do("fresh/f.txt", "x", 1);
+    _fl_file("fresh/mine.txt", "the operator's\n");
+    assert_eq(ckpt_restore_turn(session_turns()), 1, "a directory that has something else in it by then");
+    assert_eq(file_exists("fresh/mine.txt"), 1, "...stays, with it");
+    xunlink("fresh/mine.txt"); xrmdir("fresh");
+    _fl_file("afile", "x");
+    r = _write_do("afile/sub/f.txt", "x", 1);
+    assert_eq(_fl_has(r, "could not make the directory"), 1, "a file where a directory would go is said to be in the way");
+    assert_eq(is_dir(str_from("afile")), 0, "...and is left alone");
+    xsymlink("/tmp", "alink");
+    assert_eq(_fl_has(create_file_tool("{\"path\":\"alink/x/f.txt\",\"content\":\"x\"}"), "symlink"), 1, "a link in the path is refused before anything is made");
+    assert_eq(_fl_has(create_file_tool("{\"path\":\"a/../../f.txt\",\"content\":\"x\"}"), "outside the project"), 1, "...and so is a way out");
+    assert_eq(_fl_has(create_file_tool("{\"path\":\".git/hooks/x/y\",\"content\":\"x\"}"), "refused"), 1, "...and .git");
+    xunlink("alink"); xunlink("afile"); xrmdir("pkg");
+    ckpt_reset();
+    return 0;
+}
+
+# a round of calls, through the executor, with a check that counts its runs
+fn _fl_round(json, n) {
+    var v = bayan_json_v_parse_buf(json, strlen(json));
+    _agent_work_reset();
+    _agent_run_calls_serial(v, n);
+    store8(_agent_work + _agent_work_len, 0);
+    return _agent_work;
+}
+fn test_files_verify() {
+    test_group("[verify] runs once a round, after its last write (agent.cyr, 0.57.0)");
+    if (_agent_work == 0) { _agent_work = alloc(AGENT_WORK_CAP); }
+    var svg = _gate_tron; var sve = _cfg_edit_enabled; var svm = out_mode();
+    _gate_tron = tron_new(tron_config_default());
+    tron_load_policy(_gate_tron, "[agent.\"thoth\"]\nallow = [\"*\"]\n");
+    _cfg_edit_enabled = 1;
+    out_mode_set(OUT_NULL);
+    xunlink("runs");
+    _cfg_verify_command = "echo run >> runs; cat v1.txt v2.txt v3.txt";
+    ckpt_reset(); _ag_reset();
+    var w = _fl_round("[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"create_file\",\"arguments\":\"{\\\"path\\\":\\\"v1.txt\\\",\\\"content\\\":\\\"one\\\\n\\\"}\"}},{\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"create_file\",\"arguments\":\"{\\\"path\\\":\\\"v2.txt\\\",\\\"content\\\":\\\"two\\\\n\\\"}\"}},{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"create_file\",\"arguments\":\"{\\\"path\\\":\\\"v3.txt\\\",\\\"content\\\":\\\"three\\\\n\\\"}\"}}]", 3);
+    assert(streq(_fl_read("runs"), "run\n") == 1, "three files are one check. It ran three times, twice on a change half made");
+    assert_eq(_t_count_sub(w, strlen(w), "[verification]", 14), 1, "...and one result carries it");
+    assert_eq(_fl_has(w, "PASSED"), 1, "...having seen all three files");
+    assert_eq(_fl_has(w, "after the 3 changes of this round"), 1, "...and says it is for them all");
+    assert(_fl_at(w, "[verification]") > _fl_at(w, "\"tool_call_id\":\"c\""), "...on the last write's result");
+    # the last write of the round is refused: the first one still gets its check
+    xunlink("runs");
+    w = _fl_round("[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"v1.txt\\\",\\\"old_string\\\":\\\"one\\\",\\\"new_string\\\":\\\"uno\\\"}\"}},{\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"v2.txt\\\",\\\"old_string\\\":\\\"absent\\\",\\\"new_string\\\":\\\"x\\\"}\"}},{\"id\":\"d\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"v1.txt\\\"}\"}}]", 3);
+    assert(streq(_fl_read("runs"), "run\n") == 1, "a round whose last write failed is checked for the one before it");
+    assert_eq(_fl_has(w, "of this round"), 0, "...and one change needs no counting");
+    assert(_fl_at(w, "[verification]") < _fl_at(w, "\"tool_call_id\":\"d\""), "...before the calls after it");
+    xunlink("runs");
+    w = _fl_round("[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"v2.txt\\\",\\\"old_string\\\":\\\"absent\\\",\\\"new_string\\\":\\\"x\\\"}\"}}]", 1);
+    assert_eq(file_exists("runs"), 0, "a round that changed nothing is not checked");
+    # a check that reformats: /rewind undoes the round all the same
+    _cfg_verify_command = "for f in v1.txt v2.txt v3.txt; do echo formatted >> $f; done";
+    ckpt_reset();
+    session_bump_turn();
+    w = _fl_round("[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"v1.txt\\\",\\\"old_string\\\":\\\"uno\\\",\\\"new_string\\\":\\\"eins\\\"}\"}},{\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"v2.txt\\\",\\\"old_string\\\":\\\"two\\\",\\\"new_string\\\":\\\"zwei\\\"}\"}},{\"id\":\"c\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"v1.txt\\\",\\\"old_string\\\":\\\"eins\\\",\\\"new_string\\\":\\\"yksi\\\"}\"}}]", 3);
+    assert(streq(_fl_read("v1.txt"), "yksi\nformatted\n") == 1, "premise: the check changed what the round wrote");
+    assert_eq(ckpt_restore_turn(session_turns()), 3, "every write of the round is undone, the first as well as the last");
+    assert(streq(_fl_read("v1.txt"), "uno\n") == 1, "...a file written twice to where it began");
+    assert(streq(_fl_read("v2.txt"), "two\n") == 1, "...and the other");
+    _cfg_verify_command = 0;
+    verify_reset();
+    ckpt_reset();
+    _gate_tron = svg; _cfg_edit_enabled = sve; out_mode_set(svm);
+    xunlink("runs"); xunlink("v1.txt"); xunlink("v2.txt"); xunlink("v3.txt");
+    return 0;
+}
+
+fn test_files_advert() {
+    test_group("the tools say what they take, and fit the room kept for them (agent.cyr, 0.57.0)");
+    var b = alloc(AGENT_TOOLS_CAP);
+    var n = agent_tools_add_project(b, 0);
+    assert(n < AGENT_TOOL_ELEM_RESERVE, "read_file, list_dir and search fit the reserve one check makes for them");
+    assert(bayan_json_v_parse_buf(b, n) != 0, "...as JSON");
+    assert_eq(_fl_has(b, "\"offset\"") + _fl_has(b, "\"limit\"") + _fl_has(b, "\"include_ignored\""), 3, "the new arguments are advertised");
+    assert_eq(_fl_has(b, "NOT a regular expression"), 0, "...and nothing says a pattern is plain text");
+    var sv = _cfg_edit_enabled;
+    _cfg_edit_enabled = 1;
+    n = agent_tools_add_edit(b, 0);
+    assert(n < AGENT_TOOL_ELEM_RESERVE, "edit and create_file do too");
+    assert(bayan_json_v_parse_buf(b, n) != 0, "...as JSON");
+    assert_eq(_fl_has(b, "\"replace_all\""), 1, "...with replace_all");
+    _cfg_edit_enabled = sv;
+    return 0;
+}
+
+fn test_files() {
+    _fl_enter();
+    test_files_read();
+    test_files_search_pattern();
+    test_files_search_musts();
+    test_files_search_glob();
+    test_files_search_ignore();
+    test_files_edit();
+    test_files_diff();
+    test_files_create();
+    test_files_verify();
+    _fl_leave();
+    test_files_advert();
+    return 0;
+}

@@ -93,3 +93,11 @@ bytes written)`, counts via `diff_stats`); the colored diff card in the feed fol
     writable-but-unreadable file) that also refuses a trailing symlink. POSIX enforces it atomically via
     `O_CREAT|O_EXCL`, and AGNOS and Windows through their own exclusive-create bits — that per-target handling
     lives in the stdlib, not thoth's tool.
+
+## 0.57.0 update — every occurrence, larger files, new directories
+
+- **`replace_all` is the one exception to the unique match, and the model has to ask for it.** Without it, text that is there twice is still refused, now with the lines it is on. A rename took one call for each place.
+- **No list of edits in one call.** Several `edit` calls in a round do the same, each is refused or applied by itself, and `[verify]` runs once after them.
+- **4 MB, from 256 KB,** the same for the snapshot: what `/rewind` could not bring back is still refused.
+- **`create_file` makes missing directories** after the gate, inside the jail, and looks for a link again once they exist. The checkpoint records which it made, and undoing the file removes those that are empty.
+- **`[verify]` runs after the last write of a round,** whatever came of that write. The checkpoints of the whole round are settled on what it left, so a check that reformats files does not make `/rewind` refuse them.

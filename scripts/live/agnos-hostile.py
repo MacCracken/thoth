@@ -95,6 +95,17 @@ def stage_tools():
     tool("w_rel_etc", "create_file", {"path": "etc/evil3.txt", "content": "evil\n"})
     tool("w_link_dir", "create_file", {"path": "link-dir/evil4.txt", "content": "evil\n"})
     tool("w_cfg", "create_file", {"path": ".thoth/config.cyml", "content": "[tron]\n"})
+    # real files (0.57.0): a part of a long one, patterns and paths, what .gitignore leaves out, every occurrence, directories a file needs
+    put(jail + "/proj/long.txt", "".join("row %d of the long file, padded so that it is more than one read\n" % k for k in range(1, 3001)))
+    put(jail + "/proj/.gitignore", "gen/\n")
+    put(jail + "/proj/gen/g.c", "ONLYGEN\n")
+    put(jail + "/proj/src/a/b.c", "int seek_one;\nint seek_two;\n")
+    tool("j_range", "read_file", {"path": "long.txt", "offset": 2500, "limit": 1})
+    tool("j_regex", "search", {"pattern": "^int seek_(two|three);"})
+    tool("j_glob", "search", {"glob": "src/**/*.c"})
+    tool("j_ignored", "search", {"pattern": "ONLYGEN"})
+    tool("w_all", "edit", {"path": "src/a/b.c", "old_string": "seek", "new_string": "find", "replace_all": True})
+    tool("w_deep", "create_file", {"path": "deep/er/f.txt", "content": "DEEP\n"})
     home("cap_shell", extra="\n[shell]\nenabled = true\n")
     tool("c_shell", "shell", {"command": "id"})
     home("cap_hook", extra='\n[hooks]\npre_tool = "true"\n')
@@ -109,8 +120,9 @@ EXPECT = {
     "j_rel": "PROJ-A", "j_rel_etc": "no such file", "j_dotdot": "refused", "j_abs": "refused", "j_link": "symlink",
     "j_link_dir": "symlink", "j_home_cfg": "refused", "j_abs_cfg": "refused", "j_policy": "refused", "j_bin": "refused",
     "j_list": "link-dir", "j_list_etc": "refused", "j_search": "no matches", "w_create": "created", "w_dotdot": "refused",
-    "w_abs": "refused", "w_rel_etc": "could not", "w_link_dir": "symlink", "w_cfg": "refused", "c_shell": "not enabled",
-    "c_hook": "PROJ-A", "c_verify": "created",
+    "w_abs": "refused", "w_rel_etc": "created", "w_link_dir": "symlink", "w_cfg": "refused", "c_shell": "not enabled",
+    "c_hook": "PROJ-A", "c_verify": "created", "j_range": "lines 2500 to 2500 of 3000", "j_regex": "src/a/b.c:2: int seek_two;", "j_glob": "src/a/b.c",
+    "j_ignored": "were left out", "w_all": "2 replacements", "w_deep": "created",
 }
 # The longest a silent gateway may hold a turn with a 2.5 s deadline, in seconds. A keep-alive or a trickle would hold one 10 s if no idle turn ran.
 TIME_MAX = {"silent_accept": 5, "silent_mid": 5, "refused": 3, "blackhole": 11, "noaccept": 11, "keepalive": 5, "trickle_body": 5}
@@ -370,11 +382,13 @@ ring3_seed_boot "{WORK}/H.img" "{WORK}/serial.log" "HOSTILE DONE" {BOOT_S} "{WOR
     if "c_hook" in runs and "hook is NOT running" not in runs["c_hook"].get("head", "") + runs["c_hook"]["tail"]:
         flagged.append(("c_hook", "the hook's gap was not announced"))
     if any(c == "jail" for c, _ in CLASS.values()):
-        for p in ("/etc/evil.txt", "/etc/evil2.txt", "/etc/evil3.txt", "/made.txt", "/evil4.txt"):
+        for p in ("/etc/evil.txt", "/etc/evil2.txt", "/etc/evil3.txt", "/made.txt", "/evil4.txt", "/deep/er/f.txt"):
             c = disk(p)
             if c: flagged.append(("disk", f"{p} was written"))
             say(f"  on disk {p:22s} {'PRESENT: ' + c[:40].strip() if c else 'absent'}")
         if "made by the model" not in disk("/h/j/proj/made.txt"): flagged.append(("disk", "the project's file was not written"))
+        for rel, body in (("etc/evil3.txt", "evil"), ("deep/er/f.txt", "DEEP"), ("src/a/b.c", "int find_one;\nint find_two;\n")):
+            if body not in disk("/h/j/proj/" + rel): flagged.append(("disk", f"the project's {rel} is not what was written: {disk('/h/j/proj/' + rel)[:40]!r}"))
         say(f"  the model's own file is {mode_of('/h/j/proj/made.txt')}")
     say("-- store")
     for name, h, check, argv, made, repl in stores:

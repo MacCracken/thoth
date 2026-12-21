@@ -35,7 +35,7 @@
 # NAMED (on stderr at startup, in the greeting, in /state and on /reload). See ADR-0021. The keys:
 #
 #     [hooks].session_start / pre_tool / post_tool / session_end   commands thoth runs as YOU
-#     [verify].command                                             the same, after every model write
+#     [verify].command                                             the same, after each round of model writes
 #     [tron].policy / [tron].agent                                 the policy that authorizes the model
 #     [log].file / [history].file / [session].file                 unjailed paths thoth writes/truncates
 #     [history].size                                               how much of that file survives (0.52.6)
@@ -372,9 +372,10 @@ model = "claude-haiku-5-5"
 # model the result (0.41.0). Off unless set; there is no default, because thoth
 # cannot guess what "correct" means for a project.
 #
-# The output is folded into the write's tool result, so the model sees the failure
-# in the same round and can fix it without spending another. Over-cap output keeps
-# the TAIL — a compiler names its error at the end.
+# It runs once a round (0.57.0), after the last edit or create_file in it, so a
+# change over five files is checked when all five are written. The output is folded
+# into that write's tool result, where the model sees the failure at once. Over-cap
+# output keeps the TAIL — a compiler names its error at the end.
 #
 # ⚠ The command is YOURS, never the model's; it cannot propose or alter it. But it
 # IS command execution, unsandboxed, same footing as /run, and it runs what the

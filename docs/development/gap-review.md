@@ -182,9 +182,9 @@ Inside a turn nothing is ever pruned: at 384 KB the turn ends. Nothing knows the
 
 ### 12 · Read, search and edit — **partial** (small each)
 
-`read_file` returns the first 64 KB with no offset, so the model cannot read most of thoth's own `agent.cyr`. `search` is literal, ignores `.gitignore`, and matches a glob on the file name alone, so `src/**/*.ts` answers "no matches" (reproduced). `edit` makes one replacement a call, `create_file` cannot make a directory, and nothing moves or deletes. `[verify]` runs after every write, so a five-file change runs the suite five times on broken states. A reply's ceiling is 4,096 tokens unless `[hoosh].max_tokens` says otherwise, about 16 KB, so a longer new file takes a `create_file` and then edits.
+Nothing moves or deletes a file, except through `shell`. A reply's ceiling is 4,096 tokens unless `[hoosh].max_tokens` says otherwise, about 16 KB, so a longer new file takes a `create_file` and then edits.
 
-Worth having: a line range, a regular expression, path globs, `replace_all`, parent directories, and verification once a round.
+Worth having: a move and a delete that `/rewind` undoes, and a ceiling taken from the model's own, which hoosh publishes.
 
 ### 13 · A running turn is out of reach — **confirmed-missing** (small, then medium)
 
