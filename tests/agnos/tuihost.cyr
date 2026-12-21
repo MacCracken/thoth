@@ -11,7 +11,7 @@ var HOOSH_PORT = 8088;
 var DAIMON_PORT = 8090;
 var LOOPBACK = 0x7F000001;
 var CAP = 1048576;
-var FRAME_MS = 16;                 # the emulator drains once a frame, as puka does: anything faster hides a writer that outruns it
+var FRAME_MS = 16;                 # the emulator drains once a frame, as puka does
 var _seen = 0;                     # all the emulator has read from the child
 var _seen_n = 0;
 var _mark = 0;                     # where the current step's search starts
@@ -93,8 +93,7 @@ fn _type(fa, s) {
     while (i < n) { sys_chan_send(fa, s + i, 1); _settle(fa, 5); i = i + 1; }
     return 0;
 }
-# _say: a step's result, held until the child has gone. A line on the console can cost this process 200 ms when it scrolls the framebuffer,
-# and a child writing meanwhile fills the inbox: the emulator's own logging lost a frame its top rows.
+# _say: a step's result, held until the child has gone, so the emulator's own logging does not hold up a frame.
 var _said = 0;
 var _said_n = 0;
 fn _say_add(s) {
@@ -113,8 +112,8 @@ fn _settle(fa, ms) {
     while ((_now_ms() - t0) < ms) { _pump(fa); _wait_ms(FRAME_MS); }
     return 0;
 }
-# _wait_rows: every row of the frame the resize asked for arrived, from `from` back to the clear before it. A full inbox drops its
-# OLDEST records and nobody is told, so the sparse markers above cannot see a frame that lost its top rows: unpaced, this one does.
+# _wait_rows: every row of the frame the resize asked for arrived, from `from` back to the clear before it. The sparse markers above cannot see
+# a frame that lost its top rows, which is what a full inbox did to one before agnos 1.57.18.
 fn _wait_rows(fa, from) {
     _settle(fa, 1500);
     var clear = from;
@@ -205,9 +204,9 @@ fn _emulate(sized) {
     return 0;
 }
 
-# _flood: what a full inbox does. A sized child writes a 20 KB reply into a channel nobody is reading, and the emulator reads what is left
-# once it has exited. The filing with agnos quotes this. It says what the kernel does today, so it is no gate.
-fn _flood() {
+# _slow_reader: a full inbox holds its writer. A sized child writes a 20 KB reply to an emulator that empties the inbox and then looks away for
+# 250 ms, far past the 34 ms thoth's old pacing allowed for. Every line of the reply is numbered, so a lost one has a name.
+fn _slow_reader() {
     var fds[16];
     if (sys_chan_mint(&fds) != 0) { return 1; }
     var fa = load64(&fds);
@@ -218,13 +217,34 @@ fn _flood() {
     if (pid < 0) { return 1; }
     var t0 = _now_ms();
     var st = 0 - 2;
-    while ((st == (0 - 2)) && ((_now_ms() - t0) < 30000)) {
-        st = syscall(SYS_WAITPID, pid);
-        sys_pause();
-    }
     _seen_n = 0;
+    while ((st == (0 - 2)) && ((_now_ms() - t0) < 30000)) {
+        _wait_ms(250);
+        _pump(fa);
+        st = syscall(SYS_WAITPID, pid);
+    }
     _pump(fa);
-    _put("EMU flood exit "); _put_int(st); _put(" read "); _put_int(_seen_n); _put(" of about 20000 bytes\n");
+    var miss = 0;
+    var from = 0;
+    var k = 0;
+    while (k < 312) {                                 # 20000 / 64 lines, `L%08d ` and 54 x's each (stubhoosh.py)
+        var want[16];
+        var d = 9;
+        var v = k;
+        store8(&want, 76);
+        while (d >= 2) { store8(&want + d - 1, 48 + (v % 10)); v = v / 10; d = d - 1; }
+        store8(&want + 9, 0);
+        store8(&want + 1, 48);
+        var at = _found(from, &want);
+        if (at < 0) { miss = miss + 1; } else { from = at; }
+        k = k + 1;
+    }
+    _put("EMU slow exit "); _put_int(st); _put(" read "); _put_int(_seen_n); _put(" ms "); _put_int(_now_ms() - t0); _put(" lines-missing "); _put_int(miss); _put("\n");
+    var ok = 0 - 1;
+    if ((miss == 0) && (st == 0) && (_found(from, "END-OF-REPLY") >= 0)) { ok = 0; }
+    _say("a-slow-reader-loses-nothing", ok);
+    sys_write(1, _said, _said_n);
+    _said_n = 0;
     return 0;
 }
 
@@ -247,6 +267,6 @@ var st = syscall(SYS_WAITPID, 0x100 | sh);
 _put("TUIHOST shell exit "); _put_int(st); _put("\n");
 _emulate(1);
 _emulate(0);
-_flood();
+_slow_reader();
 _put("TUIHOST DONE\n");
 sys_exit(0);

@@ -139,7 +139,7 @@ fn _acp_write(p, n) {
         return 0;
     }
     #ifdef CYRIUS_TARGET_AGNOS
-    fd1_all(p, n);                                            # a channel takes 64 bytes a write, and paces: note 006
+    fd1_all(p, n);                                            # stdout is fd 1 here: note 006
     return 0;
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
@@ -508,15 +508,7 @@ fn _acp_initialize(params) {
 # _acp_enter_cwd: make `path` the directory thoth works in, and read that project's config. An editor launches its agent from anywhere.
 fn _acp_enter_cwd(path) {
     if ((_acp_cwd_now != 0) && (streq(_acp_cwd_now, path) == 1)) { return 1; }
-    #ifdef CYRIUS_TARGET_AGNOS
-    _fs_root_c = _fs_root_from(path);
-    _fs_root_done = 1;
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    if (_acp_tap == 0) {
-        if (sys_chdir(path) != 0) { return 0; }
-    }
-    #endif
+    if (_acp_tap == 0) { if (fs_enter(path) == 0) { return 0; } }
     _acp_cwd_now = path;
     if (_acp_tap == 0) {
         project_root_moved(path);                             # the model is told where it is, and the config's depth is measured from here

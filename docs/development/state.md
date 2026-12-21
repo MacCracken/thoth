@@ -4,19 +4,19 @@
 
 ## Version
 
-**0.56.3**, 2026-12-20. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored.
+**0.56.4**, 2026-12-21. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored.
 
 ## Platforms
 
 | Platform | What works | Last checked |
 |---|---|---|
-| x86_64 Linux | everything; this is what ships | 2026-12-20 |
-| aarch64 Linux | everything | 2026-12-20: suites on a Raspberry Pi, window under qemu |
-| macOS arm64 | the line tier; no TUI, no window | 2026-12-20 |
-| AGNOS x86_64 | the line tier and the TUI, under QEMU; not yet on iron | 2026-12-20 |
-| Windows | nothing yet: it does not link. With nine names stubbed, a command runs | 2026-12-20 |
+| x86_64 Linux | everything; this is what ships | 2026-12-21 |
+| aarch64 Linux | everything | 2026-12-21: suites on a Raspberry Pi; window under qemu 2026-12-20 |
+| macOS arm64 | the line tier; no TUI, no window | 2026-12-21 |
+| AGNOS x86_64 | the line tier and the TUI, under QEMU; not yet on iron | 2026-12-21 |
+| Windows | nothing yet: it does not link. With nine names stubbed, a command runs | 2026-12-21: the lane; a run 2026-12-20 |
 
-The suites hold 7,182 assertions. How each platform is checked is in the [verification pass](../guides/verification-pass.md).
+The suites hold 7,175 assertions. How each platform is checked is in the [verification pass](../guides/verification-pass.md).
 
 ## Toolchain and dependencies
 
@@ -40,4 +40,4 @@ The [roadmap](roadmap.md) has the detail.
 
 ## In progress
 
-Repair batch 21 is this version, and 22, what AGNOS closed, is next ([the list](roadmap.md#repair-batches)).
+Nothing. The repair batches are done, and F13's remaining cuts are next ([the plan](roadmap.md#scheduled-work)).

@@ -1,6 +1,6 @@
 # 2026-11-08 — agnos 1.57.18's console is a terminal: the `_tc_*` filter rows can come out
 
-**Status:** 🟡 **OPEN** — filed by agnos (2026-11-08) against its `1.57.18` cut. Nothing to do before agnos's `1.57.18` tag.
+**Status:** 🟢 **CLOSED** in thoth 0.56.4 (2026-12-21). All four asks are done. What stays in `src/term.cyr` is a clear for the alternate screen, and a table for the glyphs CP437 lacks, which this kernel would draw as U+FFFD. Filed by agnos (2026-11-08) against its `1.57.18` cut.
 **Affects:** thoth `src/term.cyr` (`_tc_*`) and `docs/architecture/006-the-agnos-console-is-not-a-terminal.md`.
 **Origin:** agnos issue `2026-11-06-the-console-is-short-of-a-terminal` (filed from thoth 0.55.2). agnos took all five asks except the
 alternate screen, which that issue said thoth can live without.

@@ -85,7 +85,7 @@ the operator's uid editing, replacing or deleting the store: a deleted store is 
 the next run, and the only signal is the greeting row reading `new` where it read `N pinned`. What holds
 against that uid's neighbours: 0600 on every write on POSIX targets (the rename replaces the inode with
 thoth's own temp, so a pre-existing looser file is 0600 after the first flush — neither the session nor the
-history store can say that; AGNOS's open carries no create mode at all and Windows's is an ACL hint — the
+history store can say that; AGNOS keeps a create mode from 1.57.18, and Windows's is an ACL hint — the
 floor rows), the symlink refusal, and ADR-0021. The `pinned on <date>` in a withheld notice is a UTC calendar
 date.
 
@@ -100,8 +100,8 @@ date.
   same-uid editor). A write that fails mid-session stops persistence for the run (state 9, named on every
   surface; `/tools trust` may retry the rewrite) — the pins taken after it are not saved. Two sessions trusting the same host at once are last-writer-wins on that host's rows
   (the history file's residual). The PE lane's `is_symlink` is a no-op, so the symlink refusal does
-  not hold there (the lane is closed anyway); AGNOS drops `O_EXCL` on the temp's create (a plain
-  create) and has no per-fd `fsync` (a whole-fs sync stands in). A repo-local `enabled = false` that
+  not hold there (the lane is closed anyway); an AGNOS before 1.57.18 has no per-file `fsync` (every
+  filesystem is synced instead). A repo-local `enabled = false` that
   used to work is now reported as suppressed — a behaviour change, named in the CHANGELOG.
 - **Neutral** — the schema key-order sensitivity is 0.42.0's and stays: a false CHANGED withholds (closed),
   never allows; canonicalising keys before hashing is a patch candidate if a real server reorders them.

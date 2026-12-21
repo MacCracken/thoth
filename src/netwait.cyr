@@ -25,8 +25,14 @@
 # and a one-shot sat until hoosh gave up at 300 s. A comment never reaches a stream callback, so the clock here counts the frames that
 # do: past the deadline with none, the stream is ended and net_stalled() says why. Each path keeps its own clock, the job on a worker
 # and the module on the plain path, and both are read at sandhi's idle turn. Two limits are real. It catches a provider that stalled,
-# not a gateway set on holding thoth: anything sending frames keeps a turn alive. And the idle turn needs a poll, so AGNOS's floor has
-# neither: there a keep-alive still restarts the deadline, and the 300 s at hoosh's end is what ends the wait.
+# not a gateway set on holding thoth: anything sending frames keeps a turn alive. And it starts at the first byte: before that, sandhi's own
+# read deadline is the clock. AGNOS runs both since its 1.57.18; an older kernel has no fd wait, so no idle turn, and there a keep-alive still
+# restarts the deadline.
+#
+# THE PLAIN PATH POLLS TOO (0.56.4). With no second thread the call runs on this one, and nothing read the keyboard between a stream's
+# frames: on AGNOS, Esc on a silent stream waited for the next frame or the deadline. The idle turn runs on this thread, so where a surface is
+# bound it is the surface's tick as well: the indicator turns, and a stop ends the stream. The wait before the first byte, and a buffered
+# verb, still have no tick there.
 
 var NET_TICK_MS = 50;              # how long a wait goes without pumping the surface
 
@@ -224,11 +230,13 @@ var _net_pl_cb = 0;
 var _net_pl_ctx = 0;
 var _net_pl_frame = 0;
 var _net_pl_read = 0;
+var _net_pl_gen = 0;               # the surface's stop generation when the stream began
 fn _net_plain_event(unused, ev) {
     _net_pl_frame = clock_now_ms();
     return fncall2(_net_pl_cb, _net_pl_ctx, ev);
 }
 fn _net_plain_idle(unused, silent_ms) {
+    if (_net_poll != 0) { if (net_poll_now() != _net_pl_gen) { _net_stopped = 1; return 0; } }
     if (_net_stall_due(_net_pl_frame, clock_now_ms(), _net_pl_read) == 0) { return 1; }
     _net_stalled = 1;
     return 0;
@@ -395,13 +403,19 @@ fn net_stream(slot, url, h, body, len, cb, ctx, opts) {
     if (j != 0) { return _net_wait(j, slot); }
     var ms = sandhi_http_options_get_read_ms(opts);
     var o = 0;
-    if (ms > 0) { o = _net_stream_opts(a, opts, &_net_plain_idle); }
+    if ((ms > 0) || (_net_poll != 0)) { o = _net_stream_opts(a, opts, &_net_plain_idle); }
     if (o == 0) { return sandhi_http_stream_opts_a(a, url, "POST", h, body, len, cb, ctx, opts); }
+    var armed = 0;
+    if ((_net_poll != 0) && (intr_armed() == 0)) { intr_arm_tty(); armed = intr_armed(); }
     _net_pl_cb = cb;
     _net_pl_ctx = ctx;
     _net_pl_read = ms;
+    _net_pl_gen = net_poll_now();
     _net_pl_frame = clock_now_ms();
-    return sandhi_http_stream_opts_a(a, url, "POST", h, body, len, &_net_plain_event, 0, o);
+    var r = sandhi_http_stream_opts_a(a, url, "POST", h, body, len, &_net_plain_event, 0, o);
+    if (armed == 1) { intr_disarm(); }
+    if (_net_stopped == 1) { return 0; }                      # as a job left on a stop: there is no result to read
+    return r;
 }
 
 # --- a job nobody waits on (M-9): a GET on a worker while the surface runs its own loop ---------------------------------------

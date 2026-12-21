@@ -58,9 +58,9 @@ The roadmap's F13 lists the cuts still to come.
 
 ## Where it runs
 
-Linux and macOS are full. On AGNOS the protocol, sessions, tools and permissions all work, and thoth's own file tools honour the session's
-directory; whether a command started there inherits it is not proved, since AGNOS has no `chdir`. Cancelling reaches a stalled wait only at the
-next frame, because threads run inline there. Windows has no `dup2` in this floor, and `thoth acp` says so and exits 1.
+Linux and macOS are full. On AGNOS the protocol, sessions, tools and permissions all work, and the process moves to the session's directory
+(from agnos 1.57.18; before that thoth's own file tools honour it and nothing else does). thoth has no shell to start a command with there yet.
+Cancelling reaches a silent stream; a wait before the first byte runs to its deadline, because threads run inline there. Windows has no `dup2` in this floor, and `thoth acp` says so and exits 1.
 
 ## Check it
 

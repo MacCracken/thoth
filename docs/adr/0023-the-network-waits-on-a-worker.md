@@ -61,4 +61,6 @@ lives in `src/netwait.cyr`.
 
 sandhi never hands a comment to the stream callback, so a clock kept where events pass counts frames, and the idle turn this ADR already uses reads it. The job holds the clock on the worker path, and a small wrapper holds it on the plain path, which now takes idle turns as well. Past the deadline with no frame, the idle turn ends the stream and `net_stalled()` says why, so the turn can say the gateway answered and the provider did not, and the status bar stays up.
 
-Two limits. A gateway sending frames keeps a turn alive however little they carry, so this catches a stalled provider and not a gateway set on holding thoth. And the idle turn needs `fd_wait_ready`, which AGNOS's floor answers with -38, so there a keep-alive still restarts the deadline.
+Two limits. A gateway sending frames keeps a turn alive however little they carry, so this catches a stalled provider and not a gateway set on holding thoth. And the idle turn needs `fd_wait_ready`, which AGNOS has from 1.57.18; on an older kernel a keep-alive still restarts the deadline.
+
+**0.56.4:** the plain path's idle turn polls the surface too. AGNOS has no second thread, so its calls are plain ones, and Esc on a silent stream waited there for the next frame. The turn runs on the thread that owns the surface, so nothing about who touches what changes. Before the first byte there is still no tick.

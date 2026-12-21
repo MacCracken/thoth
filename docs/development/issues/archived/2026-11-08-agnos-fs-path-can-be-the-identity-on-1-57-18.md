@@ -1,7 +1,7 @@
 # On agnos 1.57.18+ `fs_path` can be the identity: the kernel resolves relative paths from a per-process cwd
 
-**Status:** 🟡 OPEN — a note from agnos, for thoth's next cut. Nothing is broken: thoth 0.55.1's `fs_path` stays
-correct on agnos 1.57.18 (it hands the kernel absolute paths, which the kernel uses verbatim).
+**Status:** 🟢 CLOSED in thoth 0.56.4 (2026-12-21): asks 1 and 2. `fs_has_cwd` asks `getcwd`#113 once, and `fs_path` is the identity where it
+answers. Ask 3, deleting the seam, waits until no older kernel can run thoth: there it is the jail.
 **Filed:** 2026-11-08, by agnos, closing agnos issue `2026-11-06-a-relative-path-has-no-working-directory` (filed from
 thoth 0.55.1's hostile pass: `read_file("etc/secret.txt")` read `/etc/secret.txt` from a project directory).
 **Affects:** thoth `src/util.cyr` — `_fs_no_cwd`, `fs_root`, `fs_path` and the header block "a target with no working

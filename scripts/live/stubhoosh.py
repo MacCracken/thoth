@@ -13,7 +13,9 @@ GET /v1/models (one model: stub-model) and GET /v1/health. The LAST user message
   think: <x>     reasoning_content, then content "answer about <x>"
   slow: <x>      60 short content deltas 0.5 s apart (a stream to stop, or to close the window on)
   call: <tool>   one tool call of that name with no arguments, then "done" once its result comes back (the result is logged)
+  slowcall: <tool> the same, sent after a 2 s pause (a turn to type ahead into)
   stall: <n>     one content delta, then only `: keep-alive` comments for n seconds: hoosh with a provider gone quiet
+  hush: <n>      one content delta, then nothing at all for n seconds: a provider gone quiet, for a run with a real hoosh in front
   md             a markdown reply (heading, bold, inline code, a list, a fenced block, a table, a quote)
   cut: <x>       content "partial answer about <x>", then finish_reason "length" (the output ceiling)
   thinkcut: <x>  reasoning_content only, then finish_reason "length" with no content (cut while thinking)
@@ -57,6 +59,8 @@ def plan(msgs):
         return "text", None, "done"
     if text.strip() == "curly":  # a command the kit cannot type: the confirm card must draw these bytes, not ASCII
         return "tool", None, "echo \u201cquoted\u201d \u2014 done"
+    if "slowcall:" in text:
+        return "slowcalltool", None, text.split("slowcall:", 1)[1].strip()
     if "call:" in text:
         return "calltool", None, text.split("call:", 1)[1].strip()
     if "read:" in text:
@@ -83,6 +87,8 @@ def plan(msgs):
         return "text", "pondering %s: first consider the premise, then weigh it, then conclude." % x, "answer about " + x
     if "stall:" in text:
         return "stall", None, text.split("stall:", 1)[1].strip()
+    if "hush:" in text:
+        return "hush", None, text.split("hush:", 1)[1].strip()
     if "slow:" in text:
         return "slow", None, None
     if text.strip() == "md":
@@ -123,9 +129,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for t in body.get("tools") or []:
             f = t.get("function", {})
             print("TOOL", f.get("name"), "|", f.get("description"), flush=True)
-        if kind == "slowtool":
+        if kind in ("slowtool", "slowcalltool"):
             time.sleep(2)
-            kind = "tool"
+            kind = kind[4:]
         tool_name, tool_args = "shell", {"command": arg}
         if kind == "readtool":
             kind, tool_name, tool_args = "tool", "read_file", {"path": arg}
@@ -178,6 +184,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     time.sleep(0.5)
                     send(b": keep-alive\n\n")
                     self.wfile.flush()
+                event({}, "stop")
+            elif kind == "hush":
+                event({"role": "assistant", "content": "quiet "})
+                time.sleep(float(arg))
                 event({}, "stop")
             elif kind == "slow":
                 event({"role": "assistant", "content": ""})

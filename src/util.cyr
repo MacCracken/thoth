@@ -4,24 +4,24 @@
 # interface and never touch the capability spine. Both src/main.cyr and the
 # test suite include this module; keep it free of top-level execution.
 
-# --- a target with no working directory (0.55.1) ---------------------------------------------------------------------
+# --- a kernel with no working directory (0.55.1) ----------------------------------------------------------------------
 #
-# Every path thoth calls project-relative leans on the kernel: `a.txt` is the project's because the process's cwd is. AGNOS has
-# no cwd, and none is to be added: "CWD is userland-owned" (its userland ABI, § 3.2). A relative name is rooted at /, and a
-# program's relative operands are its own to resolve against $PWD. thoth did not, so on AGNOS the project was the whole disk:
-# read_file("etc/x") read /etc/x, search walked every file, and only a missing checkpoint directory stopped create_file.
+# Every path thoth calls project-relative leans on the kernel: `a.txt` is the project's because the process's cwd is. AGNOS had no
+# cwd before its 1.57.18: a relative name was rooted at /, so the project was the whole disk. read_file("etc/x") read /etc/x, search
+# walked every file, and only a missing checkpoint directory stopped create_file.
 #
-# So a jail check still reads the relative spelling, and fs_path turns that spelling into what the filesystem gets. On a
-# target with a kernel cwd it is the identity. An oversized path gets its own allocation and never falls back to the relative
-# form, which on AGNOS would be the same name at the disk root.
+# So a jail check still reads the relative spelling, and fs_path turns that spelling into what the filesystem gets. Where the kernel
+# has a cwd it is the identity: always off AGNOS, and on AGNOS when getcwd#113 answers (0.56.4). On an older AGNOS kernel it is what
+# holds the jail, so it stays. An oversized path gets its own allocation and never falls back to the relative form, which there
+# would be the same name at the disk root.
 #ifdef CYRIUS_TARGET_AGNOS
-var _fs_no_cwd = 1;
+var _fs_no_cwd = 0 - 1;            # not asked yet: fs_root asks the kernel once
 #endif
 #ifndef CYRIUS_TARGET_AGNOS
 var _fs_no_cwd = 0;
 #endif
 var _fs_root_done = 0;
-var _fs_root_c = 0;                # $PWD, checked; 0 when the disk root is the project, or the target has a cwd
+var _fs_root_c = 0;                # $PWD, checked; 0 when the disk root is the project, or the kernel has a cwd
 var FS_RING_N = 8;                 # paths live at once: a rename takes two, and a tool holds one across a check
 var FS_PATH_CAP = 4200;
 var _fs_ring = 0;
@@ -49,32 +49,45 @@ fn _fs_root_from(p) {
     store8(c + n, 0);
     return c;
 }
+# fs_has_cwd: 1 when the kernel resolves a relative path from a directory of this process's. Any other answer counts as none, which keeps the
+# jail on $PWD.
+fn fs_has_cwd() {
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (_fs_no_cwd < 0) {
+        _fs_no_cwd = 1;
+        var b = alloc(4096);
+        if (b != 0) { if (sys_getcwd(b, 4096) > 0) { _fs_no_cwd = 0; } }
+    }
+    #endif
+    if (_fs_no_cwd == 0) { return 1; }
+    return 0;
+}
+# fs_enter: work in `path`, an owned absolute directory (an ACP session's). 1 on success. Where the kernel has a cwd it moves, and what thoth
+# starts inherits it. Where it has none, the root moves instead.
+fn fs_enter(path) {
+    if (fs_has_cwd() == 1) {
+        if (sys_chdir(path) != 0) { return 0; }
+        return 1;
+    }
+    _fs_root_c = _fs_root_from(path);
+    _fs_root_done = 1;
+    if (_fs_root_c == 0) { return 0; }
+    return 1;
+}
 fn fs_root() {
-    if (_fs_no_cwd == 0) { return 0; }
+    if (fs_has_cwd() == 1) { return 0; }
     if (_fs_root_done == 0) { _fs_root_done = 1; _fs_root_c = _fs_root_from(getenv("PWD")); }
     return _fs_root_c;
 }
-# fs_is_link: 1 when `path` (a Str) is a symlink. On AGNOS the stdlib's is_symlink asks readlink#70 with an 8-byte buffer, and
-# that call refuses a target longer than the buffer where Linux truncates, so a link with a target past 8 bytes read as no link
-# and every check built on it passed. lstat#102 answers with no buffer to outgrow. A path too long to ask about counts as a link:
-# the question is whether to follow it.
+# fs_is_link: 1 when `path` (a Str) is a symlink. On AGNOS a path too long to ask about counts as one: the question is whether to
+# follow it, and the stdlib's is_symlink answers 0 for a name it could not ask about.
 fn fs_is_link(path) {
     #ifdef CYRIUS_TARGET_AGNOS
-    var n = str_len(path);
-    if (n >= 4096) { return 1; }
-    var cp[4096];
-    var st[256];
-    memcpy(&cp, str_data(path), n);
-    store8(&cp + n, 0);
-    if (sys_lstat(&cp, n, &st) != 0) { return 0; }
-    if ((load64(&st + STAT_MODE) & 0xF000) == 0xA000) { return 1; }
-    return 0;
+    if (str_len(path) >= 4096) { return 1; }
     #endif
-    #ifndef CYRIUS_TARGET_AGNOS
     return is_symlink(path);
-    #endif
 }
-# fs_path: where a relative path really is. An absolute path, and any path on a target with a cwd, is itself. The result stays
+# fs_path: where a relative path really is. An absolute path, and any path where the kernel has a cwd, is itself. The result stays
 # good for the next FS_RING_N calls.
 fn fs_path(path) {
     var r = fs_root();
@@ -147,7 +160,7 @@ fn _ring_emit(ptr, n) { if (_ring_sink != 0) { fncall2(_ring_sink, ptr, n); } re
 # emit_err / emit_err_n: ALWAYS write to stderr (fd 2), ignoring _out_mode. One-shot
 # diagnostics (a transport/HTTP error, a denied authorization, an empty reply) go
 # here so stdout stays the clean answer channel for piping/`thoth | thoth` chaining.
-fn emit_err(s) { syscall(SYS_WRITE, 2, s, strlen(s)); return 0; }
+fn emit_err(s) { sys_write(2, s, strlen(s)); return 0; }       # sys_write, not the raw call: AGNOS reads a fourth argument, and a stale one is a write that may drop
 
 # --- notices that must land on EVERY surface (0.44.2) --------------------------------------------------
 #
@@ -176,7 +189,7 @@ fn note_emit_int(n) {
     store8(&b + l, 0);
     return note_emit(&b);
 }
-fn emit_err_n(ptr, n) { syscall(SYS_WRITE, 2, ptr, n); return 0; }
+fn emit_err_n(ptr, n) { sys_write(2, ptr, n); return 0; }
 # note_emit_role (0.52.6): a notice's role-coloured LEAD — ui_emit where the normal channel draws, stderr (uncoloured)
 # where it is a discard. `ui_emit(ROLE_RED, "  [toolpin] WITHHELD ")` followed by note_* lost exactly that lead under
 # OUT_NULL, so one-shot's stderr and the window's terminal got a bare tool name with no word of what happened to it.
@@ -599,8 +612,8 @@ fn file_exists_noblock(path) {
 # atomic_tmp_open (0.53.3): a fresh file beside `path`, created exclusively at `mode`, for a write that ends in a rename: the
 # old file stands until the new one is whole, and a symlink at `path` is replaced, never followed. Returns the descriptor
 # (its name in atomic_tmp_path(), good until the next call), or -1. atomic_tmp_commit: fsync, close and rename, unlinking
-# the temp on any failure; atomic_tmp_abort: close and unlink. Portability, named: AGNOS drops O_EXCL (a plain create) and
-# fsyncs the whole fs; Windows's rename is MoveFileEx(REPLACE_EXISTING).
+# the temp on any failure; atomic_tmp_abort: close and unlink. Portability, named: a kernel before agnos 1.57.18 creates it 0644 and
+# syncs every filesystem; Windows's rename is MoveFileEx(REPLACE_EXISTING).
 var _atomic_tmp = 0;
 var _atomic_tmp_cap = 0;
 fn atomic_tmp_path() { return _atomic_tmp; }
@@ -931,7 +944,7 @@ fn oprintln(s) {
     if (_out_mode == OUT_RING) { _ring_emit(s, strlen(s)); _ring_emit("\n", 1); return 0; }
     if (_out_mode == OUT_NULL) { return 0; }
     if (_frame_depth > 0) { _frame_put(s, strlen(s)); return _frame_put("\n", 1); }
-    fd1_all(s, strlen(s));                      # 0.55.2: not println, whose one write takes 64 bytes of a channel and skips the console's filter
+    fd1_all(s, strlen(s));                      # 0.55.2: not println, whose one write may be a part of it and skips the console's glyph table
     fd1_all("\n", 1);
     return 0;
 }
@@ -960,7 +973,7 @@ fn read_line(buf, maxlen) {
     while (ret == (0 - 2)) {
         if (_rl_pos >= _rl_len) {
             _rl_pos = 0;
-            _rl_len = syscall(SYS_READ, 0, &_rl_buf, 4095);
+            _rl_len = sys_read(0, &_rl_buf, 4095);           # 0.56.4: not the raw call: AGNOS reads a fourth argument, and a stale one is a read that does not wait
             # A read error (negative) is treated as EOF intentionally: with no
             # buffered input there is nothing to recover, so we end the line /
             # session rather than spin re-reading a persistently failing fd.

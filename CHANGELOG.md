@@ -4,6 +4,46 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.56.4] - 2026-12-21
+
+**Repair batch 22: what AGNOS closed.** agnos 1.57.18 gave its programs a working directory, a console that is most of a terminal, channels that wait and an fd that can be waited on. thoth stood in for each, and now uses the kernel's.
+
+**What changes for you, on AGNOS:**
+
+- **The screen looks like thoth.** Rules, boxes and corners are drawn as lines, accents and `·` and `…` show, and the cursor is the console's own. It was ASCII. A character the console's font lacks, `—` or `●` or the spinner, is drawn as the nearest one it has.
+- **It is quicker.** Frames are no longer copied to the serial port: a 20 KB reply is on the screen in 1 s, down from 2.7.
+- **Esc stops a silent reply in under half a second.** It waited for the model's next word or the deadline, 11 s in the same test. The indicator turns through the silence too, and an editor's cancel reaches one.
+- **`thoth acp` moves to the session's directory,** and so will anything it starts.
+- **Stores are 0600 there,** as everywhere else: conversations, tool pins, history and logs. They were 0644. An existing input history or log keeps its mode.
+- **The full screen needs agnos 1.57.18.** On an older kernel thoth says so and is the line REPL. The project jail holds on both.
+
+### Fixed
+
+- **A slow terminal loses nothing.** On a terminal channel thoth kept to a rate and lost bytes when the emulator looked away. The kernel now holds the writer, and the pacing is gone.
+- **Reads and writes of the standard streams** passed AGNOS no fourth argument, so whether one waited depended on the call before it.
+- `--help`, the config example, the guides and four ADRs no longer say that AGNOS drops a file's mode, syncs the whole disk or cannot wait on an fd.
+
+### Changed
+
+- `src/term.cyr`'s console filter, which tracked a cursor, a grid and colours, is a table of glyphs. It is held to the kernel's own font by a test.
+- `scripts/live/agnos-tui.py` reads the framebuffer cell by cell, since the serial log no longer carries the frame. It checks the glyphs and the cursor, and a stream that goes silent.
+- `scripts/live/agnos-hostile.py` also checks each store's mode on the disk, a cancel in a silent stream, and a second session in another directory.
+- `scripts/live/stubhoosh.py` has `hush: N`, a provider that says one word and stops.
+- Both filings from agnos are closed, in `docs/development/issues/archived/`.
+
+### Known
+
+- **On AGNOS, the turn after an Esc waits for hoosh,** about 6 s after a flowing reply and up to 15 s after a silent one, as it did before. hoosh serves one request at a time there and learns late that the last client left, partly because agnos goes on taking bytes for a closed connection. Both are on the roadmap's waiting table.
+
+### Verified
+
+- 990 (gui) + 2760 (core) + 2175 (agent) + 1060 (tui) + 190 (render) = 7,175 assertions, 0 failures, on Linux with stdin closed and held open, under `qemu-aarch64` and on a Raspberry Pi. macOS passes natively (7,116).
+- **On AGNOS** (1.57.20): ring 3, `--turn` (hoosh 2.12.5, daimon 2.5.6), `--hostile` (204 runs, and the stores once more with the input history, 0 flagged) and `--tui` (75 steps) pass. 0.56.3 fails 9 of the same steps.
+- **On agnos 1.57.17:** the jail class of the hostile pass, 0 flagged, so the older kernel's jail still holds, and the full screen refuses with its reason.
+- Twenty fixes were broken again on purpose, and the suites caught every one.
+- `hostile-wire.py` flags none of its 151 scenarios and `acp-drive.py` passes, on Linux and macOS. The TUI was driven live in a pty, and the window on a headless compositor.
+- **Not run:** iron, and Windows past the build lane.
+
 ## [0.56.3] - 2026-12-20
 
 **Repair batch 21: what comes back, what you type, and the command line,** tested against the real Anthropic and OpenAI APIs. hoosh 2.12.5 is repaired with it: OpenAI's models from GPT-5.2 up refused every request.

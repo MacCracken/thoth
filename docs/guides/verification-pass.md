@@ -34,6 +34,7 @@ rsync -a --delete --exclude /build --exclude /.thoth/config.cyml ./ ecb:thoth-ve
   cleared under `exec timeout 20 thoth`. An agent's Bash tool hands every child an ignored SIGPIPE. Run a signal repro without the wrapper, against a control binary.
 - **Hold stdin open with a FIFO, not `sleep N |`.** A stray `sleep` breaks `ptydrive.py`'s `gone sleep`. Kill strays by pid, never with `pkill -f` or `pkill -x`.
 - **A config file with `---` fences reads as no config at all,** so an A/B on it shows nothing.
+- **Two copies of one suite share files in `/tmp`,** by fixed names, and running them at once fails a few checks at random, or crashes one. Different suites can run side by side. For copies of the same one, give each its own `/tmp`: `bwrap --dev-bind / / --tmpfs /tmp build/t`. `root's are accepted` fails under it, because the sandbox shows root's files as nobody's.
 
 ## V-1 — The real spine
 
@@ -280,9 +281,19 @@ The TUI has its own lane, and belongs in every release that touches a surface, `
 ./scripts/agnos-run.sh --tui
 ```
 
-It boots once and drives thoth from QEMU's keyboard, through the real agnsh: typing, a turn, recall, the chords, the tree and picker, a long reply, Esc, a confirm, `/quit`, then the other tiers, and a ring-3 emulator on a `#97` channel. A real puka window runs between them. The steps replay the serial log into a grid, and the framebuffer lands as PNGs in `/var/tmp/thoth-agnos-tui`. Look at them: the serial log cannot show what the console refused to draw, and that is how the caret's lost background was found. Text markers cannot see a dropped record either, so check the `EMU exit ... bytes` count against the last run. It moves with how fast the stream arrives, since each arrival is a repaint: 231,700 to 241,500 over three runs on 2026-12-20, one thoth with two hooshes. To tell a loss from that, drive both builds through the same keys in a pty of the same size and compare the logs' sizes: they were equal to the byte.
+It boots once and drives thoth from QEMU's keyboard, through the real agnsh: typing, a turn, recall, the chords, the tree and picker, a long reply, Esc in a stream and in a silent one, a confirm, `/quit`, then the other tiers, and a ring-3 emulator on a `#97` channel. A real puka window runs between them. The frame is not on the serial log, so the steps read QEMU's screendump: each cell is matched against the font the kernel draws from, which gives the text, the cursor, and any glyph the console did not have. The PNGs and the text land in `/var/tmp/thoth-agnos-tui`. Look at the PNGs: the text has no colour. On the channel, a frame's rows and a numbered 20 KB reply are checked for losses, the reply against an emulator that looks away for 250 ms at a time.
 
-The hostile pass boots once and works through the audit's attacks: the 151 wire scenarios, a gateway going silent at each stage, the jail, the capture, the stores and real repositories read through sit. Each run gets its own `HOME` and `PWD` through `tests/agnos/hostile.cyr`, and the verdicts come from the wire, the exit status and the image read back after the run. The report is `/var/tmp/thoth-agnos-hostile/report.txt`. `THOTH_HOSTILE_ONLY=jail` runs one class, about a minute. Every store has a control that must write it: on the first pass the session control wrote nothing, so four "held" session attacks had proved nothing, and sessions now run in the line REPL on a scripted stdin. A scenario added to the kit needs an expectation in `EXPECT`, or a regression only scrolls past.
+**An older kernel** is one `git archive` away, and its jail is thoth's own work ([note 005](../architecture/005-a-relative-path-is-not-the-kernels-to-resolve.md)). Run this when `src/util.cyr`'s path seam or a tool's path changes:
+
+```bash
+mkdir -p /var/tmp/agnos-1.57.17 && git -C ../agnos archive 1.57.17 | tar -x -C /var/tmp/agnos-1.57.17
+```
+
+```bash
+AGNOS_REPO=/var/tmp/agnos-1.57.17 SIBLINGS_ROOT="$PWD/.." THOTH_HOSTILE_ONLY=jail ./scripts/agnos-run.sh --hostile
+```
+
+The hostile pass boots once and works through the audit's attacks: the 151 wire scenarios, a gateway going silent at each stage, the jail, the capture, the stores and their modes on the disk, an editor's session, and real repositories read through sit. Each run gets its own `HOME` and `PWD` through `tests/agnos/hostile.cyr`, and the verdicts come from the wire, the exit status and the image read back after the run. The report is `/var/tmp/thoth-agnos-hostile/report.txt`. `THOTH_HOSTILE_ONLY=jail` runs one class, about a minute. Every store has a control that must write it: on the first pass the session control wrote nothing, so four "held" session attacks had proved nothing, and sessions now run in the line REPL on a scripted stdin. A scenario added to the kit needs an expectation in `EXPECT`, or a regression only scrolls past.
 
 Run it serially. The harness writes one log per name and overwrites it, so a parallel run can read another's failed boot as its own. To check that a pass means something, give it a wrong expect string and watch it fail.
 

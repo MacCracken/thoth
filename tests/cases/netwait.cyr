@@ -735,6 +735,48 @@ fn test_net_stall() {
     assert_eq(net_stalled(), 1, "worker path: the stall is named");
     assert_eq(net_stopped(), 0, "...and is not a stop");
     assert(el < 2500, "...at the deadline");
+    # a surface bound and no second thread, which is AGNOS: the call runs here, and its idle turn is the surface's tick (0.56.4)
+    var sv_tc = THREADS_CONCURRENT;
+    THREADS_CONCURRENT = 0;
+    _nt_arm(0);
+    _nts_go(1, 60, 200);
+    t0 = clock_now_ms();
+    sr = _nts_stream(url, h, opts);
+    el = clock_now_ms() - t0;
+    _nts_end();
+    assert_eq(net_stalled(), 1, "no second thread: the stall is named");
+    assert_eq(net_stopped(), 0, "...and is not a stop");
+    assert(el < 2500, "...at the deadline");
+    assert(_nt_calls >= 5, "...and the surface was polled through the silence: it was not, and Esc went unread");
+    _nt_arm(4);
+    _nts_go(1, 60, 200);
+    t0 = clock_now_ms();
+    sr = _nts_stream(url, h, opts);
+    el = clock_now_ms() - t0;
+    _nts_end();
+    assert_eq(net_stopped(), 1, "no second thread: a stop in the silence ends the stream");
+    assert_eq(net_stalled(), 0, "...as a stop, not a stall");
+    assert_eq(sr, 0, "...with no result to read, as a job left on a stop has none");
+    assert_eq(_nt_ev_n, 1, "...and what had arrived was handed over");
+    assert(el < 450, "...before the deadline");
+    # with no deadline there is no stall, and the stop is the only way out
+    var forever = sandhi_http_options_new();
+    sandhi_http_options_read_ms(forever, 0);
+    _nt_arm(4);
+    _nts_go(1, 20, 200);
+    t0 = clock_now_ms();
+    sr = _nts_stream(url, h, forever);
+    el = clock_now_ms() - t0;
+    _nts_end();
+    assert_eq(net_stopped(), 1, "[hoosh].timeout_ms = 0: a stop still ends it");
+    assert(el < 1500, "...at the next tick");
+    _nt_disarm();
+    _nts_go(3, 0, 50);
+    sr = _nts_stream(url, h, opts);
+    _nts_end();
+    assert_eq(net_stopped(), 0, "with no surface bound the next stream starts clear");
+    assert_eq(_nt_ev_n, 3, "...and runs to its end");
+    THREADS_CONCURRENT = sv_tc;
     # frames keep a stream alive however long it runs, and a clean end clears the word
     _nts_go(8, 0, 200);
     t0 = clock_now_ms();

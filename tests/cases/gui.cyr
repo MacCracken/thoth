@@ -3712,6 +3712,32 @@ fn test_gmd_index() {
 }
 
 # Esc in an idle window (0.56.3): the first asks, the second closes.
+# test_con_font (0.56.4): the AGNOS console draws from the font vendored here, so the glyph table can be held to it: it replaces nothing the
+# font has, and offers nothing the font lacks.
+fn test_con_font() {
+    test_group("the console's glyph table agrees with the console's font (term.cyr, 0.56.4)");
+    kashi_font_init();
+    var cp = 32;
+    var had = 0;
+    var missing = 0;
+    var n = 0;
+    while (cp < 0x11000) {
+        var g = term_con_glyph(cp);
+        if (g != 0) {
+            n = n + 1;
+            if (kashi_cp437_from_unicode(cp) != 0) { had = had + 1; }
+            if (kashi_cp437_from_unicode(g) == 0) { missing = missing + 1; }
+        }
+        cp = cp + 1;
+    }
+    assert(n > 300, "premise: the table answers for the characters it knows");
+    assert_eq(had, 0, "no character the font has is replaced");
+    assert_eq(missing, 0, "every replacement is one the font has");
+    assert_eq(term_con_glyph(0 - 1), 0, "a negative codepoint is nobody's");
+    assert_eq(term_con_glyph(0x1F600), 0, "nor is one past the table");
+    return 0;
+}
+
 fn test_gesc() {
     test_group("Esc asks before it closes the window (ginput.cyr, 0.56.3)");
     gesc_reset(); _gesc_turn_end = 0;

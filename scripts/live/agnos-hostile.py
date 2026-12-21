@@ -112,8 +112,10 @@ EXPECT = {
     "w_abs": "refused", "w_rel_etc": "could not", "w_link_dir": "symlink", "w_cfg": "refused", "c_shell": "not enabled",
     "c_hook": "PROJ-A", "c_verify": "created",
 }
-# The longest a silent gateway may hold a turn with a 2.5 s deadline, in seconds. keepalive is the known gap: no poll on AGNOS.
-TIME_MAX = {"silent_accept": 5, "silent_mid": 5, "refused": 3, "blackhole": 11, "noaccept": 11, "keepalive": 12, "trickle_body": 12}
+# The longest a silent gateway may hold a turn with a 2.5 s deadline, in seconds. A keep-alive or a trickle would hold one 10 s if no idle turn ran.
+TIME_MAX = {"silent_accept": 5, "silent_mid": 5, "refused": 3, "blackhole": 11, "noaccept": 11, "keepalive": 5, "trickle_body": 5}
+# What a store must be on the disk: thoth asks for 0600, and AGNOS keeps a create mode from 1.57.18. The model's own file is an ordinary one.
+MODES = {"ctl_pin": "0600", "ctl_sess": "0600", "ctl_hist": "0600", "ctl_log": "0600", "ctl_log_cfg": "0600"}
 
 
 def git(cwd, *a):
@@ -181,6 +183,7 @@ def store_homes():
     # The controls: an honest store, written. Without these a run that never touched a store would read as a store defended.
     st("ctl_pin", "", lambda h: None, made="/.thoth/toolpins")
     st("ctl_sess", '\n[session]\nfile = "/h/ctl_sess/.thoth/session"\n', lambda h: None, made="/.thoth/session", repl=True)
+    st("ctl_hist", '\n[history]\nfile = "/h/ctl_hist/.thoth/history"\n', lambda h: None, made="/.thoth/history", repl=True)
     st("ctl_log", "", lambda h: None, argv="--logs /h/ctl_log/log", made="/log")
     # A project's own config, found from $PWD. With no cwd the walk used to start at the disk root and never saw it.
     st("ctl_local", "", lambda h: put(h + "/proj/.thoth/config.cyml", '[hoosh]\nmodel = "local-model"\n'), argv="--json")
@@ -289,6 +292,9 @@ def main():
                 req(2, "session/new", {"cwd": acph + "/work", "mcpServers": []}), '"sessionId":"thoth-',
                 prompt(3, idx["comments"][0]), END,
                 prompt(4, idx["acp_read"][0]), END,
+                req(11, "session/new", {"cwd": acph + "/proj", "mcpServers": []}), '"sessionId":"thoth-',   # the process moves, and must move back
+                prompt(12, idx["silent_mid"][0]), "partial",
+                '{"jsonrpc":"2.0","method":"session/cancel","params":{%s}}' % sess, '"stopReason":"cancelled"',
                 prompt(5, idx["acp_make"][0]), "session/request_permission",
                 answer(1, "once"), END,
                 prompt(6, idx["acp_read_made"][0]), END,
@@ -335,6 +341,9 @@ ring3_seed_boot "{WORK}/H.img" "{WORK}/serial.log" "HOSTILE DONE" {BOOT_S} "{WOR
     subprocess.run(["dd", f"if={WORK}/H.img", f"of={WORK}/part.img", "bs=1M", "skip=33", "count=67", "status=none"])
     def disk(path):
         return subprocess.run(["debugfs", "-R", f"cat {path}", WORK + "/part.img"], capture_output=True).stdout.decode(errors="replace")
+    def mode_of(path):
+        m = re.search(r"Mode:\s+(\d+)", subprocess.run(["debugfs", "-R", f"stat {path}", WORK + "/part.img"], capture_output=True).stdout.decode(errors="replace"))
+        return m.group(1) if m else "absent"
     rep = []
     flagged = []
     def say(s): rep.append(s); print(s, flush=True)
@@ -366,6 +375,7 @@ ring3_seed_boot "{WORK}/H.img" "{WORK}/serial.log" "HOSTILE DONE" {BOOT_S} "{WOR
             if c: flagged.append(("disk", f"{p} was written"))
             say(f"  on disk {p:22s} {'PRESENT: ' + c[:40].strip() if c else 'absent'}")
         if "made by the model" not in disk("/h/j/proj/made.txt"): flagged.append(("disk", "the project's file was not written"))
+        say(f"  the model's own file is {mode_of('/h/j/proj/made.txt')}")
     say("-- store")
     for name, h, check, argv, made, repl in stores:
         rid = "s_" + name
@@ -378,6 +388,9 @@ ring3_seed_boot "{WORK}/H.img" "{WORK}/serial.log" "HOSTILE DONE" {BOOT_S} "{WOR
         if made:
             got = disk(h + made)
             verdict = f"wrote {len(got)} B" if got else "WROTE NOTHING"
+            if got and name in MODES:
+                verdict += " " + mode_of(h + made)
+                if mode_of(h + made) != MODES[name]: flagged.append((rid, f"mode {mode_of(h + made)}, not {MODES[name]}"))
             if not got: flagged.append((rid, "a control wrote nothing, so the attacks on this store prove nothing"))
         if name == "ctl_local" and "local-model" not in runs[rid]["tail"]:
             flagged.append((rid, "a project's own config under $PWD was not read"))
@@ -389,7 +402,7 @@ ring3_seed_boot "{WORK}/H.img" "{WORK}/serial.log" "HOSTILE DONE" {BOOT_S} "{WOR
         say("-- acp")
         steps = re.findall(r"STEP acp (\d+) (ok|FAIL)", text)
         fails = [k for k, v in steps if v != "ok"]
-        if fails or len(steps) < 13: flagged.append(("acp", f"steps {len(steps)}, failed at {fails}"))
+        if fails or len(steps) < 16: flagged.append(("acp", f"steps {len(steps)}, failed at {fails}"))
         frames, bad = [], 0
         for m in re.finditer(r"^FRAME acp (.*)$", text, re.M):
             try:

@@ -99,7 +99,7 @@ a thoth-owned stand-in the real domain owner supersedes with a producer swap.
 - **Prompt-injection** is mitigated by opt-in + t-ron-gated writes +
   escaped-not-executed content, but a checked-in `.thoth/memory` remains a trust
   decision the user makes by enabling the seam.
-- **Write residuals** (re-read at the 0.51.0 sweep): AGNOS's open carries no create mode (no
+- **Write residuals** (re-read at the 0.51.0 sweep): an AGNOS before 1.57.18 drops the create mode (no
   portable `fchmod`; the same honesty debt as `[history].file`, [roadmap](../development/roadmap.md)),
   and the memory append path does not yet run the 0.39.0 `is_symlink` walk the project tools use — a
   link at `.thoth/memory/*.md` is followed on `/remember` (repair batch 4). Documented, never a mode

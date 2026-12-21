@@ -91,5 +91,5 @@ bytes written)`, counts via `diff_stats`); the colored diff card in the feed fol
     stdlib `file_create_exclusive` (**0.32.0**, cyrius 6.4.57) — a true kernel existence check, independent of
     read permission (`file_exists` alone is only an `O_RDONLY` readability probe and would miss a
     writable-but-unreadable file) that also refuses a trailing symlink. POSIX enforces it atomically via
-    `O_CREAT|O_EXCL`; AGNOS (no `AO_*` exclusive bit) and Windows (`O_EXCL`→`CREATE_NEW` not yet mapped) degrade
-    to a `file_exists`+create — that per-target handling now lives in the stdlib, not thoth's tool.
+    `O_CREAT|O_EXCL`, and AGNOS and Windows through their own exclusive-create bits — that per-target handling
+    lives in the stdlib, not thoth's tool.

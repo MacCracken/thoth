@@ -684,7 +684,7 @@ fn _tui_paste_slurp() {
     var c[8];
     var go = 1;
     while (go == 1) {
-        if (syscall(SYS_READ, 0, &c, 1) <= 0) {
+        if (sys_read(0, &c, 1) <= 0) {
             var j = 0;
             while (j < m) { _paste_commit(_paste_end(j)); j = j + 1; }   # EOF mid-marker: keep the partial as content
             go = 0;
@@ -776,7 +776,7 @@ fn _tui_getb(out) {
         if (term_key_getb(out, 0 - 1) == 1) { return 1; }
         return 0;
     }
-    if (syscall(SYS_READ, 0, out, 1) <= 0) { return 0; }
+    if (sys_read(0, out, 1) <= 0) { return 0; }
     return 1;
 }
 
@@ -1797,11 +1797,6 @@ fn tui_draw_rule(row, cols) {
 # segment. Called after any paint that left the cursor elsewhere (the feed, the spinner) so it returns to
 # where you type.
 fn tui_park_cursor() {
-    _tui_park_place();
-    term_caret();                                                 # 0.55.2: the AGNOS console draws no cursor of its own
-    return 0;
-}
-fn _tui_park_place() {
     if (_mpick_active == 1) { _tui_park_pick(); return 0; }       # 0.24.0: while picking, the cursor lives at the query caret
     if (_fsearch_active == 1) { _tui_park_search(); return 0; }   # 0.18.4: while searching, the cursor lives at the query caret (covers WINCH / /theme / /find full-repaints)
     var total = _comp_total_rows();
@@ -2408,8 +2403,8 @@ fn feed_stream_tick() {
     spin_advance();
     feed_repaint();
     spin_paint();
-    # 0.55.2: the AGNOS console mirrors every byte to COM1, so a frame can cost more than the budget. A paint takes a quarter of the stream
-    # at most, or the reply waits on its own repaints: 20 KB took over 90 s on a 128x64 grid.
+    # 0.55.2: the AGNOS console draws a frame before the write returns, so one can cost more than the budget. A paint takes a quarter of the stream
+    # at most, or the reply waits on its own repaints.
     if (term_con_on() == 1) {
         var after = clock_now_ms();
         _stream_hold_ms = after + ((after - now) * 3);
@@ -3071,7 +3066,10 @@ fn _tui_mouse_click() {
 # is interactive terminal control — verify on a live TTY (`--tier=rich`), not piped.
 fn tui_loop() {
     if (term_isatty(0) == 0) { return repl_loop(); }
-    if (term_raw(0) < 0) { return repl_loop(); }   # no raw mode -> degrade to the REPL
+    if (term_raw(0) < 0) {                         # no raw mode -> degrade to the REPL
+        if (term_too_old() == 1) { emit_err("thoth: the full-screen interface needs agnos 1.57.18 or later; this is the line REPL\n"); }
+        return repl_loop();
+    }
     # Block SIGINT for the whole TUI session (sigprocmask via signalfd). The dispatch
     # window runs in COOKED mode (ISIG on) so a Ctrl-C there would otherwise raise
     # SIGINT and, with no handler, kill us WITH the alt-screen up + scroll region set
@@ -3114,7 +3112,7 @@ fn tui_loop() {
     # (0.50.1): the greeting box states the outcome on its history row — the bound path + how many were
     # recalled, or the red "cannot write" — where a separate feed line under the box used to (the 0.48.0 session
     # row's precedent). The row asserts no file mode: 0600 is the best-effort CREATE mode (src/inhist.cyr — not
-    # guaranteed for a pre-existing file or on the AGNOS frozen ABI). Off entirely when [history].file is unset.
+    # guaranteed for a pre-existing file or on an AGNOS before 1.57.18). Off entirely when [history].file is unset.
     var _hpath = config_history_file();
     if (_hpath != 0) {
         inhist_persist_init(_hpath);

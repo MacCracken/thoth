@@ -120,8 +120,7 @@ and 5 makes it pleasant. The gap numbers are [`gap-review.md`](gap-review.md)'s,
 
 | Version | Arc | Gate |
 |---|---|---|
-| 0.56.4 | [**Repair batch 22**](#repair-batches) | none |
-| 0.56.x | [**F13 — ACP server mode**](#056x--f13-acp-server-mode): its remaining cuts, after the batches | none |
+| 0.56.x | [**F13 — ACP server mode**](#056x--f13-acp-server-mode): its remaining cuts | none |
 | 0.57.x | [**F8 — the AGNOS window**](#057x--f8-the-agnos-window) | a stable setu contract |
 | 0.58.x | [**F9 — untrusted reads through the subagent context**](#058x--f9-untrusted-reads-through-the-subagent-context) | ruling: gap-review question 2 |
 | 0.59.x | [**F11 — git write operations through sit**](#059x--f11-git-write-operations-through-sit) | ruling: question 3 |
@@ -131,16 +130,7 @@ and 5 makes it pleasant. The gap numbers are [`gap-review.md`](gap-review.md)'s,
 
 ### Repair batches
 
-What is left of the 2026-12-20 review.
-
-**Batch 22 → 0.56.4 — what AGNOS closed**
-
-The kernel side is agnos 1.57.18 and the stdlib side cyrius 6.7.22, which the pin has now. cyrius tested its half against a scripted kernel, so thoth's runs may be its first on a real one.
-
-1. `fs_path` becomes the identity where `sys_getcwd` answers, and stays as it is on an older kernel, where removing it would reopen the disk root to the jail. An ACP session's directory also moves with `sys_chdir`, for the commands it starts.
-2. The console filter drops the rows the kernel now draws, and thoth opts its frames out of the serial mirror (`sys_console_mode`): agnos measured an 8.6 KB frame at about 220 ms with it and 35 ms without. Both asks are written up in [`issues/`](issues/).
-3. The stall deadline should run there now (`fd_wait_ready`). Prove it, and correct the comments and `--help` text that say a file cannot be created 0600, that `fsync` takes the whole disk, and that no fd can be waited on.
-4. `src/term.cyr`'s literal `syscall(97, 7, …)` is `sys_chan_winsz`, and `fd1_write`'s pacing may not be needed now that a full channel holds its writer.
+None is scheduled. The next batch takes the number 23.
 
 ### 0.56.x — F13: ACP server mode
 
@@ -154,7 +144,6 @@ The rest of the arc, in the order an editor feels it. **Gate:** none.
 - **Config options**: model and persona switching, which is thoth's signature, as `config_option_update`. ACP is retiring modes, so no `current_mode_update`.
 - **`usage_update`**: context use and cost, from the tally the status bar has.
 - **The editor's `fs/*` and `terminal/*`** last, if at all: the v2 preview (2026-11-20) removes them.
-- **On AGNOS, a command's working directory**, with batch 22.
 
 ### 0.57.x — F8: the AGNOS window
 
@@ -217,6 +206,7 @@ and answers with its exit status. Without this thoth can edit on AGNOS and canno
 4. **One side asks.** `-c` runs in agnsh's `auto` mode unless told otherwise, so thoth's gate is the only prompt, and it has to stand in front of `poweroff`, `reboot` and `halt`, which `-c` also runs.
 
 The capture (`src/exec.cyr`) needs its AGNOS half: the output, the deadline and a stop. The kernel calls for it are in the floor (`lib/process_agnos.cyr`).
+A child inherits thoth's directory, but one started with a `PWD=` begins there instead, so its environment must carry the session's or none.
 
 **Voice / mic** — mic → speech-to-text and read-back. The read-back half exists: hoosh 2.12.2 serves `POST /v1/audio/speech` and the stdlib's `vani` plays it. No AGNOS domain recognises speech yet. The **bhava** mood loop
 no longer waits on a port: it is a candidate, gap 23 in [`gap-review.md`](gap-review.md).
@@ -240,10 +230,11 @@ re-vendor patch with a line-anchored needle in `tests/cases/vendor.cyr`.
 
 | Owner | What | Checked against | thoth's half |
 |---|---|---|---|
-| **hoosh** | multimodal content parts: `_build_anthropic_body_x` reads `content` as a string (`src/lib/provider.cyr:549`) and a plain `{role,content}` passes through verbatim, so an OpenAI-shaped `image_url` part is never translated to Anthropic `image` / Gemini `inline_data`; the per-model `vision` bit is there (the compiled table, and each live catalog entry's `capabilities.vision`) — the prerequisite for candidate F10 | hoosh **2.12.4** | none yet — thoth sends text only |
+| **hoosh** | multimodal content parts: `_build_anthropic_body_x` reads `content` as a string (`src/lib/provider.cyr:722`) and a plain `{role,content}` passes through verbatim, so an OpenAI-shaped `image_url` part is never translated to Anthropic `image` / Gemini `inline_data`; the per-model `vision` bit is there (the compiled table, and each live catalog entry's `capabilities.vision`) — the prerequisite for candidate F10 | hoosh **2.12.5** | none yet — thoth sends text only |
 | **hoosh** | an OpenAI **Responses API** path. Measured on the real API on 2026-12-20: gpt-6-astra, 6.1-sol, 6.2-sol, 6.2-astra and 6.3-astra take no tools on Chat Completions at all, and the rest from gpt-5.4 up take them only with reasoning off, which hoosh 2.12.5 asks for by itself. So thoth's loop cannot drive the first five, and runs the rest without reasoning | hoosh **2.12.5** | none: pick another model for agentic turns, or `[hoosh].tools = false` for a plain one |
-| **hoosh** | `reasoning_effort` on **Gemini and Ollama**: mapped to Anthropic thinking and forwarded to OpenAI-compatible reasoning models, but not to Gemini's `thinkingConfig` or Ollama's `think` | hoosh **2.12.4** | done — thoth sends `reasoning_effort`; the row lights up when hoosh maps it |
-| **hoosh** | **prompt caching**: it never sends `cache_control`, so Anthropic caches nothing and every round pays full price for the whole prefix (gap 10). Its roadmap has the counting half only: `cache_creation_input_tokens` / `cache_read_input_tokens` and the cached-input rates | hoosh **2.12.4** | none — thoth prices from `[pricing]`, which has no cache rate either |
+| **hoosh** | `reasoning_effort` on **Gemini and Ollama**: mapped to Anthropic thinking and forwarded to OpenAI-compatible reasoning models, but not to Gemini's `thinkingConfig` or Ollama's `think` | hoosh **2.12.5** | done — thoth sends `reasoning_effort`; the row lights up when hoosh maps it |
+| **hoosh** | **prompt caching**: it never sends `cache_control`, so Anthropic caches nothing and every round pays full price for the whole prefix (gap 10). Its roadmap has the counting half only: `cache_creation_input_tokens` / `cache_read_input_tokens` and the cached-input rates | hoosh **2.12.5** | none — thoth prices from `[pricing]`, which has no cache rate either |
+| **hoosh** | on AGNOS it serves one request at a time, and it learns that a client has left a silent stream only when it writes its next keep-alive, up to 15 s later. So the turn after an Esc on a silent reply waits for that. (After a flowing one it is agnos's closed connections, below.) Everywhere, those seconds are a worker and the provider's time spent for nobody. Looking at the client's socket in the idle turn would end both | hoosh **2.12.5** | done: Esc returns to the composer at once, and the next turn waits in its turn |
 | **sit** | `_status_blob_differs` inflates every tracked blob, 84% of a probe in zlib; `.git/index` stat data would spare it. `sit_repo_close` returns nothing to the heap | sit **1.13.5** | done: the walk runs in a child, and sankoch 2.10.2 took it from 9.4 s to 1.9 s over 4,454 files |
 | **puka** | no size on its child's terminal (its wrapper shipped in cyrius 6.7.22, and puka plans it for 0.8.6), and a line discipline a child cannot step out of, so Esc, the arrows and the Ctrl keys never reach a program. thoth takes a size to mean keys, so the two must land together: a sized, cooked puka would give a TUI with none of them | puka **0.7.3** | done: an unsized end keeps the line REPL, and `--tui` runs a real puka window |
 | **mneme** | `mneme_create_note` answers "Failed to create note" for a title it already holds, so `/remember` of a fact already saved reads as a failed write | mneme **1.3.0** | the message is true: nothing new was written |
@@ -255,7 +246,8 @@ re-vendor patch with a line-anchored needle in `tests/cases/vendor.cyr`.
 | **t-ron / sit** | the Windows lane's blockers, every one in a vendored bundle and none reached by a thoth call: t-ron's `sighup_init` (`SIGHUP`, `SIG_BLOCK`, `SIG_SETMASK`), and POSIX-only paths sit 1.13.5 does not gate (`SYS_GETEUID`, `SYS_FCHMOD`, `SYS_GETCWD`, `O_CLOEXEC`, `O_NONBLOCK`, `sys_fstat`). Through sit 1.7.0 only t-ron's first two stood in the way, and a full PE linked with them defined | t-ron **2.2.5** · sit **1.13.5** | `scripts/build.sh` names them as `VENDOR_GAP`; `TTY_SIGMASK_WINCH` stays off every list as the tripwire. With those names defined a PE ran streaming and blocking turns, `read_file` and a `cmd.exe` capture with its deadline on Windows 11. Before anything ships on PE: a capture that carries an environment block (the PE capture inherits, so `[hooks]` reports "could not run" and a `pre_tool` denies; the floor's `_win_create_process` takes a block, `src/exec.cyr` passes 0), and the jail, which does not hold there: `..\x`, `sub\..\..\x`, `C:\x`, `C:/x`, `\\?\C:\x` and `\\127.0.0.1\C$\x` all read outside the project, and `CON` hangs `read_file` |
 | **cyrius (floor)** | a portable `chmod`/`fchmod` (tighten a pre-existing history or pin store to `0600`; `sys_chmod` is a return-0 stub on Windows `syscalls_windows.cyr:610` and AGNOS `syscalls_x86_64_agnos.cyr:1048`; `file_write_atomic` keeps an existing mode on Linux and macOS but never tightens one) | cyrius **6.7.24** | never assert a mode thoth cannot enforce; documented in `.thoth/config.cyml.example` |
 | **cyrius (floor)** | `dir_list_into` surfaces no `d_type` (`lib/fs.cyr:310`), so the map's dirs-first order probes every child (`_pmap_is_dir`, up to 256 × 256 opens a turn on a wide tree); an arm that did would make the walk one `getdents` per directory. It records the types now and returns none of them | cyrius **6.7.24** | the per-child probe is `O_NONBLOCK` + `getdents` so a FIFO cannot hang a turn |
-| **agnos** | the console has no alternate screen, no relative cursor moves and no scroll regions. The rest closed at 1.57.18, and thoth's half is batch 22 | agnos **1.57.20** | done: `src/term.cyr`'s filter ([note 006](../architecture/006-the-agnos-console-is-not-a-terminal.md)) |
+| **agnos** | the console has no alternate screen, no relative cursor moves and no scroll regions, and draws CP437 alone | agnos **1.57.20** | done: `src/term.cyr` clears for the frame and swaps the glyphs the font lacks ([note 006](../architecture/006-the-agnos-console-is-not-a-terminal.md)) |
+| **agnos** | a closed connection goes on taking its peer's bytes. In ring 3 over loopback, one end closed and the other sent a byte every 500 ms: each was accepted for 8.7 s before a send failed, where Linux resets the first. So hoosh writes to a client that has left, and serves nobody else meanwhile: after an Esc on a flowing reply the next turn waits about 6 s | agnos **1.57.20** | none |
 | **secureyeoman** | its model choice, left until its port is further along, by the maintainer's call: spot fixes are not worth making first. It keeps its own catalog, pricing and context tables (TypeScript `model-registry.ts`, `cost-calculator.ts`, `context-compactor.ts`) plus Rust defaults in `sy-core`, its `HooshDelegate` falls back to `gpt-4o`, and about a dozen internal tasks hardcode `claude-haiku-3-5-20241022`, which is not an Anthropic id. The port should read hoosh's `/v1/models/catalog` the way thoth does. agnosai's B33 and agnostic's M9 model picker carry their halves on their own roadmaps | secureyeoman | none: its chat surface comes to thoth anyway |
 
 **The Windows lane has no architectural half left to surface:** the raw socket path left `lib/sandhi.cyr` and the
@@ -276,13 +268,13 @@ epoll/futex set no longer appears; `scripts/build.sh`'s `ARCH_GAP` pattern keeps
 - **The window renders at buffer scale 1** — on a scaled output the compositor upscales it, so at scale 2 (Hyprland,
   verified live) the text and the 12×19 arrow are soft rather than small. `wl_surface.set_buffer_scale` (or
   fractional scaling) would draw both crisp at the output's density; a feature if it earns a slot, not a repair.
-- **The AGNOS console is short of a terminal** — US keys only; no mouse, paste or clipboard; ASCII cells; bold, dim and underline do not show; and a kernel log line can land on the frame until the next repaint.
-  Threads are serial there, so a wait does not pump the surface: the spinner moves when a frame arrives, Esc is read at the next frame, and a stall before the first byte holds the TUI to its deadline. A full repaint costs about
-  0.3 s at 128x64 under QEMU. The kernel took most of these at 1.57.18, and the filter comes out in batch 22. Iron is unmeasured.
+- **The AGNOS console is short of a terminal** — US keys only; no mouse, paste or clipboard; CP437 glyphs; bold, dim and underline do not show; and a kernel log line can land on the frame until the next repaint.
+  Threads are serial there, so a wait pumps the surface only while a stream's body is open: a stall before the first byte, or a call that is not a stream, holds the TUI to its deadline. Iron is unmeasured.
+- **The full screen needs agnos 1.57.18** — an older console draws ASCII alone, and an older channel drops what its reader is late for. There thoth says so and is the line REPL, whose non-ASCII marks that console does not draw.
 - **A `pre_tool` hook does not run on AGNOS** — thoth has no route to agnsh yet ([No slot yet](#no-slot-yet)), so it is announced on every surface and the tool proceeds. That is the 0.44.2 ruling: a blanket deny would stop thoth
   on the target it is built for. `shell` and `[verify]` are unadvertised there too.
-- **The stall deadline needs a poll** — `[hoosh].timeout_ms` counts a stream's frames at sandhi's idle turn, and whether that runs on AGNOS now is batch 22's to prove; until 0.56.2 a keep-alive
-  comment restarted it there and hoosh's own 300 s ended the wait. A stall keeps what had arrived, marked as broken off. sandhi measures a stream's read deadline from
+- **The stall deadline needs a poll** — `[hoosh].timeout_ms` counts a stream's frames at sandhi's idle turn, which an AGNOS before 1.57.18 cannot run: there a keep-alive
+  comment restarts it and hoosh's own 300 s ends the wait. A stall keeps what had arrived, marked as broken off. sandhi measures a stream's read deadline from
   the last read, so a callback slower than the deadline (a line REPL's terminal paused that long) ends the stream with a timeout; the TUI and the window have had that since 0.54.0.
 - **What a stop cannot reach** — Esc stops a command only where a wait loop hands control back. A Windows
   capture is one blocking wait inside `lib/process_win.cyr` (it still ends at its deadline; the lane is closed

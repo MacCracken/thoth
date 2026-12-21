@@ -229,8 +229,8 @@ model = "claude-haiku-5-5"
 #   comment through a silent stream every 15 s, and those reset this deadline, so a
 #   provider gone quiet held a turn until hoosh gave up at 300 s. A model that is
 #   silent for longer than this before its first frame (a local model loading, say)
-#   now ends the turn with a line that names this key: raise it. AGNOS has no poll
-#   to run this on, so there a keep-alive still resets it.
+#   now ends the turn with a line that names this key: raise it. (On an AGNOS
+#   before 1.57.18 a keep-alive still resets it.)
 #   `0` restores the pre-0.44.2 unbounded behaviour if you really want it, from
 #   this global file only: a repository may shorten the deadline, and that is all.
 #
@@ -583,9 +583,9 @@ model = "claude-haiku-5-5"
 # file and how many lines it recalled (the REPL's banner line says the same).
 #
 # This is the user's TYPED INPUT — it MAY contain secrets you typed. A FRESH file is
-# created mode 0600 (owner-only) on POSIX targets (best-effort: a PRE-EXISTING file keeps
-# its current perms — thoth does not re-tighten it — and on AGNOS the frozen-ABI open
-# drops the create mode). Since 0.51.3 the file is opened with O_NOFOLLOW: a path whose final
+# created mode 0600 (owner-only) on Linux, macOS and AGNOS (best-effort: a PRE-EXISTING file
+# keeps its current perms — thoth does not re-tighten it — and an AGNOS before 1.57.18
+# creates it 0644). Since 0.51.3 the file is opened with O_NOFOLLOW: a path whose final
 # component is a SYMLINK is refused (recall stays in-memory, announced), never followed into an
 # arbitrary file. So: keep it in a directory only YOU can write, and don't point it at a
 # pre-existing world-readable file.
@@ -619,8 +619,8 @@ model = "claude-haiku-5-5"
 #
 # SECURITY — this writes the whole conversation in PLAINTEXT — the model's chain-of-thought
 # included, which can restate more of your prompt than the reply did — so it is MORE sensitive
-# than the input history. It is written mode 0600 (owner-only) on POSIX, through a temp file and a
-# rename (AGNOS's frozen-ABI open drops the create mode). Keep it in
+# than the input history. It is written mode 0600 (owner-only) on Linux, macOS and AGNOS, through a temp
+# file and a rename (an AGNOS before 1.57.18 creates it 0644). Keep it in
 # a directory only YOU can write; an unwritable path is announced and the session stays
 # in-memory (degrade-closed). /reset clears it; delete the file to wipe the saved conversation.
 #
