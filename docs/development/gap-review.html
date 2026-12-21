@@ -1,4 +1,3 @@
-(The old form of this sentence argued from &ldquo;a preprocessor ceiling thoth is already at ~96&nbsp;% of&rdquo;. Two corrections since: 0.43.1 retracted that figure, and 0.44.5 found the 8&nbsp;MB ceiling had been raised to 24&nbsp;MB at cyrius 6.5.40 &mdash; the binding unit re-sums to 8.84&nbsp;MB, 110&nbsp;% of the old slot and 37&nbsp;% of the new one. So the ceiling is not the argument; the 1.6&nbsp;MB delta against every other bundle still is.)<title>thoth Open Gaps</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Spectral:ital,wght@0,400;0,600;0,700;1,400&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
@@ -196,8 +195,10 @@
       <h2>Contents</h2>
       <ol>
         <li><a href="#scope">What this is</a></li>
+        <li><a href="#field">Where the field is</a></li>
         <li><a href="#strengths">What thoth gets right</a></li>
         <li><a href="#gaps">The open gaps</a></li>
+        <li><a href="#found">Found on 2026-12-20</a></li>
         <li><a href="#declined">Declined</a></li>
         <li><a href="#agnosai">Taking from agnosai</a></li>
         <li><a href="#questions">Open questions</a></li>
@@ -223,7 +224,7 @@
       <div class="meta">
         <span>companion to roadmap.md</span>
         <span>Tiers 1&ndash;3 shipped in 0.40.0 / 0.41.0 / 0.42.0</span>
-        <span>current as of 0.51.0</span>
+        <span>current as of 0.56.1</span>
       </div>
     </header>
 
@@ -235,15 +236,26 @@
     </div>
     <p>Every candidate gap was checked against thoth&rsquo;s own source <em>before</em> being called missing, and against current upstream docs rather than recalled ones. Where thoth is ahead of the field, that is said too &mdash; this is a gap review, not a case for rewriting things that work.</p>
 
+    <p>The 2026-12-20 pass read the field, thoth&rsquo;s source and its siblings again, on 0.56.1. What it found wrong in thoth was run against the real binary before it was written down: those are repair batches 20 to 22 on the roadmap. The gaps are 10 to 24 below.</p>
+
+    <h2 id="field"><span class="num">December 2026</span>Where the field is</h2>
+    <ul class="plain">
+      <li><strong>Now table stakes:</strong> compaction with a threshold, parallel or background subagents, background shell jobs with a notice when they end, worktree sessions, skills, hooks that can rewrite input and output, tools loaded on demand, steering a turn that is running, headless JSON, ACP, plan mode, folder trust, and switching model mid-session.</li>
+      <li><strong>Fast becoming expected:</strong> an OS sandbox with a reviewer model for what leaves it (<a href="https://github.com/github/copilot-cli/blob/main/changelog.md">Copilot</a>, <a href="https://antigravity.google/docs/cli/sandbox">Antigravity</a>, <a href="https://kiro.dev/changelog/cli/">Kiro</a>), goal loops, scheduled prompts, remote control, one server behind many clients, and <code>Agent Plugins 1.1</code> (<a href="https://agent-plugins.org/specification">spec</a>, 2026-12-16), the first portable format for skills, MCP config and hooks.</li>
+      <li><strong>Tried and dropped:</strong> the visible todo list as a default (Claude Code, Codex and opencode all turned it off for newer models), public session sharing, and language servers in opencode, whose docs now say to run a lint command.</li>
+      <li><strong>What the evidence favours:</strong> the harness mostly moves cost, not success (<a href="https://arxiv.org/abs/2612.05657">HarnessTax</a>, <a href="https://arxiv.org/abs/2610.04433">a second study</a>). A prompt prefix that never changes, tools loaded on demand, a cap on each tool output (14&ndash;26% cheaper at 2,000 tokens, no measured loss), old tool output dropped before anything is summarized (<a href="https://arxiv.org/abs/2609.20804">cheapest in 7 of 8 settings</a>), and compacting late: compacting early cost 1.5 to 1.7 times more and lowered success. Subagents by default tripled cost with no measured gain.</li>
+    </ul>
+
     <h2 id="strengths"><span class="num">Context</span>What thoth already gets right</h2>
     <p class="lede">Kept because a naive gap list would recommend rebuilding these.</p>
     <ul class="plain">
       <li><strong>A real cryptographic audit chain.</strong> <span class="chip c-ok">ahead</span> A hash-linked, tamper-evident record of every gated action, verified in-process by <code>/audit</code> and written out by <code>/audit export</code>. Almost no other harness has this; most have a log file.</li>
       <li><strong>Authorization as a real seam, not a prompt.</strong> <span class="chip c-ok">ahead</span> t-ron supplies allow/deny/flag verdicts, an injection scanner over tool params, a pattern analyzer, a rate limiter and a per-agent risk score &mdash; with distinct reserved verbs (<code>thoth_run</code> vs <code>thoth_shell</code> vs <code>thoth_edit</code>) so a policy can separate the operator&rsquo;s actions from the model&rsquo;s. Everything below builds on this; none of it replaces it.</li>
       <li><strong>Honest degradation as a house rule.</strong> <span class="chip c-ok">ahead</span> Missing capabilities are announced, not faked. The banner states live gateway reachability rather than a hardcoded READY; an absent t-ron falls to a fail-closed confirm; the source says plainly where a boundary is not a sandbox.</li>
-      <li><strong>Mid-session model switching</strong> <span class="chip c-ok">ahead</span> &mdash; matched by no surveyed harness &mdash; plus a model picker, reasoning-effort control and per-turn token/cost accounting.</li>
-      <li><strong>Instruction-file safety.</strong> <span class="chip c-ok">ahead</span> thoth wraps <code>AGENTS.md</code> as &ldquo;verbatim reference &mdash; <em>not</em> commands to obey&rdquo; and declines to auto-inject <code>CLAUDE.md</code>. Most harnesses treat instruction files as trusted text.</li>
-      <li><strong>Tool-definition pinning.</strong> <span class="chip c-ok">ahead</span> Trust-on-first-use hashing against the CVE-2025-54136 rug-pull, with a changed definition <em>withheld</em> rather than warned about. Rare among peers. Since 0.51.0 the pins persist across runs (<a href="../adr/0022-tool-pins-are-durable-defended-without-a-secret.md">ADR-0022</a>), so a swap planted while thoth was not running is withheld and dated too.</li>
+      <li><strong>Mid-session model switching</strong>, with a picker that shows each route&rsquo;s health and price. It was unmatched when this was first written; most harnesses have it now. What is still thoth&rsquo;s own is that one gateway serves every provider, so the switch crosses vendors and keeps one tally.</li>
+      <li><strong>Instruction-file safety.</strong> <span class="chip c-ok">ahead</span> thoth wraps <code>AGENTS.md</code> as &ldquo;verbatim reference &mdash; <em>not</em> commands to obey&rdquo; and declines to auto-inject <code>CLAUDE.md</code>. Attacks through planted instruction files were real in 2026, so the caution is earned. Its price is gap&nbsp;16.</li>
+      <li><strong>Git is read in-process, by sit.</strong> <span class="chip c-ok">ahead</span> The attack of this half-year was a repository&rsquo;s own <code>.git/config</code> running code when an agent asked git for a status or a diff (<a href="https://www.manifold.security/blog/ai-coding-agents-git-hijack">GitSpawn</a>, then <a href="https://about.gitlab.com/blog/deepseek-reasonix-vulnerability-discovered">filter drivers</a>). thoth&rsquo;s status and diff start no process, so neither reaches it. A <code>git</code> the model runs in <code>shell</code> is still git.</li>
+      <li><strong>Tool-definition pinning.</strong> <span class="chip c-ok">ahead</span> Trust-on-first-use hashing against the CVE-2025-54136 rug-pull, with a changed definition <em>withheld</em> rather than warned about. MCP&rsquo;s own guidance now tells users to prefer clients that do this. Since 0.51.0 the pins persist across runs (<a href="../adr/0022-tool-pins-are-durable-defended-without-a-secret.md">ADR-0022</a>), so a swap planted while thoth was not running is withheld and dated too.</li>
       <li><strong>Subagent delegation with exactly ONE dispatch path.</strong> <span class="chip c-ok">ahead</span> Peers ship subagents; thoth&rsquo;s runs the child&rsquo;s tool calls through the <em>same</em> gate, hook, jail, checkpoint gate and audit chain as the parent&rsquo;s rather than a parallel implementation &mdash; so a delegated action is exactly as authorized and as observable as a direct one, and there is no second authorization path to drift.</li>
       <li><strong>Provenance-split input.</strong> <span class="chip c-ok">ahead</span> A piped payload (<code>git diff | thoth &lsquo;review&rsquo;</code>) is treated as third-party text and never reaches the <code>@mention</code> reader; only the operator&rsquo;s own argv words do (0.43.2). Peers that advertise <code>cmd | agent &lsquo;task&rsquo;</code> generally treat the whole thing as one trusted message.</li>
     </ul>
@@ -255,18 +267,17 @@
     <div class="rec" style="--tier: var(--crit)">
       <div class="rec-head"><span class="rec-id">01</span><h3>OS-enforced sandboxing of <code>shell</code> / <code>edit</code> <span style="font-weight:400">(F12)</span></h3><span class="chip c-missing">missing</span></div>
       <p>thoth&rsquo;s own source is blunt that it has none: the glob filter &ldquo;is a COARSE convenience pre-filter, NOT a sandbox&rdquo;; the jail is &ldquo;a boundary, not a sandbox&rdquo;. Peers enforce at the OS &mdash; Seatbelt on macOS, Landlock+seccomp on Linux, with read-only / workspace-write / full-access tiers.</p>
-      <p><strong>Do not take agnosai&rsquo;s sandbox for this.</strong> Its own README says the process tier has &ldquo;No seccomp, no Landlock, no cgroups&rdquo;. The right seam is <strong>kavach</strong>, which AGNOS already assigns kernel confinement to. &ldquo;kavach owns the sandbox, not the application&rdquo; is a first-party standard.</p>
     </div>
     <div class="warn">
-      <h3>Attempted, and deliberately not shipped</h3>
-      <p>kavach 3.12.3 added the <code>[lib.confine]</code> profile this needs, and it builds clean inside thoth &mdash; the mechanical half is done. The blocker is a design finding, not a shortfall: <strong>kavach&rsquo;s confinement is container-shaped.</strong> It blocks host interpreters without a rootfs, and thoth&rsquo;s <code>shell</code> tool is a host-shell invocation, so every call would be refused.</p>
-      <p>Making it work means changing a security policy <em>inside kavach&rsquo;s threat model</em> &mdash; kavach&rsquo;s owner&rsquo;s decision, not thoth&rsquo;s to make unilaterally. The seam was removed rather than shipped as a promise thoth could not keep.</p>
-      <p class="mono" style="background:none;padding:0">Open: does kavach&rsquo;s interpreter blocklist become conditional, or does <code>shell</code> grow a rootfs-shaped mode?</p>
+      <h3>What was thought to block it does not</h3>
+      <p>kavach&rsquo;s sandbox refuses host interpreters without a rootfs, and the seam was removed from thoth for that. The refusal is in <code>sandbox_exec</code>. The confinement is a separate exported function, <code>confine_child_caps</code>, in the <code>[lib.confine]</code> profile that already builds inside thoth, and it takes a rootfs of 0. agnosai has run host <code>sh</code> and <code>python</code> through it since 2.3.x: it forks, and the child calls kavach before it execs (<a href="https://github.com/MacCracken/agnosai/blob/main/docs/adr/031-confine-the-process-and-python-tiers-in-agnosais-spawner.md">its ADR 031</a>). kavach still owns the sandbox, and its threat model does not change.</p>
+      <p>It gives NO_NEW_PRIVS, seccomp, a landlock allow-list, no capabilities, and no network where the kernel has landlock ABI&nbsp;4 (Linux 6.7). It is Linux only, and exits rather than run unconfined on AGNOS.</p>
+      <p class="mono" style="background:none;padding:0">Open: which host paths may a command see?</p>
     </div>
 
     <div class="rec" style="--tier: var(--ink-3)">
       <div class="rec-head"><span class="rec-id">02</span><h3>Network egress control <span style="font-weight:400">(F12)</span></h3><span class="chip c-conflict">spine</span></div>
-      <p>Exfiltration is the payoff step of most injection chains. <code>shell</code> can curl anywhere and <code>web_fetch</code> reaches any URL. Largely <strong>daimon&rsquo;s and kavach&rsquo;s</strong> seam rather than thoth&rsquo;s, so it is decided with gap&nbsp;1, in F12.</p>
+      <p>Exfiltration is the payoff step of most injection chains. <code>shell</code> can curl anywhere and <code>web_fetch</code> reaches any URL. For <code>shell</code> it comes with gap&nbsp;1: the same call denies the network. For daimon&rsquo;s web tools it is daimon&rsquo;s. An allowed host is still a way out: two of this year&rsquo;s leaks went through one.</p>
     </div>
 
     <div class="rec" style="--tier: var(--ochre)">
@@ -283,7 +294,7 @@
 
     <div class="rec" style="--tier: var(--ochre)">
       <div class="rec-head"><span class="rec-id">04</span><h3>Export the audit trail to a wire protocol <span style="font-weight:400">(F14)</span></h3><span class="chip c-partial">partial</span></div>
-      <p><code>/audit export</code> (0.42.0) closed the file half. What is still missing is emission to a collector, where the <strong>OpenTelemetry GenAI semantic conventions</strong> are the standard worth adopting. Low priority for an interactive TUI; listed so the choice of convention is recorded before anyone invents one.</p>
+      <p><code>/audit export</code> (0.42.0) closed the file half. What is still missing is emission to a collector, where the <strong>OpenTelemetry GenAI semantic conventions</strong> are the standard worth adopting (still marked development at 0.1.0, with nothing for who allowed an action). Low priority for an interactive TUI; listed so the choice of convention is recorded before anyone invents one.</p>
     </div>
 
     <div class="rec" style="--tier: var(--lapis)">
@@ -293,7 +304,7 @@
 
     <div class="rec" style="--tier: var(--lapis)">
       <div class="rec-head"><span class="rec-id">06</span><h3>Agent Client Protocol (ACP) server mode <span style="font-weight:400">(F13)</span></h3><span class="chip c-partial">partial</span></div>
-      <p><code>thoth acp</code> serves ACP v1 over stdio since 0.56.0: prompts, streaming, tool calls and permissions through the existing turn (<a href="../adr/0024-acp-is-a-surface-not-a-second-loop.md">ADR-0024</a>). What remains is on the roadmap: <code>session/load</code>, the editor&rsquo;s <code>fs/*</code> and <code>terminal/*</code>, slash commands, <code>ask_user</code>, diffs and modes.</p>
+      <p><code>thoth acp</code> serves ACP v1 over stdio since 0.56.0: prompts, streaming, tool calls and permissions through the existing turn (<a href="../adr/0024-acp-is-a-surface-not-a-second-loop.md">ADR-0024</a>). What remains is on the roadmap: <code>session/load</code>, diffs, slash commands, <code>ask_user</code>, config options and usage.</p>
     </div>
 
     <div class="rec" style="--tier: var(--lapis)">
@@ -310,23 +321,108 @@
       <p>daimon 2.5.5 records an acceptance per consumer, gated through t-ron, without moving its shared pin. thoth&rsquo;s <code>/tools trust</code> stays local, so after an upgrade the operator accepted here, daimon keeps reading <code>changed</code> and <code>/tools</code> says so. Taking the accept means holding a token from <code>daimon consumer add</code>, the first secret thoth would keep (ADR-0022 says it has none), and a new key, so it is a minor and not a patch. Nothing is unsafe in the meantime: the local pin is the check either way.</p>
     </div>
 
+    <h2 id="found"><span class="num">New</span>Found on 2026-12-20</h2>
+    <p class="lede">In the order they would change a day&rsquo;s work, apart from 1 to 9, which keep their numbers. None is scheduled.</p>
+
+    <div class="rec" style="--tier: var(--crit)">
+      <div class="rec-head"><span class="rec-id">10</span><h3>Prompt caching <span style="font-weight:400">(hoosh small to medium, thoth small)</span></h3><span class="chip c-missing">missing</span></div>
+      <p>Anthropic caches a prefix only when the request marks it, and a cached read costs <a href="https://platform.claude.com/docs/en/build-with-claude/prompt-caching">a tenth of the input price</a>. hoosh 2.12.3 has no <code>cache_control</code> anywhere in its source, so an eight-round turn buys the same system prompt, tools, map and history eight times. This is the largest saving open to thoth, and it is the point the studies above agree on.</p>
+      <p>hoosh&rsquo;s half is the marker and the counts. thoth&rsquo;s is a front that never moves: today mneme recall, a new recap and a changed project map each rewrite it between turns. Within a turn the front is already stable.</p>
+    </div>
+
+    <div class="rec" style="--tier: var(--crit)">
+      <div class="rec-head"><span class="rec-id">11</span><h3>What a turn leaves behind, and room inside one <span style="font-weight:400">(medium to large)</span></h3><span class="chip c-missing">missing</span></div>
+      <p>The next turn sees the operator&rsquo;s words and the final reply only. Tool calls, their results and the text beside them are dropped (reproduced: after &ldquo;fix the first bug&rdquo;, &ldquo;now the second one&rdquo; arrives with no trace of the file that was read), so the model reads everything again. Batch 20 keeps a turn that failed; this is about a turn that worked.</p>
+      <p>Inside a turn nothing is ever pruned: at 384 KB the turn ends. Nothing knows the model&rsquo;s window either, though hoosh publishes it, so a 32K local model can be sent far more than it holds, and a 1M model gets 76 KB of history. The order the evidence supports: cap each result, drop the oldest results first, summarize last.</p>
+    </div>
+
+    <div class="rec" style="--tier: var(--crit)">
+      <div class="rec-head"><span class="rec-id">12</span><h3>Read, search and edit <span style="font-weight:400">(small each)</span></h3><span class="chip c-partial">partial</span></div>
+      <p><code>read_file</code> returns the first 64 KB with no offset, so the model cannot read most of thoth&rsquo;s own <code>agent.cyr</code>. <code>search</code> is literal, ignores <code>.gitignore</code>, and matches a glob on the file name alone, so <code>src/**/*.ts</code> answers &ldquo;no matches&rdquo; (reproduced). <code>edit</code> makes one replacement a call, <code>create_file</code> cannot make a directory, and nothing moves or deletes. <code>[verify]</code> runs after every write, so a five-file change runs the suite five times on broken states.</p>
+      <p>Worth having: a line range, a regular expression, path globs, <code>replace_all</code>, parent directories, and verification once a round.</p>
+    </div>
+
+    <div class="rec" style="--tier: var(--ochre)">
+      <div class="rec-head"><span class="rec-id">13</span><h3>A running turn is out of reach <span style="font-weight:400">(small, then medium)</span></h3><span class="chip c-missing">missing</span></div>
+      <p>Keys typed during a turn are discarded (reproduced), so nothing can be queued or steered. Ctrl-C does nothing in the TUI, and the hint for Esc is nowhere. The line REPL, which is all macOS has, cannot stop a turn without ending thoth.</p>
+      <p>A command runs to its end before the model sees a byte, and the model cannot ask for more than 30 s or leave one in the background and read it later.</p>
+    </div>
+
+    <div class="rec" style="--tier: var(--ochre)">
+      <div class="rec-head"><span class="rec-id">14</span><h3>Changes are approved unseen <span style="font-weight:400">(medium)</span></h3><span class="chip c-partial">partial</span></div>
+      <p>The prompt for a model&rsquo;s edit names the path and not the change. The TUI then shows <code>+A -D</code>; only the window draws the diff, after the fact. No surface shows the whole tree&rsquo;s diff. thoth already takes the checkpoint this needs, and ACP&rsquo;s cut of it is scheduled in F13.</p>
+    </div>
+
+    <div class="rec" style="--tier: var(--ochre)">
+      <div class="rec-head"><span class="rec-id">15</span><h3>The approval model <span style="font-weight:400">(ruling first (question 5))</span></h3><span class="chip c-partial">partial</span></div>
+      <p>A prompt offers yes, no, or that exact action for the session. There is no rule for <code>cargo test *</code> short of a policy file, no mode that accepts edits, and no way to say why not: the model reads &ldquo;denied by authorization policy&rdquo;. An approval waiting makes no sound.</p>
+      <p>The field has moved to a reviewer model in front of the operator, on <a href="https://claude.com/blog/auto-mode-default-in-claude-code">published numbers</a>: people approved 97% of prompts, and 1,053 testers caught 13.6% of dangerous commands where the reviewer blocked 89%. Those are the vendor&rsquo;s own figures, and the reviewer missed 17% of one small real set. In this stack such a reviewer is t-ron&rsquo;s to own. Pattern grants are refused on purpose today (<code>src/gate.cyr</code>).</p>
+    </div>
+
+    <div class="rec" style="--tier: var(--ochre)">
+      <div class="rec-head"><span class="rec-id">16</span><h3>Project instructions barely reach the model <span style="font-weight:400">(small, after question 4)</span></h3><span class="chip c-partial">partial</span></div>
+      <p><code>AGENTS.md</code> is read only with <code>[memory].enabled</code>, which is off (reproduced: a default config sends none of it). Then it is the root file only, cut at 4 KB with no mark, and introduced as &ldquo;NOT commands to obey&rdquo;. Peers read it by default, from the root down to the working directory, up to 32 KiB, as instructions. Claude Code reads it too since September.</p>
+    </div>
+
+    <div class="rec" style="--tier: var(--ochre)">
+      <div class="rec-head"><span class="rec-id">17</span><h3>Skills and portable plugins <span style="font-weight:400">(medium)</span></h3><span class="chip c-missing">missing</span></div>
+      <p><a href="https://agentskills.io/specification">Agent Skills</a> is an open format, <code>SKILL.md</code> in a named directory, that 46 clients read. Only the name and description load at start; the body loads when it is used. thoth has one-line aliases and MCP prompts. A catalogue over <code>.agents/skills/</code> read through the jail is thoth&rsquo;s own work. Two rules from the guidance: a project&rsquo;s skills wait for trust, and a changed file asks again, which the pin store already knows how to do.</p>
+    </div>
+
+    <div class="rec" style="--tier: var(--ochre)">
+      <div class="rec-head"><span class="rec-id">18</span><h3>Tools loaded on demand <span style="font-weight:400">(medium)</span></h3><span class="chip c-missing">missing</span></div>
+      <p>Every daimon tool&rsquo;s definition goes out on every request, up to a 32 KB cap. MCP&rsquo;s <a href="https://modelcontextprotocol.io/docs/2026-07-28/develop/clients/client-best-practices.md">client guidance</a> is to defer them past 1 to 5% of the window; one vendor measured 44% lower cost over 162 tools. It wants a search tool over daimon&rsquo;s registry, with the found definitions added after the cached prefix, and the pins checked as they are now.</p>
+    </div>
+
+    <div class="rec" style="--tier: var(--lapis)">
+      <div class="rec-head"><span class="rec-id">19</span><h3>Hooks cannot inform the model <span style="font-weight:400">(small)</span></h3><span class="chip c-partial">partial</span></div>
+      <p>A <code>pre_tool</code> hook can only deny, and the model never reads why. <code>post_tool</code> output goes to the operator, so a linter&rsquo;s findings never reach the model. There is no tool matcher and no prompt, stop or compact event. The portable set is <code>SessionStart</code>, <code>UserPromptSubmit</code>, <code>PreToolUse</code>, <code>PostToolUse</code> and <code>Stop</code>, where a deny wins and an allow never skips other policy, which is thoth&rsquo;s posture already.</p>
+    </div>
+
+    <div class="rec" style="--tier: var(--lapis)">
+      <div class="rec-head"><span class="rec-id">20</span><h3>Sessions <span style="font-weight:400">(medium)</span></h3><span class="chip c-partial">partial</span></div>
+      <p>Conversations are lost on exit unless <code>[session].file</code> is set. Resuming one does not redraw it in the TUI, and one Ctrl-C ends thoth with the draft. One-shot cannot continue a conversation or choose a model, so a script edits the config to change it.</p>
+    </div>
+
+    <div class="rec" style="--tier: var(--lapis)">
+      <div class="rec-head"><span class="rec-id">21</span><h3>The window against the TUI <span style="font-weight:400">(large)</span></h3><span class="chip c-partial">partial</span></div>
+      <p>Its composer has no cursor movement, newline, paste, copy, <code>@</code> completion or picker, and reads a US keyboard whatever the compositor&rsquo;s layout is. A tool&rsquo;s output is never shown. Markdown markers draw as typed.</p>
+    </div>
+
+    <div class="rec" style="--tier: var(--lapis)">
+      <div class="rec-head"><span class="rec-id">22</span><h3>Reasoning across tool rounds <span style="font-weight:400">(medium, mostly hoosh)</span></h3><span class="chip c-missing">missing</span></div>
+      <p>A Claude model keeps its reasoning only if the client <a href="https://platform.claude.com/docs/en/build-with-claude/preserved-thinking">sends its thinking blocks back</a>. hoosh drops them and thoth never sees them, so with <code>[hoosh].reasoning</code> on, each round starts its thinking again.</p>
+    </div>
+
+    <div class="rec" style="--tier: var(--lapis)">
+      <div class="rec-head"><span class="rec-id">23</span><h3>The bhava mood loop <span style="font-weight:400">(medium, after question 6)</span></h3><span class="chip c-missing">missing</span></div>
+      <p>bhava 3.1.3 is in Cyrius, so nothing upstream holds this now. Tried in a scratch copy of 0.56.1: <code>dist/bhava.cyr</code> (1.5 MB of source) builds on x86_64, aarch64 and AGNOS once <code>log_init</code> is renamed in thoth, because bhava needs the stdlib&rsquo;s <code>log</code>, which has one too. It adds 826 KB to the binary, or 224 KB with dead code removed.</p>
+      <p>The loop is two calls: <code>bhv_apply_sentiment_feedback</code> moves a mood that decays over minutes, and <code>bhv_compose_mood_prompt</code> writes one of twelve fixed lines. An angry message gave &ldquo;Be terse and impatient. Cut to the point. Tolerate no fluff.&rdquo;, and a plain bug report stayed calm. Those lines steer the work as well as the voice. The line must go last in the request, or it breaks the prefix gap 10 needs.</p>
+      <p>There is no working behaviour to copy: SecureYeoman&rsquo;s loop reads the assistant&rsquo;s own reply, and its bhava binding has returned null since the native module went. A <code>[lib.mood]</code> profile in bhava would spare the rename and most of the source. agnosai takes the personality half only.</p>
+    </div>
+
+    <div class="rec" style="--tier: var(--ink-3)">
+      <div class="rec-head"><span class="rec-id">24</span><h3>Smaller ones <span style="font-weight:400">(small each)</span></h3><span class="chip c-partial">partial</span></div>
+      <p>A child task runs on the parent&rsquo;s model, one at a time; a cheaper model for it is worth more than more children. The terminal could be told its state (OSC 9, and <a href="https://superlogical.com/rex/docs/build/program-status">OSC 7501</a>, which Crush, Goose and Antigravity send). cyim-lsp could give diagnostics after an edit, for <code>.cyr</code> files only today. There is no plan mode; the studies found planning helps weak models and mostly saves money on strong ones.</p>
+    </div>
+
     <h2 id="declined"><span class="num">Recorded</span>Declined, with reasons</h2>
     <p class="lede">Listed so each decision reads as deliberate rather than as an oversight.</p>
     <ul class="plain">
       <li><strong>A2A (Agent2Agent).</strong> No terminal coding harness implements it; its center of gravity is enterprise multi-agent orchestration.</li>
       <li><strong>Prometheus metrics.</strong> Not applicable to an interactive TUI.</li>
+      <li><strong>A todo list shown by default.</strong> Three leading harnesses turned theirs off this year: newer models track steps without one, and it costs context.</li>
     </ul>
 
     <h2 id="agnosai"><span class="num">Consumption</span>Taking from agnosai</h2>
-    <p class="lede">agnosai is a full orchestration <strong>engine</strong> &mdash; 111 modules, a <code>dist/agnosai.cyr</code> of 37,595 lines (1.6&nbsp;MB, 2,043 fns). Namespace hygiene is excellent and CI-enforced.</p>
+    <p class="lede">agnosai 2.8.6 is a full orchestration <strong>engine</strong>: a <code>dist/agnosai.cyr</code> of 57,619 lines and 2.5&nbsp;MB, over seven git dependencies.</p>
 
     <div class="warn">
-      <h3>Neither published seam is clean for thoth as a whole</h3>
-      <p><strong>1. The vendored bundle&rsquo;s dependency contract is incomplete.</strong> <code>dist/agnosai.deps</code> names only 45 stdlib leaves and omits the six <code>[deps.X]</code> git bundles the fold actually calls into &mdash; <code>kavach_init</code> (62 refs), <code>ratelimit_*</code> (11), <code>rng_uniform</code>, <code>sha256</code>, <code>dispatcher_*</code>, <code>accel_*</code> are all used in the dist and defined nowhere in it. The advertised three-line <code>[deps.agnosai]</code> block will not link on its own, and CI never builds the bundle standalone. At 1.6&nbsp;MB it would also dwarf every other bundle thoth carries. (An earlier form of this sentence argued from &ldquo;a preprocessor ceiling thoth is already at ~96&nbsp;% of&rdquo; &mdash; that figure came from a misread retracted at 0.43.1. Re-summed at 0.43.2 the binding unit sits in the low-to-mid 60&nbsp;% range of the 8&nbsp;MB slot, so the ceiling is not the argument; the 1.6&nbsp;MB delta still is.)</p>
-      <p><strong>2. The HTTP service overlaps daimon.</strong> agnosai&rsquo;s tool registry competes with daimon&rsquo;s host registry, and its <code>builtin/mneme.cyr</code> re-implements as direct HTTP the exact mneme tools thoth already reaches through <code>daimon /v1/mcp/call</code>. Adopting it gives thoth <strong>two paths to mneme with different auth and different failure modes</strong>.</p>
+      <h3>Neither published seam fits thoth as a whole</h3>
+      <p>The bundle would be larger than anything thoth vendors. The HTTP service overlaps daimon: its tool registry competes with daimon&rsquo;s, and its <code>builtin/mneme.cyr</code> is a second path to mneme, with different auth and different failure modes.</p>
     </div>
 
-    <p><strong>The mechanism that does work</strong> &mdash; settled, not a proposal &mdash; is a lean <code>[lib.X]</code> profile published upstream, the way sit publishes <code>[lib.read]</code> and sankoch <code>[lib.zlib]</code>. agnosai published <code>[lib.guard]</code> on exactly this basis and thoth consumes it for <code>[redact]</code> and <code>[guard]</code>. Hand-extracting files instead would be a fork by another name.</p>
+    <p><strong>The mechanism that does work</strong>, and this is settled, is a lean <code>[lib.X]</code> profile published upstream, as sit&rsquo;s <code>[lib.read]</code> and sankoch&rsquo;s <code>[lib.zlib]</code> are. agnosai published <code>[lib.guard]</code> on that basis and thoth consumes it for <code>[redact]</code> and <code>[guard]</code>. Hand-extracting files would be a fork by another name.</p>
 
     <h3 style="margin-top:2rem">Still open: one leaf worth taking</h3>
     <div class="tw">
@@ -346,40 +442,53 @@
         </tbody>
       </table>
     </div>
-    <p><code>output_validation</code> has an immediate use thoth has already been burned by: <strong>validating tool-call <code>arguments</code> before they reach daimon.</strong> 0.38.5 fixed one shape bug there (<code>bayan_json_v_str</code> dropping Ollama&rsquo;s object-shaped arguments) and 0.39.0&rsquo;s A-10 fixed a JSON-injection seam at the same splice. A real validator belongs there &mdash; taken as a profile extension, not a copied file.</p>
+    <p><code>output_validation</code> could check a tool call&rsquo;s <code>arguments</code> before they reach daimon. It is less than it sounds: JSON that parses, the top-level <code>type</code>, and the <code>required</code> names. Taking it means a second profile from agnosai, not a copied file.</p>
     <p><code>ssrf</code>/<code>guarded_fetch</code> are deferred because they would <strong>actively misfire</strong>: thoth has no model-controlled outbound URL (<code>web_fetch</code>/<code>web_search</code> are bote tools hosted by daimon, where the guard belongs and where SSRF rejections are already logged), and thoth&rsquo;s only outbound URLs are operator-set with a default of <code>http://127.0.0.1:8088</code> &mdash; which a private-IP guard would reject.</p>
 
     <h3 style="margin-top:2rem">Borrow the idea, not the code</h3>
     <ul class="plain">
       <li><strong><code>RiskLevel</code> (low/medium/high)</strong> on an action. thoth&rsquo;s gate is binary allow/deny/flag; a risk tier is the prerequisite for both a graduated permission posture and an approval queue.</li>
       <li><strong>Asynchronous approvals</strong> &mdash; a pending-decision queue that outlives the prompt, so an unattended run can <em>park</em> a risky edit instead of denying it. thoth&rsquo;s <code>confirm()</code> is otherwise strictly better (fail-closed, explicit y/yes only), and session-scoped grants already removed the re-prompt-every-round problem.</li>
-      <li><strong>The 18 agent presets</strong> as a ready-made answer to &ldquo;what specialists would a thoth crew contain&rdquo; &mdash; relevant to ADR-0018, which shipped at 0.43.0. Note agnosai&rsquo;s <code>AgentDefinition</code> has <em>no personality field</em>, because that axis belongs to avatara.</li>
+      <li><strong>The 18 agent presets</strong> as a ready-made answer to &ldquo;what specialists would a thoth crew contain&rdquo; &mdash; relevant to ADR-0018, which shipped at 0.43.0. An agent there can carry a bhava personality since 2.7.0, as fixed sentences only: the profile&rsquo;s own words never reach the model.</li>
+      <li><strong>How it confines a child</strong> (its ADR 031): gap&nbsp;1.</li>
     </ul>
 
     <h3 style="margin-top:2rem">Refuse, with reasons</h3>
     <p>Kept verbatim: this list is what stops a future contributor forking the spine by accident.</p>
     <ul class="plain">
-      <li><strong><code>src/llm/*</code> &mdash; the hoosh client.</strong> Its own header names <code>thoth/src/hoosh.cyr</code> as its reference implementation, so thoth would be importing a weaker copy of itself: no SSE streaming, <strong>no tool-calling at all</strong>, no reasoning effort, no mid-session switching.</li>
+      <li><strong><code>src/llm/*</code> &mdash; the hoosh client.</strong> Its own header names <code>thoth/src/hoosh.cyr</code> as its reference implementation. It streams and calls tools now, so the reason is no longer that it is weaker: one process does not need two clients of one gateway.</li>
       <li><strong><code>src/llm/router.cyr</code></strong> &mdash; model routing is hoosh&rsquo;s declared domain. Adopting it puts routing policy in two places.</li>
       <li><strong><code>src/tools/registry.cyr</code></strong> &mdash; a second tool registry competing with daimon&rsquo;s.</li>
       <li><strong><code>src/server/routes/mcp.cyr</code></strong> &mdash; thoth is an MCP <em>client</em>; if it ever wants to be a server, bote&rsquo;s dispatcher is already vendored.</li>
       <li><strong><code>src/orchestrator/audit.cyr</code></strong> &mdash; thoth already vendors libro. Two chains in one process is worse than one.</li>
-      <li><strong><code>src/sandbox/</code></strong> &mdash; right gap, wrong seam. See gap&nbsp;1: kavach owns this.</li>
+      <li><strong><code>src/sandbox/</code></strong> &mdash; kavach owns this. thoth calls kavach the way agnosai does, and does not go through agnosai (gap&nbsp;1).</li>
     </ul>
 
     <h2 id="questions"><span class="num">Decisions</span>Open questions for the maintainer</h2>
     <p class="lede">Each of these blocks something above. None has a default answer.</p>
     <div class="rec" style="--tier: var(--crit)">
-      <div class="rec-head"><span class="rec-id">Q1</span><h3>Does kavach&rsquo;s interpreter blocklist become conditional, or does <code>shell</code> grow a rootfs-shaped mode?</h3></div>
-      <p>Gap&nbsp;1 &mdash; the largest safety delta &mdash; waits on this, and it is a change inside kavach&rsquo;s threat model.</p>
+      <div class="rec-head"><span class="rec-id">Q1</span><h3>Which host paths may a confined command see?</h3></div>
+      <p>Gap 1. kavach&rsquo;s confinement needs no change and no rootfs, as agnosai shows. An allow-list of system paths and the project leaves out <code>$HOME</code>, where toolchains and their caches live. Does the operator list more, does thoth ship a default set, and is it on by default?</p>
     </div>
     <div class="rec" style="--tier: var(--ochre)">
       <div class="rec-head"><span class="rec-id">Q2</span><h3>Should untrusted reads be routed through the existing subagent context automatically?</h3></div>
-      <p>The machinery landed at 0.43.0 (ADR-0018), so this is no longer &ldquo;before or as part of subagents&rdquo; &mdash; it is a routing decision over something that already exists, with the two costs gap&nbsp;3 names: a model round per <code>@file</code>, and a laundered summary that may be a <em>more</em> persuasive injection vector than the raw text.</p>
+      <p>Gap 3, with the two costs it names: a model round per <code>@file</code>, and a laundered summary that may persuade better than the raw text.</p>
     </div>
     <div class="rec" style="--tier: var(--lapis)">
       <div class="rec-head"><span class="rec-id">Q3</span><h3>Should thoth drive sit&rsquo;s write surface at all?</h3></div>
-      <p>Gap&nbsp;7 &mdash; or does the read-only git producer stay the boundary?</p>
+      <p>Gap 7, or does the read-only git producer stay the boundary?</p>
+    </div>
+    <div class="rec" style="--tier: var(--ochre)">
+      <div class="rec-head"><span class="rec-id">Q4</span><h3>Is <code>AGENTS.md</code> data or instructions?</h3></div>
+      <p>Gap 16. thoth calls it reference and leaves it off, which is safer and is why it does little. The field treats it as the operator&rsquo;s instructions once the folder is trusted.</p>
+    </div>
+    <div class="rec" style="--tier: var(--ochre)">
+      <div class="rec-head"><span class="rec-id">Q5</span><h3>Does thoth offer more than a prompt per action?</h3></div>
+      <p>Gap 15: pattern grants, a mode that accepts edits, or a reviewer in t-ron. Each trades a prompt nobody reads for a rule somebody wrote.</p>
+    </div>
+    <div class="rec" style="--tier: var(--lapis)">
+      <div class="rec-head"><span class="rec-id">Q6</span><h3>What should the mood loop read, and is it on by default?</h3></div>
+      <p>Gap 23: the operator&rsquo;s words, the turn&rsquo;s outcome (<code>bhv_feedback_from_outcome</code>), or the model&rsquo;s own reply, which feeds itself. It could steer tone only, or be shown in <code>/state</code> and steer nothing.</p>
     </div>
     <p>Ruled 2026-11-06, not questions: a repository may only shorten <code>[hoosh].timeout_ms</code> and only add detail to <code>[log].level</code>; the project map is a user message; the tally falls back to the gateway&rsquo;s figure, only from a gateway the operator chose. All four shipped at 0.54.3. A pin store thoth refuses stays first sight with a red line, because an agent without its tools has lost the thing it is for. The repair shipped in daimon 2.5.4, and at 0.54.4 such a store takes daimon&rsquo;s pins, so a definition daimon reads as changed is withheld with no local pin.</p>
     <p>Residual recorded at 0.52.6, not a question: the picker folds provider names clipped to 31 bytes and matched ignoring case into one slot, so two kinds sharing that prefix would share a health row (audit E11); no gateway in use names kinds that long.</p>

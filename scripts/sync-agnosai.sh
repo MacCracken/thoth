@@ -2,8 +2,8 @@
 # Re-sync the vendored agnosai OUTPUT-GUARD bundle.
 #
 # agnosai is a full multi-agent orchestration engine — 111 modules, a 37,595-line `dist/agnosai.cyr`.
-# thoth vendors NONE of that. It takes exactly one lean profile, `[lib.guard]` (agnosai 2.0.7+), which is
-# two pure modules and ~530 lines: `src/units.cyr` + `src/server/output_filter.cyr`. That supplies the
+# thoth vendors NONE of that. It takes exactly one lean profile, `[lib.guard]` (agnosai 2.0.7+), about
+# 1,400 lines: the output filter, the prompt guard, and the case, UTF-8 and log helpers they use. That supplies the
 # secret/PII scanner and redactor behind thoth's `[redact]` surface (0.40.0, T1-3).
 #
 # ⚠ WHY A PROFILE AND NOT THE FULL BUNDLE. Two independent reasons, both measured:
@@ -21,14 +21,14 @@
 # thoth's request precisely so this stays ONE source of truth, the same arrangement sit's `[lib.read]` and
 # sankoch's `[lib.zlib]` already give thoth.
 #
-# NOTE: the bundle needs the `unicode` stdlib leaf (`_uc_decode_utf8`), which is why thoth's
+# NOTE: the bundle needs the `unicode` stdlib leaf (`_uc_decode_utf8`, and `casefold` since 2.7.4), which is why thoth's
 # `cyrius.cyml [deps].stdlib` gained `unicode` at 0.40.0. Its other leaves (alloc/io/str/string/vec/
 # sakshi) were already declared.
 #
-# Usage: ./scripts/sync-agnosai.sh [tag]   (default: 2.3.7)
+# Usage: ./scripts/sync-agnosai.sh [tag]   (default: 2.8.6)
 set -euo pipefail
 
-TAG="${1:-2.3.7}"
+TAG="${1:-2.8.6}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="$REPO_ROOT/src/vendor/agnosai-guard.cyr"
 

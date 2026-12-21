@@ -107,26 +107,76 @@ unsure, patch.
 
 | Version | Arc | Gate |
 |---|---|---|
-| 0.56.x | [**F13 — ACP server mode**](#056x--f13-acp-server-mode): its remaining cuts | none |
-| 0.57.x | [**F8 — the AGNOS window**](#057x--f8-the-agnos-window) | a stable setu contract, a waitable channel |
+| 0.56.2–0.56.5 | [**Repair batches 20–23**](#repair-batches) | none |
+| 0.56.x | [**F13 — ACP server mode**](#056x--f13-acp-server-mode): its remaining cuts, after the batches | none |
+| 0.57.x | [**F8 — the AGNOS window**](#057x--f8-the-agnos-window) | a stable setu contract |
 | 0.58.x | [**F9 — untrusted reads through the subagent context**](#058x--f9-untrusted-reads-through-the-subagent-context) | ruling: gap-review question 2 |
 | 0.59.x | [**F11 — git write operations through sit**](#059x--f11-git-write-operations-through-sit) | ruling: question 3 |
 | 0.60.x | [**F10 — image input**](#060x--f10-image-input) | hoosh's content parts |
-| 0.61.x | [**F12 — OS-enforced sandboxing and network egress**](#061x--f12-os-enforced-sandboxing-and-network-egress) | ruling: question 1, in kavach |
+| 0.61.x | [**F12 — OS-enforced sandboxing and network egress**](#061x--f12-os-enforced-sandboxing-and-network-egress) | ruling: question 1 |
 | 0.62.x | [**F14 — OTLP export**](#062x--f14-otlp-export-of-the-audit-trail), then the v1.0 gates | none |
+
+### Repair batches
+
+From the 2026-12-20 review. **R** was reproduced on the 0.56.1 binary against a scripted gateway; **S** was read in the source and not run.
+
+**Batch 20 → 0.56.2 — what the model reads, and what a turn leaves behind**
+
+1. **Redaction rewrites ordinary source (R).** `[redact]` is on by default and its patterns match inside words. `className="task-list active"` reaches the model as
+   `className="ta[REDACTED] active"`, `flask-cors==4.0.0` as `fla[REDACTED]`, and `lodash@4.17.21` and `git@github.com` as `[REDACTED]`. A match also runs to the next space and takes the closing
+   quote with it. An `edit` on such a line cannot match, and the model can write `[REDACTED]` into a file. It misses its own job too: `Bearer eyJ…` keeps the token and loses the word. The patterns
+   are agnosai's (`_agnosai_api_key_prefix_a` and the email rule): a prefix needs a word boundary and a token of real length after it. The fix is agnosai's, then a re-vendor.
+2. **Commands run with an empty environment (R).** `shell`, `[verify]` and `/run` get no `HOME` and no `PATH` (`src/exec.cyr`), so `cyrius` and `cargo` are not found, and the config example's own
+   `[verify].command = "cyrius test"` fails every edit with 127. Pass a short named list (`PATH`, `HOME`, `USER`, `LANG`, `TERM`, `TMPDIR`) and an operator key for more. Never the whole environment: it holds keys.
+3. **A turn with no final answer is erased (R).** At the round cap, on a budget stop, a transport or HTTP error, or Esc, `session_history_pop_last` drops the request. Eight rounds created eight files, and `continue`
+   then reached a model that had seen neither the request nor the files. Keep the request, with a note of what ran.
+4. **Large and cut tool calls (R).** Arguments over 16,383 bytes are dropped: a 20 KB `create_file` ends the turn as if finished, exit 0, with the model never told. Arguments cut by the output ceiling go back
+   as invalid JSON, which hoosh splices into Anthropic's `input` raw (S). Raise the cap, tell the model, and echo `{}` for a cut call.
+5. **`/compact` summarizes the first 12 KB and drops the rest (R).** Over 12 exchanges (48 KB) the recap saw four, and reported 22 messages compacted. `compact_at` and `summarize` share the path
+   (`HOOSH_SUM_SPAN_CAP`). Fold in spans, and never move the floor past what was read.
+6. **`AGENTS.md` disappears when mneme answers (S).** It is read only on the local fallback (`src/memory.cyr`).
+
+**Batch 21 → 0.56.3 — the operator's files and conversations**
+
+1. **`/rewind` destroys later work (R).** It never checks that the file is still what thoth wrote. A file the operator had added to was deleted. Compare first, and refuse with the reason. `/rewind last` also repeats the same turn (S).
+2. **Two thoths on one `[session].file` erase each other (R).** The store is rewritten whole from memory (`sess_persist_save`). Re-read and merge under a lock.
+3. **`/new`, `/rename`, `/delete` and `/switch` are never saved (R).** A deleted conversation came back after a restart, its text still on disk. `/delete` also leaves the compact floor on the conversation it lands on (S).
+4. **`compact_at` compacts after every turn once crossed (R).** It tests a running total that never falls: 14 turns bought 10 recap calls. The recap then stops being sent at the 40-message cap (S).
+5. **An MCP result keeps only its first content block (S)** (`daimon_extract_text`).
+6. **A large MCP registry pushes out thoth's own tools (S).** It fills the 32 KB list first, then `read_file`, `search`, `edit` and `shell` do not fit. Add the local tools first, and name what was left out.
+
+**Batch 22 → 0.56.4 — input, the command line and the docs**
+
+1. **Typed characters outside ASCII are dropped in the TUI (R)** (`src/tui.cyr`). `café naïve` was sent as `caf nave`. Paste works.
+2. **An unknown flag becomes part of the prompt (R).** `thoth --model other "fix it"` asks the default model to `--model other fix it`. `gui` and `acp` count only as the sole argument, so `thoth gui --logs f` is a task named "gui" (S).
+3. `--events -o FILE` exits 0 when the write failed, and `--events` with no task opens the TUI over its own NDJSON (S).
+4. The Delete key, `CSI 1~ 4~ 7~ 8~`, and Esc in find or the picker under kitty's protocol do nothing (S). The window's Esc closes it when no turn runs, so a stop pressed late loses the draft (S).
+5. `/run` in the TUI keeps the head of a long output and loses the error at its end, a long alias argument is cut at 1 KB with no word, and `Yes` denies (S).
+6. `/context` and the status bar measure the plain path's 32 KiB, not the agentic loop's budget (S).
+7. **`dce = true` in `[build]`.** x86_64 goes from 6.86 MB to 4.45 MB and AGNOS from 6.81 to 4.41 MB; aarch64 does not change. The five suites pass that way. Re-run the lanes with it.
+8. `src/exec.cyr` starts a bare `cmd` on the Windows lane; the floor's `_win_sys_exe` names it by its full path.
+9. **Docs against code:** the config example on when the loop runs, streaming usage and the budget, `/tmp` captures and alias refusals; `--help` and the examples on `finish_reason`, `reply_cut` and event order; README on the thinking fold
+   (the window's only) and aliases in one-shot; `thoth gui` in getting-started; the completion scripts, which offer neither `gui` nor `acp`.
+
+**Batch 23 → 0.56.5 — what AGNOS and sankoch closed**
+
+1. **AGNOS, from 1.57.18:** `fs_path` becomes the identity where `getcwd#113` answers, and the console filter drops the rows the kernel now draws. Both asks are written up in [`issues/`](issues/). A `chdir` for an ACP session's commands,
+   `fd_wait_ready` for the stall deadline, `is_symlink` and `AO_MODE` need cyrius **6.7.22** or later, so they wait on the pin.
+2. **sankoch 2.10.2** (vendored 2.8.9): inflate is 5.8 to 9.5 times faster on its own PNG numbers, and inflate was 84% of a git probe. It renamed `ERR_*` to `SANKOCH_ERR_*` and sit-read 1.13.4 still uses the old names, so it needs a sit release or a rename in `sync-sit.sh`.
 
 ### 0.56.x — F13: ACP server mode
 
 `thoth acp` serves prompts, streaming, tool calls and permissions over stdio ([guide](../guides/acp.md), [ADR-0024](../adr/0024-acp-is-a-surface-not-a-second-loop.md)).
 The rest of the arc, in the order an editor feels it. **Gate:** none.
 
-- **`session/load`**, with the history replayed as updates. thoth keeps conversations in memory and on disk under `/save`; a loadable one needs a stable id.
+- **`session/load`**, `list` and `resume`, with the history replayed as updates. thoth keeps conversations in memory and on disk under `/save`; a loadable one needs a stable id.
 - **Diffs on an edit's tool call**: `{"type":"diff"}` content for `edit` and `create_file`, from the checkpoint thoth already takes for `/rewind`.
-- **The editor's `fs/*` and `terminal/*`**, when `clientCapabilities` offers them, so an unsaved buffer is what gets read. The jail and the gate stay thoth's.
 - **`available_commands_update`**: the slash commands that make sense in an editor.
-- **`ask_user` through elicitation**, once that is out of draft.
-- **Modes and config options**: model and persona switching, which is thoth's signature, as `current_mode_update` and `config_option_update`.
-- **On AGNOS, a command's working directory.** There is no `chdir` there, and whether a command a session starts inherits its directory is not proved.
+- **`ask_user` through elicitation**, stable in v1 since July 2026.
+- **Config options**: model and persona switching, which is thoth's signature, as `config_option_update`. ACP is retiring modes, so no `current_mode_update`.
+- **`usage_update`**: context use and cost, from the tally the status bar has.
+- **The editor's `fs/*` and `terminal/*`** last, if at all: the v2 preview (2026-11-20) removes them.
+- **On AGNOS, a command's working directory.** `chdir#112` exists from agnos 1.57.18 and a child inherits it; the stdlib maps it from cyrius 6.7.22.
 
 ### 0.57.x — F8: the AGNOS window
 
@@ -136,13 +186,12 @@ The GUI's half of "AGNOS canonical", and the last part of thoth that runs only o
 thoth's seam mirrors. Off Linux `thoth gui` refuses before any call (`gwl_win_backend_select`, the seam's one switch); an AGNOS backend slots
 in there, with `gwl_win_wait` as its wait.
 
-**Gate — re-read from the source against setu 0.9.1, aethersafha 0.18.2 and agnos 1.57.17, not met:**
+**Gate — re-read from the source against setu 0.9.1, aethersafha 0.18.2 and agnos 1.57.20, half met:**
 
 - **The contract is not declared stable.** There is no protocol version on the wire (`SETU_HELLO` is defined but aethersafha's handshake
   refuses anything before `CREATE_SURFACE`), and aethersafha names wire work still to come: modifier state on key events, damage rectangles on
   present, a per-surface opt-in for pointer motion.
-- **The channel fd cannot be waited on.** `epoll_wait` takes a deadline now but watches signalfd, timerfd and TCP only, so the wait is a
-  non-blocking poll and `sys_pause`, crab's way. Filed with agnos, in the waiting table.
+- **The channel can be waited on** from agnos 1.57.18: `epoll_wait` watches sockets and channels, and `fd_wait_ready` works there from cyrius 6.7.22.
 
 What the backend must honour — aethersafha's written client contract
 ([`001-setu-client-contract.md`](https://github.com/MacCracken/aethersafha/blob/main/docs/architecture/001-setu-client-contract.md)):
@@ -168,21 +217,21 @@ translate content parts per provider (the waiting table). thoth never translates
 
 ### 0.61.x — F12: OS-enforced sandboxing and network egress
 
-`shell` and `edit` confined through kavach (gap 1), the largest safety delta overall; last of the safety arcs by blocker, not by value. **Gate:** gap-review
-question 1, kavach's design decision. Its interpreter blocklist is lifted only for a sandbox with a rootfs, so a host shell without one is still refused:
-either a host-exec confinement tier in kavach or a rootfs-shaped `shell` mode in thoth. `[lib.confine]` builds inside thoth. Network egress control (gap 2) is
-decided with it: daimon's and kavach's seam.
+`shell` and `[verify]` confined through kavach (gap 1), the largest safety delta overall. **Gate:** gap-review question 1, which is smaller than it was. kavach's interpreter blocklist sits in `sandbox_exec`;
+the confinement itself is an exported function, `confine_child_caps` in `[lib.confine]` (325 KB), and it needs no rootfs. agnosai has run host `sh` and `python` through it since 2.3.x
+([its ADR 031](https://github.com/MacCracken/agnosai/blob/main/docs/adr/031-confine-the-process-and-python-tiers-in-agnosais-spawner.md)): the consumer forks, and the child calls it before it execs. The child gets NO_NEW_PRIVS, seccomp, a landlock
+allow-list and no capabilities, and its network can be denied, which is gap 2 for `shell`. What is left to rule is which host paths a command may see: a toolchain lives under `$HOME`. Linux only: it exits, closed, on AGNOS.
 
 ### 0.62.x — F14: OTLP export of the audit trail
 
-Emit the libro chain to a collector under the OpenTelemetry GenAI conventions (gap 4). **Gate:** none; low priority for an interactive TUI.
+Emit the libro chain to a collector under the OpenTelemetry GenAI conventions (gap 4). They are still marked development, and have no attribute for who allowed an action. The first cut is one `traceparent` header a turn: hoosh joins it since 2.10.3 and exports OTLP itself. **Gate:** none; low priority for an interactive TUI.
 
 **Then the v1.0 gates**, on this minor's last patches: a final P(-1) sweep, the external security review (gate 1) and the versioning ADR (gate 2).
 
 ### No slot yet
 
-Each waits on a domain that has not been ported, so there is nothing to order: the **bhava** mood loop (the waiting table); **voice / mic** — mic → speech-to-text and
-read-back — by consuming an AGNOS audio/voice domain plus a portable audio-capture substrate, neither of which exists yet.
+**Voice / mic** — mic → speech-to-text and read-back. The read-back half exists: hoosh 2.12.2 serves `POST /v1/audio/speech` and the stdlib's `vani` plays it. No AGNOS domain recognises speech yet. The **bhava** mood loop
+no longer waits on a port: it is a candidate, gap 23 in [`gap-review.md`](gap-review.md).
 
 **Context for the chat arcs.** SecureYeoman's chat surface — its TUI *and* the chat pane of its web dashboard — is being handed to thoth: thoth's TUI + native T3 GUI
 become the canonical AGNOS-family chat/coding front-end. The rule is the same as the rest of the spine — **CONSUME already-built AGNOS domains (mneme, bhava, an
@@ -191,36 +240,28 @@ stay **out of scope**. Data fields follow **omit-until-present** ([ADR-0010](../
 
 ### Waiting on upstream or the floor (repairs owned elsewhere — re-vendor as their own patch)
 
-Each row carries the version it was last checked against, and every row was re-read on 2026-11-06. A release re-checks the list; a closed item becomes a
+Each row carries the version it was last checked against, and every row was re-read on 2026-12-20. A release re-checks the list; a closed item becomes a
 re-vendor patch with a line-anchored needle in `tests/cases/vendor.cyr`.
 
 | Owner | What | Checked against | thoth's half |
 |---|---|---|---|
-| **hoosh** | multimodal content parts: `_build_anthropic_body_x` reads `content` as a string (`src/lib/provider.cyr:549`) and a plain `{role,content}` passes through verbatim, so an OpenAI-shaped `image_url` part is never translated to Anthropic `image` / Gemini `inline_data`; the per-model `vision` bit is there (the compiled table, and each live catalog entry's `capabilities.vision`) — the prerequisite for candidate F10 | hoosh **2.10.3** | none yet — thoth sends text only |
-| **hoosh** | an OpenAI **Responses API** path: gpt-6-astra and gpt-6.1-sol take no function calling on Chat Completions (OpenAI serves their tools through `/v1/responses` only), and hoosh speaks Chat Completions — so an agentic thoth turn cannot drive them | hoosh **2.10.3** | none — pick another model for agentic turns; a plain turn (`[hoosh].tools = false`) works |
-| **hoosh** | `reasoning_effort` on **Gemini and Ollama**: mapped to Anthropic thinking and forwarded to OpenAI-compatible reasoning models, but not to Gemini's `thinkingConfig` or Ollama's `think` | hoosh **2.10.3** | done — thoth sends `reasoning_effort`; the row lights up when hoosh maps it |
-| **hoosh** | **cache tokens**: Anthropic's `cache_creation_input_tokens` / `cache_read_input_tokens` and every provider's cached-input rate are not modelled, so a cached prompt is costed at the full input rate | hoosh **2.10.3** | none — thoth prices from `[pricing]`, which has no cache rate either |
-| **agnosai** | `agnosai_redact_email` rescans the run from every byte, `agnosai_output_redact` rebuilds the string per hit, and `_ssn` and `_email` rebuild with no match (M-1, M-2, M-6). A fix is proven against the shipped behaviour: 300,000 fuzz cases, 0 differences | agnosai-guard 2.3.0 | `REDACT_WINDOW` holds it at 2 KiB, and a secret straddling a hard split in an unbroken run is the residual; drop the window on the fix |
-| **sit** | `_status_blob_differs` inflates every tracked blob, 84% of a probe in zlib; `.git/index` stat data would spare it. `sit_repo_close` returns nothing to the heap | sit 1.13.3 | done: the walk runs in a child, off the main thread, so neither costs thoth more than a repository's own walk |
-| **puka** | no size on its child's terminal (agnos's `CH_WINSZ_SET`, 1.57.17), and a line discipline a child cannot step out of, so Esc, the arrows and the Ctrl keys never reach a program. thoth takes a size to mean keys, so the two must land together: a sized, cooked puka would give a TUI with none of them | puka **0.7.3** | done: an unsized end keeps the line REPL, and `--tui` runs a real puka window |
-| **mneme** | `mneme_create_note` answers "Failed to create note" for a title it already holds, so `/remember` of a fact already saved reads as a failed write | mneme 1.1.4 | the message is true: nothing new was written |
-| **cyrius** | `scripts/install.sh`, which thoth's CI and Release run. A first install verifies no signature, and its sum sidecar can name another file (B-1); it compiles `programs/dlopen-helper.c` from the caller's working directory, and under root installs the result where setuid consumers trust it (B-2); it deletes real `bin` and `lib` directories under `CYRIUS_HOME` (B-3); its Starship snippet prints a repository's bytes raw (B-4); a broken install reports success (B-5); activation is not atomic (B-6); a fetch failure falls through to an unverified clone (B-7); a cut `curl \| sh` exits 0 (B-8); a reinstall can exit 1 (B-9); no network timeouts (B-10). Scripts and repros: [`../audit/2026-11-05-not-verified-pass.md`](../audit/2026-11-05-not-verified-pass.md) | cyrius **6.7.18** | done: `scripts/toolchain-install.sh` runs a checked installer on a checked tarball, and thoth selects no libssl, so B-2 does not reach it. Refresh `scripts/toolchain.sums` at a pin bump |
-| **sakshi** | no mode parameter on its output file | cyrius 6.7.18 | `_log_open_safe` creates the file first |
-| **bayan** | an unterminated array in a config swallows the lines after it | cyrius 6.7.18 | none: that direction fails closed |
-| **sit + bote profiles** | the sit `[lib.read]` carve (drops the `cmd_reset` duplicate and the `undefined function` warnings — `load_signing_seed`, `sign_commit_body`, `verify_commit_body` — every lane prints; expected output, not a regression) and a bote `[lib.jsonx]` micro-profile (233 fns → 7) — warning hygiene only | neither exists upstream: sit 1.13.3's `[lib.read]` still defines `cmd_reset` and leaves four unresolved (the three, and `commit_tree_hex`, all unreachable); bote 3.8.15 has `[lib]` and `[lib.core]` only | `sync-*.sh` re-vendor when they do |
+| **hoosh** | multimodal content parts: `_build_anthropic_body_x` reads `content` as a string (`src/lib/provider.cyr:549`) and a plain `{role,content}` passes through verbatim, so an OpenAI-shaped `image_url` part is never translated to Anthropic `image` / Gemini `inline_data`; the per-model `vision` bit is there (the compiled table, and each live catalog entry's `capabilities.vision`) — the prerequisite for candidate F10 | hoosh **2.12.3** | none yet — thoth sends text only |
+| **hoosh** | an OpenAI **Responses API** path: gpt-6-astra and gpt-6.1-sol take no function calling on Chat Completions (OpenAI serves their tools through `/v1/responses` only), and hoosh speaks Chat Completions — so an agentic thoth turn cannot drive them | hoosh **2.12.3** | none — pick another model for agentic turns; a plain turn (`[hoosh].tools = false`) works |
+| **hoosh** | `reasoning_effort` on **Gemini and Ollama**: mapped to Anthropic thinking and forwarded to OpenAI-compatible reasoning models, but not to Gemini's `thinkingConfig` or Ollama's `think` | hoosh **2.12.3** | done — thoth sends `reasoning_effort`; the row lights up when hoosh maps it |
+| **hoosh** | **prompt caching**: it never sends `cache_control`, so Anthropic caches nothing and every round pays full price for the whole prefix (gap 10). Its roadmap has the counting half only: `cache_creation_input_tokens` / `cache_read_input_tokens` and the cached-input rates | hoosh **2.12.3** | none — thoth prices from `[pricing]`, which has no cache rate either |
+| **agnosai** | `agnosai_redact_email` rescans the run from every byte, `agnosai_output_redact` rebuilds the string per hit, and `_ssn` and `_email` rebuild with no match (M-1, M-2, M-6). A fix is proven against the shipped behaviour: 300,000 fuzz cases, 0 differences | agnosai-guard **2.8.6** | `REDACT_WINDOW` holds it at 2 KiB, and a secret straddling a hard split in an unbroken run is the residual; drop the window on the fix |
+| **sit** | `_status_blob_differs` inflates every tracked blob, 84% of a probe in zlib; `.git/index` stat data would spare it. `sit_repo_close` returns nothing to the heap | sit **1.13.4** | done: the walk runs in a child, off the main thread, so neither costs thoth more than a repository's own walk |
+| **puka** | no size on its child's terminal (its wrapper shipped in cyrius 6.7.22, and puka plans it for 0.8.6), and a line discipline a child cannot step out of, so Esc, the arrows and the Ctrl keys never reach a program. thoth takes a size to mean keys, so the two must land together: a sized, cooked puka would give a TUI with none of them | puka **0.7.3** | done: an unsized end keeps the line REPL, and `--tui` runs a real puka window |
+| **mneme** | `mneme_create_note` answers "Failed to create note" for a title it already holds, so `/remember` of a fact already saved reads as a failed write | mneme **1.3.0** | the message is true: nothing new was written |
+| **cyrius** | `scripts/install.sh`, which thoth's CI and Release run. A first install verifies no signature, and its sum sidecar can name another file (B-1); it compiles `programs/dlopen-helper.c` from the caller's working directory, and under root installs the result where setuid consumers trust it (B-2); it deletes real `bin` and `lib` directories under `CYRIUS_HOME` (B-3); its Starship snippet prints a repository's bytes raw (B-4); a broken install reports success (B-5); activation is not atomic (B-6); a fetch failure falls through to a clone, which 6.7.24 refuses where a verifier or the signed floor applies (B-7); a cut `curl \| sh` exits 0 (B-8); a reinstall can exit 1 (B-9); no network timeouts (B-10). Scripts and repros: [`../audit/2026-11-05-not-verified-pass.md`](../audit/2026-11-05-not-verified-pass.md) | cyrius **6.7.24** (B-1, B-5, B-6, B-8 and B-9 at 6.7.18) | done: `scripts/toolchain-install.sh` runs a checked installer on a checked tarball, and thoth selects no libssl, so B-2 does not reach it. Refresh `scripts/toolchain.sums` at a pin bump |
+| **sakshi** | no mode parameter on its output file | sakshi **2.7.1** | `_log_open_safe` creates the file first |
+| **bayan** | an unterminated array in a config swallows the lines after it | bayan **1.11.7** | none: that direction fails closed |
+| **sit + bote profiles** | the sit `[lib.read]` carve (drops the `cmd_reset` duplicate and the `undefined function` warnings — `load_signing_seed`, `sign_commit_body`, `verify_commit_body` — every lane prints; expected output, not a regression) and a bote `[lib.jsonx]` micro-profile (233 fns → 7) — warning hygiene only | neither exists upstream: sit 1.13.4's `[lib.read]` still defines `cmd_reset` and leaves the three unresolved, all unreachable; bote 3.8.15 has `[lib]` and `[lib.core]` only | `sync-*.sh` re-vendor when they do |
 | **darshana** | a BSD termios peer → the T2 TUI on macOS (`src/termios.cyr:80` keeps macOS out of scope; thoth's `term_raw` returns -1 there and the line tier is the degradation) | darshana **1.7.0** (vendored 1.7.0) | `src/term.cyr`'s macOS branch collapses into the forwarder when it lands |
-| **t-ron / sit** | the Windows lane's blockers, every one in a vendored bundle and none reached by a thoth call: t-ron's `sighup_init` (`SIGHUP`, `SIG_BLOCK`, `SIG_SETMASK`), and POSIX-only paths sit 1.13.3 does not gate (`SYS_GETEUID`, `SYS_FCHMOD`, `SYS_GETCWD`, `O_CLOEXEC`, `O_NONBLOCK`, `sys_fstat`). Through sit 1.7.0 only t-ron's first two stood in the way, and a full PE linked with them defined | t-ron **2.2.5** · sit **1.13.0** | `scripts/build.sh` names them as `VENDOR_GAP`; `TTY_SIGMASK_WINCH` stays off every list as the tripwire. With those names defined a PE ran streaming and blocking turns, `read_file` and a `cmd.exe` capture with its deadline on Windows 11. Before anything ships on PE: a capture that carries an environment block (the PE capture inherits, so `[hooks]` reports "could not run" and a `pre_tool` denies; the floor's `_win_create_process` takes a block, `src/exec.cyr` passes 0), and the jail, which does not hold there: `..\x`, `sub\..\..\x`, `C:\x`, `C:/x`, `\\?\C:\x` and `\\127.0.0.1\C$\x` all read outside the project, and `CON` hangs `read_file` |
-| **cyrius (floor)** | `lib/process_win.cyr:354`: `cmd.exe` is found by a search that takes in the cwd, so a planted one would run. The Windows lane is closed by the row above | cyrius 6.7.18 | none until the lane opens |
-| **cyrius (floor)** | a portable `chmod`/`fchmod` (tighten a pre-existing history or pin store to `0600`; `sys_chmod` is a return-0 stub on Windows `syscalls_windows.cyr:610` and AGNOS `syscalls_x86_64_agnos.cyr:1048`; `file_write_atomic` keeps an existing mode on Linux and macOS but never tightens one) | cyrius **6.7.18** | never assert a mode thoth cannot enforce; documented in `.thoth/config.cyml.example` |
-| **cyrius (floor)** | `dir_list_into` surfaces no `d_type` (`lib/fs.cyr:310`), so the map's dirs-first order probes every child (`_pmap_is_dir`, up to 256 × 256 opens a turn on a wide tree); an arm that did would make the walk one `getdents` per directory | cyrius **6.7.18** | the per-child probe is `O_NONBLOCK` + `getdents` so a FIFO cannot hang a turn |
-| **agnos** | `readlink#70` refuses a buffer shorter than the target where Linux truncates, so the stdlib's 8-byte `is_symlink` reads any longer link as no link, for every consumer. Filed: `docs/development/issues/2026-11-06-readlink-refuses-a-buffer-shorter-than-the-target.md` | agnos **1.57.17** | done: `fs_is_link` asks `lstat#102`, and can go back to `is_symlink` when this lands |
-| **agnos** | a readiness wait on one fd with a deadline, for sockets and channels; `sock_connect#47` also blocks about 8 s on its own clock. Filed: `docs/development/issues/2026-11-06-no-readiness-wait-on-one-fd.md`. It holds F8's second gate | agnos **1.57.17** | the stall deadline's AGNOS half (the degradation below); cyrius's `fd_wait_ready` then forwards |
-| **agnos** | a write to a terminal channel drops the oldest record when the inbox is full, and the writer is never told: a 20 KB reply into an unread channel left 4,037 bytes. Filed: `docs/development/issues/2026-11-06-a-channel-write-drops-the-oldest-record-and-nobody-is-told.md` | agnos **1.57.17** | done: `fd1_write` keeps to 2 KB per 17 ms, which holds only while the emulator keeps up |
-| **agnos** | the console draws ASCII and three sequences, every byte is mirrored to COM1, and a line that scrolls costs 200 ms at 2048x2048. Filed: `docs/development/issues/2026-11-06-the-console-is-short-of-a-terminal.md` | agnos **1.57.17** | done: `src/term.cyr`'s filter ([note 006](../architecture/006-the-agnos-console-is-not-a-terminal.md)), and each gap the kernel closes comes out of it |
-| **agnos** | a working directory the kernel holds. A ruling: the ABI says none is to be added. Filed: `docs/development/issues/2026-11-06-a-relative-path-has-no-working-directory.md` | agnos **1.57.17** | done: `fs_path` resolves against `$PWD`, as the ABI asks, and becomes the identity if this lands |
-| **agnos** | `sys_open(name, namelen, ao_flags)` carries no create-mode channel (`lib/io.cyr:108`; the kernel's `ext2_create` sets `0644`) — a file created on AGNOS lands at the kernel default, not `0600`; and `fsync` syncs the whole fs. Filed: `docs/development/issues/2026-11-06-open-has-no-create-mode.md` | agnos **1.57.17** | degrades honestly |
-| **gnoboot (AGNOS boot)** | `ExitBootServices` is called once and a failure is final (`src/main.cyr:1107`): the UEFI spec's answer to a stale map key (`EFI_INVALID_PARAMETER`) is to call `GetMemoryMap` again and retry. The map is refreshed just before the call, which narrows the window and does not close it | gnoboot **0.9.0** | done — `scripts/agnos-run.sh` classifies a boot that died before the kernel, retries it (announced) and SKIPs when none gets there; never a thoth FAIL |
-| **bhava** | the sentiment→mood loop — bhava is **2.0.0** and still Rust; consume it when it is ported, never reimplement | bhava 2.0.0 | none |
+| **t-ron / sit** | the Windows lane's blockers, every one in a vendored bundle and none reached by a thoth call: t-ron's `sighup_init` (`SIGHUP`, `SIG_BLOCK`, `SIG_SETMASK`), and POSIX-only paths sit 1.13.4 does not gate (`SYS_GETEUID`, `SYS_FCHMOD`, `SYS_GETCWD`, `O_CLOEXEC`, `O_NONBLOCK`, `sys_fstat`). Through sit 1.7.0 only t-ron's first two stood in the way, and a full PE linked with them defined | t-ron **2.2.5** · sit **1.13.4** | `scripts/build.sh` names them as `VENDOR_GAP`; `TTY_SIGMASK_WINCH` stays off every list as the tripwire. With those names defined a PE ran streaming and blocking turns, `read_file` and a `cmd.exe` capture with its deadline on Windows 11. Before anything ships on PE: a capture that carries an environment block (the PE capture inherits, so `[hooks]` reports "could not run" and a `pre_tool` denies; the floor's `_win_create_process` takes a block, `src/exec.cyr` passes 0), and the jail, which does not hold there: `..\x`, `sub\..\..\x`, `C:\x`, `C:/x`, `\\?\C:\x` and `\\127.0.0.1\C$\x` all read outside the project, and `CON` hangs `read_file` |
+| **cyrius (floor)** | a portable `chmod`/`fchmod` (tighten a pre-existing history or pin store to `0600`; `sys_chmod` is a return-0 stub on Windows `syscalls_windows.cyr:610` and AGNOS `syscalls_x86_64_agnos.cyr:1048`; `file_write_atomic` keeps an existing mode on Linux and macOS but never tightens one) | cyrius **6.7.24** | never assert a mode thoth cannot enforce; documented in `.thoth/config.cyml.example` |
+| **cyrius (floor)** | `dir_list_into` surfaces no `d_type` (`lib/fs.cyr:310`), so the map's dirs-first order probes every child (`_pmap_is_dir`, up to 256 × 256 opens a turn on a wide tree); an arm that did would make the walk one `getdents` per directory. It records the types now and returns none of them | cyrius **6.7.24** | the per-child probe is `O_NONBLOCK` + `getdents` so a FIFO cannot hang a turn |
+| **agnos** | the console has no alternate screen, no relative cursor moves and no scroll regions. The rest closed at 1.57.18, and thoth's half is batch 23 | agnos **1.57.20** | done: `src/term.cyr`'s filter ([note 006](../architecture/006-the-agnos-console-is-not-a-terminal.md)) |
 | **secureyeoman** | its model choice, left until its port is further along, by the maintainer's call: spot fixes are not worth making first. It keeps its own catalog, pricing and context tables (TypeScript `model-registry.ts`, `cost-calculator.ts`, `context-compactor.ts`) plus Rust defaults in `sy-core`, its `HooshDelegate` falls back to `gpt-4o`, and about a dozen internal tasks hardcode `claude-haiku-3-5-20241022`, which is not an Anthropic id. The port should read hoosh's `/v1/models/catalog` the way thoth does. agnosai's B33 and agnostic's M9 model picker carry their halves on their own roadmaps | secureyeoman | none: its chat surface comes to thoth anyway |
 
 **The Windows lane has no architectural half left to surface:** the raw socket path left `lib/sandhi.cyr` and the
@@ -241,10 +282,10 @@ epoll/futex set no longer appears; `scripts/build.sh`'s `ARCH_GAP` pattern keeps
   fractional scaling) would draw both crisp at the output's density; a feature if it earns a slot, not a repair.
 - **The AGNOS console is short of a terminal** — US keys only; no mouse, paste or clipboard; ASCII cells; bold, dim and underline do not show; and a kernel log line can land on the frame until the next repaint.
   Threads are serial there, so a wait does not pump the surface: the spinner moves when a frame arrives, Esc is read at the next frame, and a stall before the first byte holds the TUI to its deadline. A full repaint costs about
-  0.3 s at 128x64 under QEMU. The filter comes out as the kernel takes each gap (filed). Iron is unmeasured.
+  0.3 s at 128x64 under QEMU. The kernel took most of these at 1.57.18, and the filter comes out in batch 23. Iron is unmeasured.
 - **A `pre_tool` hook does not run on AGNOS** — there is no shell to run it, so it is announced on every surface and the tool proceeds. That is the 0.44.2 ruling: a blanket deny would stop thoth
   on the target it is built for. `shell` and `[verify]` are unadvertised there too.
-- **The stall deadline needs a poll** — `[hoosh].timeout_ms` counts a stream's frames at sandhi's idle turn, and AGNOS has no `fd_wait_ready` (filed), so there a keep-alive
+- **The stall deadline needs a poll** — `[hoosh].timeout_ms` counts a stream's frames at sandhi's idle turn, and AGNOS has no `fd_wait_ready` before cyrius 6.7.22, so there a keep-alive
   comment still restarts it and hoosh's own 300 s ends the wait. A stall drops a partial reply, as any stream failure does. sandhi measures a stream's read deadline from
   the last read, so a callback slower than the deadline (a line REPL's terminal paused that long) ends the stream with a timeout; the TUI and the window have had that since 0.54.0.
 - **What a stop cannot reach** — Esc stops a command only where a wait loop hands control back. A Windows

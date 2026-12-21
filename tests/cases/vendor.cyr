@@ -128,11 +128,11 @@ fn _vd_hex(c) {
 
 fn test_vendor_pins() {
     test_group("vendored dist bundles report their pinned version (src/vendor/, 0.38.6)");
-    _vd_pin("src/vendor/avatara.cyr",   "# Version: 2.16.1", "avatara pinned at 2.16.1");
+    _vd_pin("src/vendor/avatara.cyr",   "# Version: 2.17.0", "avatara pinned at 2.17.0");
     _vd_pin("src/vendor/bote-core.cyr", "# Version: 3.8.15", "bote-core pinned at 3.8.15");
     _vd_pin("src/vendor/libro.cyr",     "# Version: 2.11.3", "libro pinned at 2.11.3");
     _vd_pin("src/vendor/t-ron.cyr",     "# Version: 2.2.5", "t-ron pinned at 2.2.5");
-    _vd_pin("src/vendor/sit-read.cyr",  "# Version: 1.13.3",  "sit-read pinned at 1.13.3");
+    _vd_pin("src/vendor/sit-read.cyr",  "# Version: 1.13.4",  "sit-read pinned at 1.13.4");
     _vd_pin("src/vendor/sankoch.cyr",   "# Version: 2.8.9",  "sankoch-zlib pinned at 2.8.9");
     _vd_pin("src/vendor/vyakarana.cyr", "# Version: 2.10.0",  "vyakarana pinned at 2.10.0");
     _vd_pin("src/vendor/darshana.cyr",  "# Version: 1.7.0",  "darshana pinned at 1.7.0");
@@ -143,7 +143,7 @@ fn test_vendor_pins() {
     # bundle whose sync script checks are ALL non-fatal (`echo "WARN: …"`, exit 0), so nothing else
     # caught it: run sync-agnosai.sh with a stale tag, get a WARN among the normal success lines, commit,
     # and the tree builds clean and passes every other test with a downgraded redactor.
-    _vd_pin("src/vendor/agnosai-guard.cyr", "# Version: 2.3.7", "agnosai-guard pinned at 2.3.7");
+    _vd_pin("src/vendor/agnosai-guard.cyr", "# Version: 2.8.6", "agnosai-guard pinned at 2.8.6");
 
     # kashi is the exception and deliberately so: thoth vendors kashi's FREESTANDING
     # CORE (its `src/font_data.cyr`), not the generated `dist/kashi.cyr` library face,
@@ -225,11 +225,21 @@ fn test_vendor_hazards() {
     assert_eq(_vd_count("\ninclude \"lib/sankoch.cyr\""), 0, "sit-read: no stdlib sankoch include (the zlib profile is the one)");
     assert(_vd_count("\ninclude \"lib/patra.cyr\"") == 1, "sanity: sit-read's Requires block is there to be read");
 
+    # sit 1.13.4: patra starts once a process. Each repeat kept 4 KB for good, and thoth opens a store per git read.
+    assert(_vd_count("\nfn store_patra_init(") == 1, "sit-read: patra is started through the once-only door (sit 1.13.4)");
+    assert_eq(_vd_count("patra_init() != PATRA_OK") - _vd_count("store_patra_init() != PATRA_OK"), 1, "...and that door is the only caller");
+
     # sit >= 1.3.1 made sit_repo_open chdir-free, which is what lets thoth build git
     # natively on AGNOS. A returning SYS_CHDIR would silently undo that. The bundle
     # keeps ONE mention — the changelog comment recording the removal, where the call
     # sits inside backticks — so pin that every occurrence is that quoted one.
     assert_eq(_vd_count("syscall(SYS_CHDIR"), _vd_count("`syscall(SYS_CHDIR"), "sit-read: chdir-free (sit >= 1.3.1) — the only mention is the quoted comment");
+
+    # ---- agnosai-guard: the injection table is built at load (agnosai 2.7.4) ----
+    # The scan only reads it, and an empty table answers clean to every text.
+    _vd_read("src/vendor/agnosai-guard.cyr");
+    assert_eq(_vd_count("\nvar _AGN_SCAN_BUILT = _agnosai_scan_build();"), 1, "agnosai-guard: the pattern table is built at load");
+    assert_eq(_vd_count("    _agnosai_scan_add(\""), 31, "...from the oracle's 31 patterns");
 
     # ---- t-ron: no chacha20_xor (it silently overrode sigil's) ----
     # Through t-ron 2.1.9 the bundle carried its own `chacha20_xor`, same name and

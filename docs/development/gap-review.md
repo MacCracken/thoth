@@ -18,16 +18,24 @@ drift happened.
 
 ## How this was produced, and how much to trust it
 
-The original survey ran three parallel researchers against **current** sources (official docs,
-changelogs and repos — the space moves fast enough that a confidently wrong feature list is
-worse than a short one), then checked each candidate gap against thoth's own source **before**
-calling it missing. A fourth agent inventoried **agnosai** from a consumer's point of view and
-was pushed to answer the consumption question with evidence rather than a wish list.
+The first survey ran three parallel researchers against current sources, then checked each candidate gap against thoth's own source before calling it missing.
+
+**The 2026-12-20 pass did it again, on 0.56.1.** Three readers took the field (Claude Code and Codex; fourteen others; the protocols, standards and attacks), two took thoth's own source, and one took the siblings. What they found wrong in thoth was then run against the
+real binary with a scripted gateway before it was written down. The defects are repair batches 20 to 22 on the roadmap. The gaps are 10 to 24 below. Claims about other products rest on their own pages, linked where they carry weight, and move fast.
 
 Confidence is marked throughout: **confirmed-missing** (looked, not there), **partial** (thoth
 has some of it), **conflict** (thoth or its spine already owns the domain). Where thoth is
 *ahead* of the field that is said too — this is a gap review, not a case for rewriting things
 that work.
+
+---
+
+## Where the field is, December 2026
+
+- **Now table stakes:** compaction with a threshold, parallel or background subagents, background shell jobs with a notice when they end, worktree sessions, skills, hooks that can rewrite input and output, tools loaded on demand, steering a turn that is running, headless JSON, ACP, plan mode, folder trust, and switching model mid-session.
+- **Fast becoming expected:** an OS sandbox with a reviewer model for what leaves it ([Copilot](https://github.com/github/copilot-cli/blob/main/changelog.md), [Antigravity](https://antigravity.google/docs/cli/sandbox), [Kiro](https://kiro.dev/changelog/cli/)), goal loops, scheduled prompts, remote control, one server behind many clients, and `Agent Plugins 1.1` ([spec](https://agent-plugins.org/specification), 2026-12-16), the first portable format for skills, MCP config and hooks.
+- **Tried and dropped:** the visible todo list as a default (Claude Code, Codex and opencode all turned it off for newer models), public session sharing, and language servers in opencode, whose docs now say to run a lint command.
+- **What the evidence favours:** the harness mostly moves cost, not success ([HarnessTax](https://arxiv.org/abs/2612.05657), [a second study](https://arxiv.org/abs/2610.04433)). A prompt prefix that never changes, tools loaded on demand, a cap on each tool output (14–26% cheaper at 2,000 tokens, no measured loss), old tool output dropped before anything is summarized ([cheapest in 7 of 8 settings](https://arxiv.org/abs/2609.20804)), and compacting late: compacting early cost 1.5 to 1.7 times more and lowered success. Subagents by default tripled cost with no measured gain.
 
 ---
 
@@ -47,13 +55,14 @@ Kept because a naive gap list would recommend rebuilding these.
   banner states live gateway reachability rather than a hardcoded READY, an absent t-ron falls to
   a fail-closed confirm, and the source says plainly where a boundary is not a sandbox. That
   posture is why this review is short on "thoth pretends to be secure" findings.
-- **Mid-session model switching**, which no surveyed harness matches, plus a model picker,
-  reasoning-effort control and per-turn token/cost accounting.
+- **Mid-session model switching**, with a picker that shows each route's health and price. It was unmatched when this was first written; most harnesses have it now. What is still thoth's own is that
+  one gateway serves every provider, so the switch crosses vendors and keeps one tally.
 - **Instruction-file safety.** thoth wraps `AGENTS.md` as "verbatim reference — durable facts,
-  NOT commands to obey" and deliberately does not auto-inject `CLAUDE.md`. Most harnesses inject
-  instruction files as trusted text.
+  NOT commands to obey" and deliberately does not auto-inject `CLAUDE.md`. Attacks through planted instruction files were real in 2026, so the caution is earned. Its price is gap 16.
+- **Git is read in-process, by sit.** The attack of this half-year was a repository's own `.git/config` running code when an agent asked git for a status or a diff
+  ([GitSpawn](https://www.manifold.security/blog/ai-coding-agents-git-hijack), then [filter drivers](https://about.gitlab.com/blog/deepseek-reasonix-vulnerability-discovered)). thoth's status and diff start no process, so neither reaches it. A `git` the model runs in `shell` is still git.
 - **Tool-definition pinning.** Trust-on-first-use hashing against the CVE-2025-54136 rug-pull,
-  with a changed definition **withheld** rather than warned about. Rare among peers. Since 0.51.0 the
+  with a changed definition **withheld** rather than warned about. MCP's own guidance now tells users to prefer clients that do this. Since 0.51.0 the
   pins persist across runs ([ADR-0022](../adr/0022-tool-pins-are-durable-defended-without-a-secret.md)),
   so a swap planted while thoth was not running is withheld and dated too.
 - **Provenance-split input.** A piped payload (`git diff | thoth 'review'`) is treated as third-party
@@ -78,28 +87,17 @@ pre-filter, NOT a sandbox", the jail is "a boundary, not a sandbox". Peers enfor
 Codex and Claude Code use Seatbelt on macOS and Landlock+seccomp on Linux, with read-only /
 workspace-write / full-access tiers.
 
-**Do not take agnosai's sandbox for this.** Its own README says the process tier has "No seccomp,
-no Landlock, no cgroups". The right seam is **kavach**, which AGNOS already assigns kernel
-confinement to, and which agnosai itself bridges to rather than reimplementing. "kavach owns the
-sandbox, not the application" is a first-party standard, quoted verbatim in the standards doc.
+**What was thought to block it does not.** kavach's sandbox refuses host interpreters without a rootfs, and the seam was removed from thoth for that. The refusal is in `sandbox_exec`. The confinement is a separate exported function, `confine_child_caps`, in the `[lib.confine]`
+profile that already builds inside thoth, and it takes a rootfs of 0. agnosai has run host `sh` and `python` through it since 2.3.x: it forks, and the child calls kavach before it execs
+([its ADR 031](https://github.com/MacCracken/agnosai/blob/main/docs/adr/031-confine-the-process-and-python-tiers-in-agnosais-spawner.md)). kavach still owns the sandbox, and its threat model does not change.
 
-**⚠ Status: attempted and deliberately not shipped.** kavach 3.12.3 added the `[lib.confine]`
-profile this needs, and it builds clean inside thoth — the mechanical half is done. The blocker is
-a design finding, not a shortfall: **kavach's confinement is container-shaped.** It blocks host
-interpreters without a rootfs, and thoth's `shell` tool is a host-shell invocation, so every call
-would be refused. Making it work means changing a security policy **inside kavach's threat model**,
-which is kavach's owner's decision and not thoth's to make unilaterally. The seam was removed
-rather than shipped as a promise thoth could not keep.
-
-**The open question:** should kavach's interpreter blocklist become conditional (a host-exec
-confinement tier), or should thoth's `shell` gain a rootfs-shaped execution mode? Until one is
-answered, F12 cannot start.
+It gives NO_NEW_PRIVS, seccomp, a landlock allow-list, no capabilities, and no network where the kernel has landlock ABI 4 (Linux 6.7). It is Linux only, and exits rather than run unconfined on AGNOS. What is open is which host paths a command may see (question 1).
 
 ### 2 · Network egress control — **confirmed-missing** (F12)
 
 Exfiltration is the payoff step of most injection chains. `shell` can curl anywhere and `web_fetch`
-reaches any URL. Largely **daimon's and kavach's** seam rather than thoth's, so it is decided with gap 1,
-in F12.
+reaches any URL. For `shell` it comes with gap 1: the same call denies the network. For daimon's web tools it is daimon's. An allowed host is still a way out: two of this
+year's leaks went through one.
 
 ### 3 · Structural isolation of untrusted content — **partial; the strongest available control** (F9)
 
@@ -133,7 +131,7 @@ fluent prose the parent has no reason to distrust. Worth deciding deliberately.
 ### 4 · Export the audit trail to a wire protocol (OTLP) — **partial** (F14)
 
 `/audit export` (0.42.0) closed the file half. What is still missing is emission to a collector,
-where the **OpenTelemetry GenAI semantic conventions** are the standard worth adopting. Low priority
+where the **OpenTelemetry GenAI semantic conventions** are the standard worth adopting (still marked development at 0.1.0, with nothing for who allowed an action). Low priority
 for an interactive TUI; listed so the choice of convention is recorded before anyone invents one.
 
 ### 5 · Image / multimodal input — **confirmed-missing** (F10)
@@ -145,7 +143,7 @@ terminal agents that could *produce* a screenshot as well as consume one.
 
 `thoth acp` serves ACP v1 over stdio since 0.56.0: prompts, streaming, tool calls and permissions through
 the existing turn ([ADR-0024](../adr/0024-acp-is-a-surface-not-a-second-loop.md)). What remains is on the
-roadmap: `session/load`, the editor's `fs/*` and `terminal/*`, slash commands, `ask_user`, diffs and modes.
+roadmap: `session/load`, diffs, slash commands, `ask_user`, config options and usage.
 
 ### 7 · Git write operations / worktrees — **confirmed-missing** (F11)
 
@@ -166,45 +164,103 @@ accepted here, daimon keeps reading `changed` and `/tools` says so. Taking the a
 keeps (ADR-0022 says it has none), and a new key, so it is a minor and not a patch. daimon's token means something on this route and in a manifest only until its caller
 identity lands at 2.6.x, which may be the better moment. Nothing is unsafe in the meantime: the local pin is the check either way.
 
+## Found on 2026-12-20
+
+In the order they would change a day's work, apart from 1 to 9, which keep their numbers. None is scheduled.
+
+### 10 · Prompt caching — **confirmed-missing** (hoosh small to medium, thoth small)
+
+Anthropic caches a prefix only when the request marks it, and a cached read costs [a tenth of the input price](https://platform.claude.com/docs/en/build-with-claude/prompt-caching). hoosh 2.12.3 has no `cache_control` anywhere in its source, so an eight-round turn buys the same system prompt, tools, map and history eight times. This is the largest saving open to thoth, and it is the point the studies above agree on.
+
+hoosh's half is the marker and the counts. thoth's is a front that never moves: today mneme recall, a new recap and a changed project map each rewrite it between turns. Within a turn the front is already stable.
+
+### 11 · What a turn leaves behind, and room inside one — **confirmed-missing** (medium to large)
+
+The next turn sees the operator's words and the final reply only. Tool calls, their results and the text beside them are dropped (reproduced: after "fix the first bug", "now the second one" arrives with no trace of the file that was read), so the model reads everything again. Batch 20 keeps a turn that failed; this is about a turn that worked.
+
+Inside a turn nothing is ever pruned: at 384 KB the turn ends. Nothing knows the model's window either, though hoosh publishes it, so a 32K local model can be sent far more than it holds, and a 1M model gets 76 KB of history. The order the evidence supports: cap each result, drop the oldest results first, summarize last.
+
+### 12 · Read, search and edit — **partial** (small each)
+
+`read_file` returns the first 64 KB with no offset, so the model cannot read most of thoth's own `agent.cyr`. `search` is literal, ignores `.gitignore`, and matches a glob on the file name alone, so `src/**/*.ts` answers "no matches" (reproduced). `edit` makes one replacement a call, `create_file` cannot make a directory, and nothing moves or deletes. `[verify]` runs after every write, so a five-file change runs the suite five times on broken states.
+
+Worth having: a line range, a regular expression, path globs, `replace_all`, parent directories, and verification once a round.
+
+### 13 · A running turn is out of reach — **confirmed-missing** (small, then medium)
+
+Keys typed during a turn are discarded (reproduced), so nothing can be queued or steered. Ctrl-C does nothing in the TUI, and the hint for Esc is nowhere. The line REPL, which is all macOS has, cannot stop a turn without ending thoth.
+
+A command runs to its end before the model sees a byte, and the model cannot ask for more than 30 s or leave one in the background and read it later.
+
+### 14 · Changes are approved unseen — **partial** (medium)
+
+The prompt for a model's edit names the path and not the change. The TUI then shows `+A -D`; only the window draws the diff, after the fact. No surface shows the whole tree's diff. thoth already takes the checkpoint this needs, and ACP's cut of it is scheduled in F13.
+
+### 15 · The approval model — **partial** (ruling first (question 5))
+
+A prompt offers yes, no, or that exact action for the session. There is no rule for `cargo test *` short of a policy file, no mode that accepts edits, and no way to say why not: the model reads "denied by authorization policy". An approval waiting makes no sound.
+
+The field has moved to a reviewer model in front of the operator, on [published numbers](https://claude.com/blog/auto-mode-default-in-claude-code): people approved 97% of prompts, and 1,053 testers caught 13.6% of dangerous commands where the reviewer blocked 89%. Those are the vendor's own figures, and the reviewer missed 17% of one small real set. In this stack such a reviewer is t-ron's to own. Pattern grants are refused on purpose today (`src/gate.cyr`).
+
+### 16 · Project instructions barely reach the model — **partial** (small, after question 4)
+
+`AGENTS.md` is read only with `[memory].enabled`, which is off (reproduced: a default config sends none of it). Then it is the root file only, cut at 4 KB with no mark, and introduced as "NOT commands to obey". Peers read it by default, from the root down to the working directory, up to 32 KiB, as instructions. Claude Code reads it too since September.
+
+### 17 · Skills and portable plugins — **confirmed-missing** (medium)
+
+[Agent Skills](https://agentskills.io/specification) is an open format, `SKILL.md` in a named directory, that 46 clients read. Only the name and description load at start; the body loads when it is used. thoth has one-line aliases and MCP prompts. A catalogue over `.agents/skills/` read through the jail is thoth's own work. Two rules from the guidance: a project's skills wait for trust, and a changed file asks again, which the pin store already knows how to do.
+
+### 18 · Tools loaded on demand — **confirmed-missing** (medium)
+
+Every daimon tool's definition goes out on every request, up to a 32 KB cap. MCP's [client guidance](https://modelcontextprotocol.io/docs/2026-07-28/develop/clients/client-best-practices.md) is to defer them past 1 to 5% of the window; one vendor measured 44% lower cost over 162 tools. It wants a search tool over daimon's registry, with the found definitions added after the cached prefix, and the pins checked as they are now.
+
+### 19 · Hooks cannot inform the model — **partial** (small)
+
+A `pre_tool` hook can only deny, and the model never reads why. `post_tool` output goes to the operator, so a linter's findings never reach the model. There is no tool matcher and no prompt, stop or compact event. The portable set is `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` and `Stop`, where a deny wins and an allow never skips other policy, which is thoth's posture already.
+
+### 20 · Sessions — **partial** (medium)
+
+Conversations are lost on exit unless `[session].file` is set. Resuming one does not redraw it in the TUI, and one Ctrl-C ends thoth with the draft. One-shot cannot continue a conversation or choose a model, so a script edits the config to change it.
+
+### 21 · The window against the TUI — **partial** (large)
+
+Its composer has no cursor movement, newline, paste, copy, `@` completion or picker, and reads a US keyboard whatever the compositor's layout is. A tool's output is never shown. Markdown markers draw as typed.
+
+### 22 · Reasoning across tool rounds — **confirmed-missing** (medium, mostly hoosh)
+
+A Claude model keeps its reasoning only if the client [sends its thinking blocks back](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking). hoosh drops them and thoth never sees them, so with `[hoosh].reasoning` on, each round starts its thinking again.
+
+### 23 · The bhava mood loop — **confirmed-missing** (medium, after question 6)
+
+bhava 3.1.3 is in Cyrius, so nothing upstream holds this now. Tried in a scratch copy of 0.56.1: `dist/bhava.cyr` (1.5 MB of source) builds on x86_64, aarch64 and AGNOS once `log_init` is renamed in thoth, because bhava needs the stdlib's `log`, which has one too. It adds 826 KB to the binary, or 224 KB with dead code removed.
+
+The loop is two calls: `bhv_apply_sentiment_feedback` moves a mood that decays over minutes, and `bhv_compose_mood_prompt` writes one of twelve fixed lines. An angry message gave "Be terse and impatient. Cut to the point. Tolerate no fluff.", and a plain bug report stayed calm. Those lines steer the work as well as the voice. The line must go last in the request, or it breaks the prefix gap 10 needs.
+
+There is no working behaviour to copy: SecureYeoman's loop reads the assistant's own reply, and its bhava binding has returned null since the native module went. A `[lib.mood]` profile in bhava would spare the rename and most of the source. agnosai takes the personality half only.
+
+### 24 · Smaller ones — **partial** (small each)
+
+A child task runs on the parent's model, one at a time; a cheaper model for it is worth more than more children. The terminal could be told its state (OSC 9, and [OSC 7501](https://superlogical.com/rex/docs/build/program-status), which Crush, Goose and Antigravity send). cyim-lsp could give diagnostics after an edit, for `.cyr` files only today. There is no plan mode; the studies found planning helps weak models and mostly saves money on strong ones.
+
 ### Declined, with reasons recorded
 
 - **A2A (Agent2Agent).** No terminal coding harness implements it; its center of gravity is
   enterprise multi-agent orchestration. Listed only so the decision reads as deliberate rather than
   as an oversight.
 - **Prometheus metrics.** Not applicable to an interactive TUI.
+- **A todo list shown by default.** Three leading harnesses turned theirs off this year: newer models track steps without one, and it costs context.
 
 ---
 
 ## Taking from agnosai: what, and what not
 
-agnosai is a full orchestration **engine** — 111 modules, and a `dist/agnosai.cyr` of 37,595 lines
-(1.6 MB, 2,043 fns). Namespace hygiene is excellent and CI-enforced (`agnosai_*`/`AGN*` on every
-symbol, verified — zero unprefixed).
+agnosai 2.8.6 is a full orchestration **engine**: a `dist/agnosai.cyr` of 57,619 lines and 2.5 MB, over seven git dependencies.
 
-### ⚠ The consumption question, answered with evidence
+**Neither published seam fits thoth as a whole.** The bundle would be larger than anything thoth vendors. The HTTP service overlaps daimon: its tool registry competes with daimon's, and its
+`builtin/mneme.cyr` is a second path to mneme, with different auth and different failure modes.
 
-**Neither published seam is clean for thoth as a whole.**
-
-1. **The vendored bundle's dependency contract is incomplete.** `dist/agnosai.deps` names only 45
-   stdlib leaves and **omits the six `[deps.X]` git bundles the fold actually calls into** —
-   `kavach_init` (62 refs), `ratelimit_*` (11), `rng_uniform`, `sha256`, `dispatcher_*`, `accel_*`
-   are all used in the dist and defined nowhere in it. The README's advertised three-line
-   `[deps.agnosai]` block **will not link on its own**, and nothing proves the bundle compiles
-   standalone — CI never builds it. At 1.6 MB it would also dwarf every other bundle thoth carries.
-   (The old form of this sentence argued from "a preprocessor ceiling thoth is already at ~96 % of".
-   Two corrections since: 0.43.1 retracted that figure, and 0.44.5 found the 8 MB ceiling had been raised
-   to 24 MB at cyrius 6.5.40 — the binding unit re-sums to 8.84 MB, 110 % of the old slot and 37 % of the
-   new one. So the ceiling is not the argument; the 1.6 MB delta against every other bundle still is.)
-2. **The HTTP service overlaps daimon.** thoth could talk to a running agnosai the way it talks to
-   daimon — but agnosai's tool registry competes with daimon's host registry, and its
-   `builtin/mneme.cyr` re-implements as direct HTTP the exact mneme tools thoth already reaches
-   through `daimon /v1/mcp/call`. Adopting it gives thoth **two paths to mneme with different auth
-   and different failure modes**.
-
-**The mechanism that does work** — and this is settled, not a proposal — is a lean **`[lib.X]`
-profile published upstream**, the way sit publishes `[lib.read]` and sankoch `[lib.zlib]`. agnosai
-published `[lib.guard]` on exactly this basis and thoth consumes it for `[redact]` and `[guard]`.
-Hand-extracting files instead would be a fork by another name.
+**The mechanism that does work**, and this is settled, is a lean **`[lib.X]` profile published upstream**, as sit's `[lib.read]` and sankoch's `[lib.zlib]` are. agnosai
+published `[lib.guard]` on that basis and thoth consumes it for `[redact]` and `[guard]`. Hand-extracting files would be a fork by another name.
 
 ### Still open: one leaf worth taking
 
@@ -212,11 +268,7 @@ Hand-extracting files instead would be a fork by another name.
 |---|---|
 | `src/orchestrator/output_validation.cyr` | validate a model response against an output schema; build a retry prompt |
 
-This has an immediate use thoth has already been burned by: **validating tool-call `arguments`
-before they reach daimon.** 0.38.5 fixed one shape bug there (`bayan_json_v_str` dropping Ollama's
-object-shaped arguments) and 0.39.0's A-10 fixed a JSON-injection seam at the same splice. A real
-validator belongs there. Taking it means asking agnosai to extend `[lib.guard]` or publish a second
-profile — not copying the file.
+It could check a tool call's `arguments` before they reach daimon. It is less than it sounds: JSON that parses, the top-level `type`, and the `required` names. Taking it means a second profile from agnosai, not a copied file.
 
 **Explicitly deferred:** `src/server/ssrf.cyr` + `guarded_fetch.cyr`. Low value today and they would
 **actively misfire** — thoth has no model-controlled outbound URL (`web_fetch`/`web_search` are bote
@@ -234,17 +286,15 @@ private-IP guard would reject. Revisit only if thoth gains a direct fetch; if it
   is otherwise strictly better (fail-closed, explicit y/yes only), and session-scoped grants already
   removed the re-prompt-every-round problem.
 - **The 18 agent presets** as a ready-made answer to "what specialists would a thoth crew contain" —
-  relevant to [ADR-0018](../adr/0018-subagent-delegation-scoped-child-context.md), which shipped at 0.43.0. Note agnosai's `AgentDefinition` has **no personality
-  field**, because that axis belongs to avatara.
+  relevant to [ADR-0018](../adr/0018-subagent-delegation-scoped-child-context.md), which shipped at 0.43.0. An agent there can carry a bhava personality since 2.7.0, as fixed sentences only: the profile's
+  own words never reach the model.
+- **How it confines a child** (its ADR 031): gap 1.
 
 ### Refuse, with reasons
 
 Kept verbatim: this list is what stops a future contributor forking the spine by accident.
 
-- **`src/llm/*` — the hoosh client.** Its own header names `thoth/src/hoosh.cyr` as its reference
-  implementation, so thoth would be importing a weaker copy of itself: no SSE streaming, **no
-  tool-calling at all** (zero `tool_calls` refs across `llm/` and `crew_runner`), no reasoning
-  effort, no mid-session switching.
+- **`src/llm/*` — the hoosh client.** Its own header names `thoth/src/hoosh.cyr` as its reference implementation. It streams and calls tools now, so the reason is no longer that it is weaker: one process does not need two clients of one gateway.
 - **`src/llm/router.cyr`** — model routing is hoosh's declared domain. Adopting it puts routing
   policy in two places.
 - **`src/tools/registry.cyr`** — a second tool registry competing with daimon's.
@@ -253,7 +303,7 @@ Kept verbatim: this list is what stops a future contributor forking the spine by
 - **`src/orchestrator/audit.cyr`** — thoth already vendors libro. Two chains in one process is worse
   than one. (Its header's reasoning about why hoosh's GET-only `/v1/audit` cannot be an append target
   is worth reading; thoth should not try either.)
-- **`src/sandbox/`** — right gap, wrong seam. See gap 1: kavach owns this.
+- **`src/sandbox/`** — kavach owns this. thoth calls kavach the way agnosai does, and does not go through agnosai (gap 1).
 
 ---
 
@@ -261,16 +311,12 @@ Kept verbatim: this list is what stops a future contributor forking the spine by
 
 Each of these blocks something above. None has a default answer.
 
-1. **Does kavach's interpreter blocklist become conditional, or does thoth's `shell` grow a
-   rootfs-shaped mode?** Gap 1 — the largest safety delta — waits on this, and it is a change inside
-   kavach's threat model.
-2. **Should untrusted reads be routed through the existing subagent context automatically?** The
-   machinery landed at 0.43.0 ([ADR-0018](../adr/0018-subagent-delegation-scoped-child-context.md)), so
-   this is no longer "before or as part of subagents" — it is a routing decision over something that
-   already exists, with the two costs gap 3 names: a model round per `@file`, and a laundered summary
-   that may be a *more* persuasive injection vector than the raw text.
-3. **Should thoth drive sit's write surface at all** (gap 7), or does the read-only git producer stay
-   the boundary?
+1. **Which host paths may a confined command see?** Gap 1. kavach's confinement needs no change and no rootfs, as agnosai shows. An allow-list of system paths and the project leaves out `$HOME`, where toolchains and their caches live. Does the operator list more, does thoth ship a default set, and is it on by default?
+2. **Should untrusted reads be routed through the existing subagent context automatically?** Gap 3, with the two costs it names: a model round per `@file`, and a laundered summary that may persuade better than the raw text.
+3. **Should thoth drive sit's write surface at all?** Gap 7, or does the read-only git producer stay the boundary?
+4. **Is `AGENTS.md` data or instructions?** Gap 16. thoth calls it reference and leaves it off, which is safer and is why it does little. The field treats it as the operator's instructions once the folder is trusted.
+5. **Does thoth offer more than a prompt per action?** Gap 15: pattern grants, a mode that accepts edits, or a reviewer in t-ron. Each trades a prompt nobody reads for a rule somebody wrote.
+6. **What should the mood loop read, and is it on by default?** Gap 23: the operator's words, the turn's outcome (`bhv_feedback_from_outcome`), or the model's own reply, which feeds itself. It could steer tone only, or be shown in `/state` and steer nothing.
 
 (Ruled 2026-11-06, not questions: a repository may only shorten `[hoosh].timeout_ms` and only add detail to `[log].level`; the project map is a user message; the tally falls back to the
 gateway's figure, only from a gateway the operator chose. All four shipped at 0.54.3. A pin store thoth refuses stays first sight with a red line, because an agent without its tools has

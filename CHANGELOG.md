@@ -4,6 +4,34 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.56.1] - 2026-12-20
+
+**A dependency refresh, and a review of thoth against the field.** agnosai-guard, avatara and sit move to their newest tags. The review reproduced its worst findings on this binary, and they are repair batches 20 to 22 on the roadmap: **nothing it found is fixed here.**
+
+**What changes for you:** nothing you should notice. The injection scan is about five times faster, and `/git` keeps less memory.
+
+### Changed
+
+- **agnosai-guard 2.3.7 → 2.8.6.** The injection scanner makes one pass where it made 31. The redactor's code did not change, so its 2 KiB window stays. The bundle needs the stdlib's `unicode/casefold`, which `unicode` already brings.
+- **sit-read 1.13.3 → 1.13.4.** patra starts once a process, not once per open. Its security fixes are in `sit serve`, which thoth does not carry. sankoch stays at 2.8.9, the version sit 1.13.4 is built on.
+- **avatara 2.16.1 → 2.17.0.** One new function, `profile_eq`, which thoth does not call.
+- **Roadmap:** repair batches 20 to 23, the waiting table re-read (eight rows closed upstream, five of them AGNOS's at 1.57.18), and F8's, F12's and F13's gates corrected. F12 needs no change in kavach.
+- **Gap review,** both twins: where the field is, gaps 10 to 24, six questions, and the claims about agnosai and model switching that had gone stale.
+
+### Not changed
+
+- **bhava is not vendored.** Nothing in thoth used it, and a bundle joins with the seam that needs it. 3.1.3 was tried in a scratch copy: it builds on x86_64, aarch64 and AGNOS once a `log_init` clash is renamed, and adds 826 KB. That is gap 23.
+
+### Verified
+
+- 971 (gui) + 2705 (core) + 1967 (agent) + 1074 (tui) + 190 (render) = 6,907 assertions, 0 failures, on Linux with stdin closed and held open, under `qemu-aarch64` and on a Raspberry Pi. macOS passes natively (6,848).
+- **The guard, old against new:** 120,269 fuzzed inputs, the same verdict and the same redaction on every one. The scan over 16 MB took 0.31 s, from 1.50 s.
+- Warning sets match 0.56.0's on all four lanes, but for the static-data size (265 KB to 294 KB: the scan's tables).
+- `acp-drive.py` passes on Linux with a real daimon and on macOS, and `hostile-wire.py` flags nothing on either. ACP's published schema was not fetched, so frames were held to the driver's own checks.
+- The TUI in a pty and the window on a headless compositor, driven live: an injection is marked, a key is redacted.
+- **On AGNOS** (1.57.20): ring 3, `--turn` (hoosh 2.12.3, daimon 2.5.6), `--hostile` (204 runs, 0 flagged) and `--tui` (61 steps) pass.
+- **Not run:** a real provider, and iron.
+
 ## [0.56.0] - 2026-11-08
 
 **F13, first cut: `thoth acp`.** An editor can now drive thoth over the Agent Client Protocol (v1), on stdin and stdout. It is a surface over the existing turn, not a second loop, so the t-ron gate, the tool pins, the budget and the stop reasons are the ones the TUI has ([ADR-0024](docs/adr/0024-acp-is-a-surface-not-a-second-loop.md), [guide](docs/guides/acp.md)). The arc's turn came early: F8's gate is still shut, and F9, F11 and F12 wait on rulings, so under the roadmap's rule the next open arc took the number. Dependencies are at their latest tags.

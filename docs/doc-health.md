@@ -6,6 +6,8 @@ type: state
 
 # Documentation Health — thoth
 
+> **A dependency refresh and a field review (0.56.1)** (2026-12-20): the roadmap (repair batches 20 to 23, the waiting table and the degradations re-read, F8's, F12's, F13's and F14's gates), `gap-review.md` and its HTML twin (the field, gaps 10 to 24, six questions, stale agnosai and model-switching claims, a stray sentence above the twin's head), `verification-pass.md` (the AGNOS lanes under a newer default toolchain), `state.md`, CHANGELOG, and the README and CONTRIBUTING stamps. The drift the review found in the config example, `--help`, README and `getting-started.md` is listed in batch 22 and not fixed.
+>
 > **F13's first cut (0.56.0)** (2026-11-08): new `adr/0024` and `guides/acp.md`; the roadmap's arcs renumbered with F13 at 0.56.x, its waiting table re-read against hoosh 2.10.3 and puka 0.7.3, and gate 2's stale number fixed; `gap-review.md` and its HTML twin (gap 6); `verification-pass.md` (V-10); `getting-started.md` (`src/acp.cyr`); `architecture/006` (puka); README; CONTRIBUTING's status; `state.md`; CHANGELOG.
 >
 > **Repair batch 19 (0.55.3)** (2026-11-06): the roadmap's waiting table, its `/git` degradation and F8's versions, `architecture/005` on sit's root, `verification-pass.md`'s hostile lane, `state.md`, and the README and CONTRIBUTING stamps.

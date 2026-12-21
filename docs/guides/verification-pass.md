@@ -238,6 +238,16 @@ never replaced:
 
 The same copy shape runs any other `--agnos` binary, through `agnos/scripts/smoke/basestack-run-smoke.sh ELF EXPECT NAME`.
 
+agnos refuses to build its kernel when the default toolchain is not its pin, and every lane then ends in a SKIP. Give the run a private home at the pin, and leave `~/.cyrius/current` alone:
+
+```bash
+P=/var/tmp/cyrius-pin-6718; mkdir -p $P; ln -sfn ~/.cyrius/versions/6.7.18/bin $P/bin; ln -sfn ~/.cyrius/versions $P/versions; echo 6.7.18 > $P/current
+```
+
+```bash
+CYRIUS_HOME=/var/tmp/cyrius-pin-6718 PATH=/var/tmp/cyrius-pin-6718/bin:$PATH ./scripts/agnos-run.sh --private
+```
+
 Rung 2 runs beside it, on the same terms. `--turn` builds hoosh and daimon `--agnos` in copies under `build/agnos-spine`, builds a plain kernel in a private copy, and hands all of it to `agnos/scripts/smoke/spine-turn-smoke.sh`:
 
 ```bash
