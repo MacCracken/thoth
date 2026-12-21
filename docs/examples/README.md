@@ -81,8 +81,9 @@ thoth --json 'summarize' | jq '{model, turns, tokens, cost}'
 source <(thoth --completion bash)                          # tab-complete thoth's flags
 ```
 
-The `--json` envelope is `{response, model, turns, tokens?, cost?, elapsed_ms}` — token/cost
-fields appear only once the gateway reports usage (omit-until-present), never faked. A turn thoth
+The `--json` envelope is `{response, model, turns, tokens?, cost?, finish_reason?, reply_cut?, elapsed_ms}`. The marked
+fields appear only when known, never faked: `finish_reason` is the gateway's word (`"length"` means the answer was cut), and
+`reply_cut` says thoth kept only part of a very long one. A turn thoth
 stopped itself prints the same object with an empty `response`, plus `stopped` (`budget`, `iterations`
 or `work_set`) and `stopped_why`, and still exits 1. Any other failure prints nothing to stdout.
 

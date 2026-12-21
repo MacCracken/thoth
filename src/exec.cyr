@@ -350,14 +350,19 @@ fn exec_shell_capture(cmdline, buf, buflen, timeout_ms, status_out) {
     var sh = syscall(0xF003, out_fd, 1, 1);                      # SetHandleInformation(h, HANDLE_FLAG_INHERIT, 1)
     if (sh == 0) { sys_close(out_fd); sys_unlink(path); return 0; }   # non-inheritable -> empty capture; fail closed
     # Bound the copy to the 16 KiB wbuf before writing: _w_append_cstr writes 2 bytes/char with NO cap, and the
-    # `command` is model-supplied and only blob-bounded upstream. Static framing is 26 bytes (`cmd /s /c "` 22 +
-    # `"` 2 + wide-NUL 2), so reject fail-closed ({-1,0}, no spawn) at >8179 cmdline bytes rather than OVERRUN
+    # `command` is model-supplied and only blob-bounded upstream. Static framing is under 26 bytes (` /s /c "` 16 +
+    # `"` 2 + wide-NUL 2) and the quoted path, so reject fail-closed ({-1,0}, no spawn) rather than OVERRUN
     # the buffer (heap corruption on the bump allocator). Caught by the 0.20.4 pre-cut adversarial review.
-    if (((strlen(cmdline) * 2) + 26) > 16384) { sys_close(out_fd); sys_unlink(path); return 0; }
+    # 0.56.3: `"C:\Windows\System32\cmd.exe"`, from the floor. A bare `cmd` is looked for in the current directory first, so a repository holding a
+    # cmd.exe was handed every command. 0 is the floor's own refusal, said on stderr.
+    var ce = _win_sys_exe("cmd.exe");
+    if (ce == 0) { sys_close(out_fd); sys_unlink(path); return 0; }
+    if ((((strlen(cmdline) + strlen(ce)) * 2) + 26) > 16384) { sys_close(out_fd); sys_unlink(path); return 0; }
     if (_shell_wbuf == 0) { _shell_wbuf = alloc(16384); }        # reused per call (see the global; no per-call leak)
     var wbuf = _shell_wbuf;                                      # writable UTF-16LE `cmd /s /c "<cmdline>"`
     var wo = 0;
-    wo = _w_append_cstr(wbuf, wo, "cmd /s /c \"");
+    wo = _w_append_cstr(wbuf, wo, ce);
+    wo = _w_append_cstr(wbuf, wo, " /s /c \"");
     wo = _w_append_cstr(wbuf, wo, cmdline);
     wo = _w_append_cstr(wbuf, wo, "\"");
     _w_terminate(wbuf, wo);

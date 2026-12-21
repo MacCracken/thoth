@@ -83,8 +83,9 @@ fn arg_after(line) {
 # /quit — and an alias to /run/write/call still passes through the SAME t-ron gate, since
 # the expansion goes back through dispatch). Recursion is bounded (cycle guard).
 var ALIAS_MAX_DEPTH = 8;     # max alias-expansion chain depth (cycle / runaway guard)
-var ALIAS_LINE_CAP = 1024;   # per-depth expanded-line buffer cap (bytes)
+var ALIAS_LINE_CAP = 16384;  # per-depth expanded-line buffer cap (bytes): 0.56.3, was 1024, which cut a pasted argument with no word
 var ALIAS_NAME_CAP = 256;    # max alias-name length + 1 (a typed name is the token after '/')
+var _alias_cut = 0;          # 1 when the last expansion did not fit: it is refused, never run short
 var _alias_name[256];        # LITERAL size — MUST equal ALIAS_NAME_CAP
 var _alias_bufs = 0;         # alloc(ALIAS_MAX_DEPTH * ALIAS_LINE_CAP), lazy: per-depth slices
 
@@ -114,6 +115,7 @@ fn alias_expand(line, depth) {
     if (v == 0) { return 0; }
     if (_alias_bufs == 0) { _alias_bufs = alloc(ALIAS_MAX_DEPTH * ALIAS_LINE_CAP); }
     var dst = _alias_bufs + depth * ALIAS_LINE_CAP;
+    _alias_cut = 0;
     var off = 0;
     var vi = 0;
     while ((load8(v + vi) != 0) && (off < (ALIAS_LINE_CAP - 1))) {
@@ -126,7 +128,9 @@ fn alias_expand(line, depth) {
         while ((load8(rem + ri) != 0) && (off < (ALIAS_LINE_CAP - 1))) {
             store8(dst + off, load8(rem + ri)); off = off + 1; ri = ri + 1;
         }
-    }
+        if (load8(rem + ri) != 0) { _alias_cut = 1; }
+    } elif (rem != 0) { _alias_cut = 1; }
+    if (load8(v + vi) != 0) { _alias_cut = 1; }
     store8(dst + off, 0);
     return dst;
 }
@@ -2067,7 +2071,7 @@ fn _cmd_run_captured(cmdline) {
     # terminal each tick and an Esc moves the generation exec compares. After the gate, never around it: the confirm
     # is a cooked read_line. OUT_RING-gated and a no-op for a front end with its own poll (the window drains its fd).
     intr_arm();
-    var n = exec_shell_capture(cmdline, _run_cap_buf, RUN_CAP_BUF, config_shell_timeout_ms(), &status);
+    var n = exec_shell_capture_tail(cmdline, _run_cap_buf, RUN_CAP_BUF, config_shell_timeout_ms(), &status);   # 0.56.3: the END: a build names its error there
     intr_disarm();
     var code = load64(&status);
     var timed = load64(&status + 8);
@@ -2081,7 +2085,7 @@ fn _cmd_run_captured(cmdline) {
         if (load8(_run_cap_buf + n - 1) != 10) { oprintln(""); }   # the ring is line-oriented; never glue the exit line on
     }
     if (exec_capture_total() > n) {
-        ui_emit(ROLE_FAINT, "  (output truncated: the first "); ofmt_int(n); ui_emit(ROLE_FAINT, " of "); ofmt_int(exec_capture_total()); ui_emit(ROLE_FAINT, " bytes)"); oprintln("");
+        ui_emit(ROLE_FAINT, "  (only the last "); ofmt_int(n); ui_emit(ROLE_FAINT, " of "); ofmt_int(exec_capture_total()); ui_emit(ROLE_FAINT, " bytes are above)"); oprintln("");
     }
     if (timed == 1) { ui_emit(ROLE_RED, "  timed out"); ui_emit(ROLE_FAINT, " — killed after "); ofmt_int(config_shell_timeout_ms()); ui_emit(ROLE_FAINT, "ms"); oprintln(""); return 0; }
     if (code == (0 - 4)) { ui_emit(ROLE_MUTED, "  interrupted"); ui_emit(ROLE_FAINT, " — stopped by the operator (the process group was killed)"); oprintln(""); return 0; }   # 0.52.0 (F7)
@@ -2346,7 +2350,7 @@ fn cmd_context() {
         ui_emit(ROLE_MUTED, " ("); ofmt_int(evicted); ui_emit(ROLE_MUTED, " oldest not sent, "); ofmt_int(n - evicted); ui_emit(ROLE_MUTED, " in the request)");
     } else { ui_emit(ROLE_MUTED, " (all sent)"); }
     oprintln("");
-    ui_label("  history : "); ofmt_int(hoosh_ctx_kib()); emit(" KiB of "); ofmt_int(hoosh_ctx_budget_kib()); emit(" KiB framed");
+    ui_label("  history : "); ofmt_int(hoosh_ctx_kib()); emit(" KiB of "); ofmt_int(hoosh_ctx_budget_kib()); emit(" KiB sent at most");
     if (budget > 0) { emit(" ("); ofmt_int((bytes * 100) / budget); emit("%)"); }
     if (bytes > budget) { ui_emit(ROLE_RED, "  OVER — oldest turns are being dropped"); }
     oprintln("");
@@ -3023,6 +3027,7 @@ fn _task_dispatch(prompt) {
     # Reported and logged by budget_block; the events consumer is told the same way the absent-seam arm
     # above tells it, so a machine consumer never reads an empty stream and a bare exit code.
     agent_stop_why_clear();                    # 0.54.4: a stop speaks for the turn it ended
+    _ag_err_reset();                           # 0.56.3: and so does an error
     if (budget_block() == 1) {
         events_error(session_turns(), 0, 0, 0, 0);   # 0.54.4: was seam_absent = 1, so a budget stop read "no model backend wired"
         return 0;
@@ -3413,6 +3418,11 @@ fn _dispatch_d(line, depth) {
             if (_alias_value_has_ctl(line) == 1) {
                 emit("  refused: alias '/"); emit_clean_line(&_alias_name);
                 oprintln("' expands to text holding a control byte. nothing was run.");
+                return 1;
+            }
+            if (_alias_cut == 1) {                                     # 0.56.3
+                emit("  refused: alias '/"); emit_clean_line(&_alias_name);
+                emit("' and its arguments come to more than "); ofmt_int(ALIAS_LINE_CAP - 1); oprintln(" bytes. nothing was run.");
                 return 1;
             }
             # 0.51.0 (F6): `/tools trust` is an authority act with no gate BECAUSE a typed slash command is the

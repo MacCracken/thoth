@@ -21,7 +21,7 @@ drift happened.
 The first survey ran three parallel researchers against current sources, then checked each candidate gap against thoth's own source before calling it missing.
 
 **The 2026-12-20 pass did it again, on 0.56.1.** Three readers took the field (Claude Code and Codex; fourteen others; the protocols, standards and attacks), two took thoth's own source, and one took the siblings. What they found wrong in thoth was then run against the
-real binary with a scripted gateway before it was written down. The worst of the defects were repaired in 0.56.2, and the rest are batch 21 on the roadmap. The gaps are 10 to 24 below. Claims about other products rest on their own pages, linked where they carry weight, and move fast.
+real binary with a scripted gateway before it was written down. The defects were repaired in 0.56.2 and 0.56.3. The gaps are 10 to 24 below. Claims about other products rest on their own pages, linked where they carry weight, and move fast.
 
 Confidence is marked throughout: **confirmed-missing** (looked, not there), **partial** (thoth
 has some of it), **conflict** (thoth or its spine already owns the domain). Where thoth is

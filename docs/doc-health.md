@@ -6,6 +6,8 @@ type: state
 
 # Documentation Health — thoth
 
+> **Repair batch 21 (0.56.3)** (2026-12-20): the config example (when the loop runs, streamed usage, alias refusals, `shell` without daimon, `max_output`), README (the thinking fold, aliases, `--events`), `getting-started.md`, the examples' `--json` envelope, `verification-pass.md` (V-11, the real providers), the roadmap (batch 21 out, the Responses API row measured), both gap-review twins, `state.md`, CHANGELOG and the stamps.
+>
 > **Repair batch 20 (0.56.2)** (2026-12-20): ADR-0014's and ADR-0021's addenda, the config example (`[shell].env`, `compact_at`, the hooks' environment, a shared `[session].file`, and the stale `/tmp` capture line), the roadmap (batch 20 and most of 21 out, the rest renumbered 21 and 22, the agnosai row out, the stall degradation), both gap-review twins, `toolchain-refresh.md` (two contracts that moved in silence, a retired module), `verification-pass.md` (V-5 and the AGNOS lanes at two pins), `getting-started.md`, README, CLAUDE.md's ledger rule, `state.md` rewritten as a one-page snapshot, CHANGELOG (with five 0.32.x and 0.33.0 headers it had lost) and the stamps.
 >
 > **A dependency refresh and a field review (0.56.1)** (2026-12-20): the roadmap (repair batches 20 to 23, the waiting table and the degradations re-read, F8's, F12's, F13's and F14's gates), `gap-review.md` and its HTML twin (the field, gaps 10 to 24, six questions, stale agnosai and model-switching claims, a stray sentence above the twin's head), `verification-pass.md` (the AGNOS lanes under a newer default toolchain), `state.md`, CHANGELOG, and the README and CONTRIBUTING stamps. The drift the review found in the config example, `--help`, README and `getting-started.md` is listed in batch 22 and not fixed.

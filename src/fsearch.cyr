@@ -82,8 +82,16 @@ fn fsearch_query_push(b) {
 fn fsearch_query_pop() {
     if (_fsearch_qlen <= 0) { return 0; }
     _fsearch_qlen = _fsearch_qlen - 1;
+    while ((_fsearch_qlen > 0) && ((load8(_fsearch_query + _fsearch_qlen) & 192) == 128)) { _fsearch_qlen = _fsearch_qlen - 1; }   # 0.56.3: a whole character
     store8(_fsearch_query + _fsearch_qlen, 0);
     return 1;
+}
+# fsearch_qcols: the columns the query takes, for the caret.
+fn fsearch_qcols() {
+    var c = 0;
+    var i = 0;
+    while (i < _fsearch_qlen) { if ((load8(_fsearch_query + i) & 192) != 128) { c = c + 1; } i = i + 1; }
+    return c;
 }
 
 # _fsearch_lc: fold an ASCII upper-case byte to lower; anything else unchanged.

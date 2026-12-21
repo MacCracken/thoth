@@ -178,11 +178,27 @@ fn _confirm_via_ask(verb, obj) {
         return _confirm_grant_yes(verb, obj);
     }
     if (streq(a, "yes, once") == 1) { return 1; }
-    if ((streq(a, "y") == 1) || (streq(a, "Y") == 1) || (streq(a, "yes") == 1)) { return 1; }
+    if (_confirm_word(a) == 1) { return 1; }
     log_begin("authz"); log_kv_str("tool", obj); log_kv_str("gate", "modal"); log_kv_str("verdict", "deny"); log_commit(SK_INFO);
     return 0;
 }
 
+# _confirm_word (0.56.3): a typed answer: 1 for y or yes, 2 for a, 0 for anything else, in any case and with spaces around it. `Yes`, `YES` and
+# "y " each denied what the operator had just allowed.
+fn _confirm_word(a) {
+    var i = 0;
+    while (load8(a + i) == 32) { i = i + 1; }
+    var n = strlen(a);
+    while ((n > i) && (load8(a + n - 1) == 32)) { n = n - 1; }
+    var c = load8(a + i) | 32;
+    if ((n - i) == 1) {
+        if (c == 121) { return 1; }
+        if (c == 97) { return 2; }
+        return 0;
+    }
+    if (((n - i) == 3) && (c == 121) && ((load8(a + i + 1) | 32) == 101) && ((load8(a + i + 2) | 32) == 115)) { return 1; }
+    return 0;
+}
 # _confirm_grant_yes: the "allow for the session" answer, shared by both confirm paths so the terminal
 # and the modal cannot drift on what a grant means (or on the degrade when the table is full).
 fn _confirm_grant_yes(verb, obj) {
@@ -454,11 +470,9 @@ fn confirm(verb, obj) {
     # 'a' = yes, AND remember this exact (verb, obj) for the rest of the session. If the grant cannot be
     # stored (table full, or either string over its cap) the answer degrades to a plain one-shot yes —
     # never to a truncated grant, which would match actions the user never approved.
-    if ((streq(&ans, "a") == 1) || (streq(&ans, "A") == 1)) { return _confirm_grant_yes(verb, obj); }
-    if (streq(&ans, "y") == 1) { return 1; }
-    if (streq(&ans, "Y") == 1) { return 1; }
-    if (streq(&ans, "yes") == 1) { return 1; }
-    return 0;
+    var word = _confirm_word(&ans);
+    if (word == 2) { return _confirm_grant_yes(verb, obj); }
+    return word;
 }
 
 # gate_init: bind the t-ron seam if thoth.cyml names a loadable policy. Call

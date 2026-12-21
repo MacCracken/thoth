@@ -4,7 +4,7 @@
 
 ## Version
 
-**0.56.2**, 2026-12-20. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored.
+**0.56.3**, 2026-12-20. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored.
 
 ## Platforms
 
@@ -14,16 +14,17 @@
 | aarch64 Linux | everything | 2026-12-20: suites on a Raspberry Pi, window under qemu |
 | macOS arm64 | the line tier; no TUI, no window | 2026-12-20 |
 | AGNOS x86_64 | the line tier and the TUI, under QEMU; not yet on iron | 2026-12-20 |
-| Windows | nothing yet: it does not link | 2026-12-20 |
+| Windows | nothing yet: it does not link. With nine names stubbed, a command runs | 2026-12-20 |
 
-The suites hold 7,068 assertions. How each platform is checked is in the [verification pass](../guides/verification-pass.md).
+The suites hold 7,182 assertions. How each platform is checked is in the [verification pass](../guides/verification-pass.md).
 
 ## Toolchain and dependencies
 
 - **cyrius 6.7.24.** Of its compiler tables, `string_data` is the tightest, at 45 %.
 - **Vendored:** agnosai-guard 2.8.7 · anuenue 1.5.2 · avatara 2.17.0 · bote-core 3.8.15 · darshana 1.7.0 · kashi 1.3.0 · libro 2.11.3 ·
   sankoch-zlib 2.10.2 · sit-read 1.13.5 · t-ron 2.2.5 · vyakarana 2.10.0. Each is its newest tag.
-- **Servers, at least:** hoosh 2.5.2 (2.6.1 for tools on local models, 2.8.1 for the live catalog, usage and output ceilings) · daimon 1.4.0
+- **Servers, at least:** hoosh 2.5.2 (2.6.1 for tools on local models, 2.8.1 for the live catalog, usage and output ceilings, 2.12.5 for OpenAI's models
+  from GPT-5.2 up) · daimon 1.4.0
   (2.1.0 for resources and prompts) · mneme 1.1.1.
 
 ## Known gaps
@@ -34,8 +35,9 @@ The [roadmap](roadmap.md) has the detail.
 - **Windows** stops on nine names in the vendored t-ron and sit, none reached by thoth.
 - **macOS** has no termios peer for the TUI, and the window is Wayland only.
 - **Waiting on others:** [the table](roadmap.md#waiting-on-upstream-or-the-floor-repairs-owned-elsewhere--re-vendor-as-their-own-patch).
+- **OpenAI:** no tools on gpt-6-astra and the 6.1-sol to 6.3-astra models, and no reasoning beside tools from GPT-5.4 up, until hoosh has the Responses API.
 - **Before v1.0:** an external security sign-off, and SemVer or CalVer.
 
 ## In progress
 
-Repair batches: 20 is this version, 21 and 22 are next ([the list](roadmap.md#repair-batches)).
+Repair batch 21 is this version, and 22, what AGNOS closed, is next ([the list](roadmap.md#repair-batches)).

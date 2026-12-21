@@ -80,6 +80,8 @@ fn _gpresent_drain_keys(win) {
             var ctrl = 0;
             if ((mods & 4) != 0) { ctrl = 1; }               # MOD_CTRL -> the pane-toggle chords (0.32.x)
             var a = gkey(code, shift, ctrl);                 # focus-aware dispatch (composer / tree nav / pane toggles)
+            if (a == 1) { a = gesc_press(clock_now_ms()); }  # 0.56.3: the second Esc closes, the first asks
+            else { gesc_reset(); }
             if (a != 0) { return a; }                        # 0.53.3 (G-10): Enter ends the batch: what follows it waits for the next line, not this one
         }
     }
@@ -300,11 +302,14 @@ fn _gpresent_submit(win) {
         # red "is hoosh reachable?" one.
         gturn_settle();                       # 0.52.8 (audit A1): stopped, ended short by the provider, or failed
 
+        gesc_turn_ended(clock_now_ms());
         gturn_end();                          # drop the provisional bubble; the feed now shows history (+ any notice)
         _gui_git_due = 1;                     # 0.50.1: the turn may have changed the worktree (an agentic edit / shell) — the strip's git field + the tree's badges, as the TUI re-probes after every line; 0.53.3 (M-3): after the frame, not before it; until now only a slash command did
         return 1;
     }
-    return gpresent_run_command(gcomp_cstr());
+    var keep = gpresent_run_command(gcomp_cstr());
+    gesc_turn_ended(clock_now_ms());                                  # 0.56.3: Esc stops a command too
+    return keep;
 }
 
 # gpresent_run_command (0.46.0): dispatch a slash line under capture and seal its output as a card. Split out so
@@ -427,6 +432,7 @@ fn gui_run() {
                 }
             } else {                                          # timeout -> advance the throb phase
                 geye_phase_advance();
+                if ((_gesc_at != 0) && (gesc_asked(clock_now_ms()) == 0)) { gesc_reset(); _gui_dirty = 1; }   # 0.56.3: the question lapsed
                 _gui_pending = 1;
             }
             if (hoosh_health_land() == 1) { _gpresent_greet(); _gui_dirty = 1; _gui_pending = 1; }   # 0.54.0: the probe's answer

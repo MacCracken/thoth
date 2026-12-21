@@ -146,11 +146,48 @@ fn daimon_extract_text(body, body_len) {
     if (v == 0) { return 0; }
     var content = bayan_json_v_obj_get_by_cstr(v, "content");
     if (content == 0) { return 0; }
-    var first = bayan_json_v_arr_get(content, 0);
-    if (first == 0) { return 0; }
-    var text = bayan_json_v_obj_get_by_cstr(first, "text");
-    if (text == 0) { return 0; }
-    return bayan_json_v_str(text);
+    # 0.56.3: every block, a line apart. Only the first was read, so a tool that answers "3 matches" and then the matches had answered "3 matches".
+    var n = bayan_json_v_arr_len(content);
+    if (n == 0) {
+        var sc = bayan_json_v_obj_get_by_cstr(v, "structuredContent");
+        if (sc == 0) { return 0; }
+        return bayan_json_v_build(sc);
+    }
+    if (n == 1) {
+        var only = bayan_json_v_obj_get_by_cstr(bayan_json_v_arr_get(content, 0), "text");
+        if (only != 0) { return bayan_json_v_str(only); }
+    }
+    var sb = str_builder_new();
+    if (sb == 0) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (i > 0) { str_builder_add_cstr(sb, "\n"); }
+        _daimon_block_add(sb, bayan_json_v_arr_get(content, i));
+        i = i + 1;
+    }
+    return str_builder_build(sb);
+}
+# _daimon_block_add: one content block as text. What is not text is named, so the model knows there was more than it was given.
+fn _daimon_block_add(sb, b) {
+    if (_daimon_str_add(sb, b, "text") == 1) { return 0; }
+    var r = bayan_json_v_obj_get_by_cstr(b, "resource");
+    if (r != 0) { if (_daimon_str_add(sb, r, "text") == 1) { return 0; } } else { r = b; }
+    str_builder_add_cstr(sb, "[");
+    if (_daimon_str_add(sb, b, "type") == 0) { str_builder_add_cstr(sb, "content"); }
+    str_builder_add_cstr(sb, " ");
+    if (_daimon_str_add(sb, r, "uri") == 0) { _daimon_str_add(sb, r, "mimeType"); }
+    str_builder_add_cstr(sb, ": not shown, thoth passes on text only]");
+    return 0;
+}
+# _daimon_str_add: append the string field `key` of `o`. 1 when it has one.
+fn _daimon_str_add(sb, o, key) {
+    if (o == 0) { return 0; }
+    var f = bayan_json_v_obj_get_by_cstr(o, key);
+    if (f == 0) { return 0; }
+    var s = bayan_json_v_str(f);
+    if (s == 0) { return 0; }
+    str_builder_add(sb, s);
+    return 1;
 }
 
 # daimon_extract_is_error: the isError flag of a tool-result body. Returns 1

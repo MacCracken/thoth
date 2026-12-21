@@ -536,11 +536,16 @@ fn _hoosh_history_start(cap) {
 }
 
 # --- context-budget meter (0.19.0) ----------------------------------------
-# hoosh keeps only the NEWEST tail of the conversation whose framed content bytes fit HOOSH_REQ_CAP/8
-# (~32 KiB); older turns are silently EVICTED from each request (_hoosh_history_start). These PURE accessors
+# hoosh keeps only the NEWEST tail of the conversation whose framed content bytes fit hoosh_ctx_cap()/8
+# (76 KiB in the agentic loop, 32 KiB on the plain path); older turns are silently EVICTED from each request (_hoosh_history_start). These PURE accessors
 # surface that so /state + the status bar can show context pressure before it bites — no new producer, just
 # thoth-owned data it already computes each turn.
-fn hoosh_ctx_budget() { return HOOSH_REQ_CAP / 8; }        # the eviction boundary in framed bytes
+# hoosh_ctx_cap (0.56.3): the room the NEXT turn's path frames its history in. The meter read the plain path's for every turn, so with tools on, the
+# default, it turned red and /context said turns were dropped at 32 KiB when all of them were still being sent.
+fn hoosh_ctx_cap() { if (config_hoosh_tools() == 0) { return HOOSH_REQ_CAP; } return agent_hist_cap(); }
+var AGENT_HIST_CAP = 622592;    # AGENT_REQ_CAP less a full turn of tool work and the tool list (src/agent.cyr): the loop's room for history
+fn agent_hist_cap() { return AGENT_HIST_CAP; }
+fn hoosh_ctx_budget() { return hoosh_ctx_cap() / 8; }      # the eviction boundary in framed bytes
 
 # hoosh_ctx_bytes: total FRAMED history bytes — sum of content length + per-message framing over ALL
 # messages. Uses `strlen(content) + 16` to MATCH _hoosh_history_start EXACTLY (line-for-line), so the meter
@@ -558,7 +563,7 @@ fn hoosh_ctx_bytes() {
 
 # hoosh_ctx_evicted: how many OLDEST turns are currently dropped from a request (0 = the whole history
 # fits). == _hoosh_history_start (messages [0, start) are excluded from the request tail).
-fn hoosh_ctx_evicted() { return _hoosh_history_start(HOOSH_REQ_CAP); }
+fn hoosh_ctx_evicted() { return _hoosh_history_start(hoosh_ctx_cap()); }
 
 # hoosh_ctx_kib / hoosh_ctx_budget_kib (0.28.0): the used/budget context sizes rounded to KiB — the ONE
 # formula that the status bar + /state + the surface view-model previously each re-implemented inline. Now
@@ -1035,6 +1040,89 @@ fn hoosh_extract_delta(body, body_len) {
     var content = bayan_json_v_obj_get_by_cstr(delta, "content");
     if (content == 0) { return 0; }
     return _hoosh_clean_text(content);
+}
+
+# 0.44.4 — THE PROVIDER'S OWN ERROR, off the stream.
+#
+# hoosh <=2.6.4 discarded a permanent provider 4xx and sent the client a well-formed HTTP 200 SSE
+# stream carrying one `finish_reason:"stop"` frame — an error laundered into a silent success. thoth
+# 0.44.2 learned to REPORT that as a gateway fault, and printed "an upstream provider error is not
+# forwarded to this stream", which was true then.
+#
+# It is not true now: hoosh 2.6.5+ forwards the provider's status and message IN-STREAM as
+#   {"error":{"type":"upstream_error","code":429,"message":"..."},"choices":[{"delta":{},...}]}
+# and thoth read only `choices[0].delta`, so it held the operator's answer and told them to go find it
+# in someone else's log. Captured off a fake gateway emitting that exact frame against the shipping
+# binary. The frame carries `choices` today; the read is placed BEFORE the `choices` guard anyway, so
+# a leaner future error frame cannot make this silently stop firing.
+#
+# `message` is PROVIDER-controlled text. hoosh bounds it and flattens control bytes, but that is a
+# dep's invariant and not thoth's, so it is copied bounded AND cleaned here (0.45.0, _ag_err_capture).
+# Every reader of agent_err_msg() — the interactive landing, one-shot's stderr line, the log, the error
+# event — gets that one clean copy.
+var AG_ERRMSG_CAP = 512;
+var _ag_err_code = 0;        # provider HTTP status off the stream, 0 if none seen
+var _ag_err_msg = 0;         # AG_ERRMSG_CAP bounded copy of the provider's message, lazy
+var _ag_err_seen = 0;        # 1 if an in-stream error frame arrived this round
+
+# _ag_err_reset: clear the in-stream error for a NEW ROUND.
+#
+# ⚠ This is a RESET SET, and the recorded lesson (0.43.0 _roundlog_cur, 0.43.2 memory recall, 0.44.3
+# _agent_work_full) is that a member missed here fails as a LIE, not a crash: last round's provider
+# error would be reported against this round's turn. Called from the same two places
+# `_agent_empty_stream` and `_ag_frames` are cleared.
+fn _ag_err_reset() {
+    _ag_err_code = 0;
+    _ag_err_seen = 0;
+    if (_ag_err_msg != 0) { store8(_ag_err_msg, 0); }
+    return 0;
+}
+fn agent_err_seen() { return _ag_err_seen; }
+fn agent_err_code() { return _ag_err_code; }
+fn agent_err_msg() { if (_ag_err_msg == 0) { return 0; } if (load8(_ag_err_msg) == 0) { return 0; } return _ag_err_msg; }
+
+# _ag_err_body (0.56.3): the reason in a non-2xx body, kept where the in-stream one is, so one-shot, --events and the window can give it. They
+# saw "hoosh returned an HTTP error 502" for a model name the provider had just explained was wrong. `status` stands in for a body with no code.
+fn _ag_err_body(status, body, blen) {
+    _ag_err_reset();
+    var v = bayan_json_v_parse_buf(body, blen);
+    if (v != 0) { _ag_err_capture(v); }
+    if ((_ag_err_seen == 1) && (_ag_err_code == 0)) { _ag_err_code = status; }
+    return 0;
+}
+# _ag_err_capture: pull a top-level `error` object out of an already-parsed frame. Returns 1 if one
+# was found. Keeps the FIRST error of a round — the provider's initiating fault, not a later echo.
+#
+# ⚠ 0.45.0 — THE MESSAGE IS CLEANED IN THE COPY, where the provider's bytes enter thoth. A JSON unicode
+# escape decodes to a real ESC, and this copy was byte for byte: the interactive landing drew it through
+# emit_clean_line, but `_oneshot_report_error` wrote it to stderr with a plain emit_err — the operator's
+# terminal. Reproduced under a pty against a fake gateway streaming exactly this frame: one `thoth "hello"`
+# put ESC [7m on the terminal. LABEL policy (`_clean_byte` in util.cyr, one byte for one): the message is
+# one line of chrome everywhere it is shown, so a newline goes too, or it would forge a second `thoth:`
+# line. By LENGTH, so an escaped NUL becomes '?' instead of silently cutting the reason short.
+fn _ag_err_capture(v) {
+    var err = bayan_json_v_obj_get_by_cstr(v, "error");
+    if (err == 0) { return 0; }
+    if (_ag_err_seen == 1) { return 1; }
+    _ag_err_seen = 1;
+    var c = bayan_json_v_obj_get_by_cstr(err, "code");
+    if (c != 0) { _ag_err_code = bayan_json_v_int(c); }
+    var m = bayan_json_v_obj_get_by_cstr(err, "message");
+    if (m != 0) {
+        var ms = bayan_json_v_str(m);
+        if (ms != 0) {
+            if (_ag_err_msg == 0) { _ag_err_msg = alloc(AG_ERRMSG_CAP); }
+            if (_ag_err_msg != 0) {
+                var n = str_len(ms);
+                if (n > (AG_ERRMSG_CAP - 1)) { n = AG_ERRMSG_CAP - 1; }
+                var d = str_data(ms);
+                var i = 0;
+                while (i < n) { store8(_ag_err_msg + i, _clean_at(d, i, n, 0)); i = i + 1; }   # 0.52.8 (audit F2): the C1-aware policy — one-shot's stderr prints this copy raw
+                store8(_ag_err_msg + i, 0);
+            }
+        }
+    }
+    return 1;
 }
 
 # hoosh_extract_error: pull error.message out of an error response body as a
@@ -2616,6 +2704,7 @@ fn _hoosh_blocking_turn(url, h, len, model) {
     var blen = sandhi_http_body_len(r);
     if ((status < 200) || (status >= 300)) {
         emit("  hoosh returned HTTP "); ofmt_int(status); oprintln("");
+        _ag_err_body(status, body, blen);
         var em = hoosh_extract_error(body, blen);
         if (em != 0) { emit("  "); _hoosh_print_str(em); }
         return status;

@@ -31,6 +31,7 @@ var ONESHOT_VERSION = 2;    # print the version and exit
 var ONESHOT_HELP = 3;       # print usage and exit
 var ONESHOT_COMPLETION = 4; # print a shell-completion script and exit (0.11.8)
 var ONESHOT_GUI = 5;        # `thoth gui` -> open the T3 Wayland desktop GUI (0.30.0)
+var ONESHOT_USAGE = 8;      # a command line thoth cannot follow: say why on stderr, exit 2 (0.56.3)
 var ONESHOT_ACP = 7;        # `thoth acp` -> an Agent Client Protocol agent on stdio (0.56.0)
 
 # --completion <shell> (0.11.8): a print-and-exit mode (like --version/--help) that emits a
@@ -106,8 +107,34 @@ var _oneshot_prompt = 0;
 
 # A snapshot of argv (cstr ptrs) so the per-arg classifier is a PURE function the
 # test suite can drive with a hand-built array (argc/argv read /proc/self/cmdline).
-var ONESHOT_ARGV_MAX = 64;
-var _oneshot_argv[512];     # ONESHOT_ARGV_MAX * 8 bytes
+var ONESHOT_ARGV_MAX = 4096;   # 0.56.3: was 64, and an unquoted task lost every word past it with no mark
+var _oneshot_argv = 0;         # ONESHOT_ARGV_MAX * 8 bytes, made once
+
+# --- a command line thoth cannot follow (0.56.3) ---
+# An option thoth does not know used to join the task: `thoth --model other "fix it"` asked the default model to `--model other fix it`.
+var _oneshot_bad = 0;          # what is wrong, or 0
+var _oneshot_bad_arg = "";     # the argument it is about
+fn oneshot_bad() { return _oneshot_bad; }
+fn _oneshot_bad_set(why, arg) {
+    if (_oneshot_bad == 0) { _oneshot_bad = why; _oneshot_bad_arg = arg; }
+    return 0;
+}
+# _oneshot_is_option: 1 for a word that reads as an option: a dash, something after it, and no space. A quoted task that opens with a
+# dash ("- fix the list") has one, and is a task.
+fn _oneshot_is_option(a) {
+    if (load8(a) != 45) { return 0; }
+    if (load8(a + 1) == 0) { return 0; }
+    var i = 1;
+    while (load8(a + i) != 0) { if ((load8(a + i) & 255) <= 32) { return 0; } i = i + 1; }
+    return 1;
+}
+fn oneshot_print_usage_error() {
+    emit_err("thoth: "); emit_err(_oneshot_bad);
+    if (load8(_oneshot_bad_arg) != 0) { emit_err(" "); emit_err_clean(_oneshot_bad_arg); }
+    emit_err("\n");
+    if (load8(_oneshot_bad_arg) == 45) { emit_err("thoth --help lists them. To send it as part of the task, quote the task or put -- before it.\n"); }
+    return 2;
+}
 
 fn _oneshot_task_reset() {
     if (_oneshot_task == 0) { _oneshot_task = alloc(ONESHOT_TASK_CAP); }
@@ -156,15 +183,28 @@ fn _oneshot_parse(args, n) {
     _oneshot_tier_seen = 0;
     _oneshot_log_path = 0;                      # 0.44.2: reset BEFORE the early return (no stale path)
     _oneshot_log_level = 0;
+    _oneshot_bad = 0;
+    _oneshot_bad_arg = "";
     if (n <= 1) { return ONESHOT_NONE; }
     _oneshot_task_reset();
     var positional = 0;
     var force = 0;
+    var first = "";                             # the first word of the task: `gui` or `acp`, alone, names a surface
+    var stream = 0;
     var i = 1;
     while (i < n) {
         var a = load64(args + i * 8);
-        if ((i == 1) && (n == 2) && (streq(a, "gui") == 1)) { return ONESHOT_GUI; }   # `thoth gui` (sole arg) -> the desktop GUI
-        if ((i == 1) && (n == 2) && (streq(a, "acp") == 1)) { return ONESHOT_ACP; }   # `thoth acp` (sole arg) -> driven by an editor
+        if (streq(a, "--") == 1) {                  # 0.56.3: every word after it is the task's
+            i = i + 1;
+            while (i < n) {
+                if (positional > 0) { _oneshot_task_append_cstr(" "); }
+                _oneshot_task_append_cstr(load64(args + i * 8));
+                positional = positional + 1;
+                i = i + 1;
+            }
+            i = n - 1;
+            a = "--";
+        }
         if ((streq(a, "--version") == 1) || (streq(a, "-v") == 1)) { return ONESHOT_VERSION; }
         if ((streq(a, "--help") == 1) || (streq(a, "-h") == 1)) { return ONESHOT_HELP; }
         if ((streq(a, "--completion") == 1) || (streq(a, "--completions") == 1)) {
@@ -172,12 +212,13 @@ fn _oneshot_parse(args, n) {
             if ((i + 1) < n) { _oneshot_compl_shell = load64(args + (i + 1) * 8); }
             return ONESHOT_COMPLETION;
         }
-        if ((streq(a, "-p") == 1) || (streq(a, "--print") == 1)) { force = 1; }
+        if (streq(a, "--") == 1) { }
+        elif ((streq(a, "-p") == 1) || (streq(a, "--print") == 1)) { force = 1; }
         elif ((streq(a, "--json") == 1) || (streq(a, "-j") == 1)) { _oneshot_json = 1; }
         # 0.42.0 (T3): --events streams NDJSON to stdout DURING the turn. A modifier like --json, and it
         # implies the same one-shot narration posture — human output is suppressed so stdout carries the
         # event stream and nothing else, which is what makes it parseable line-by-line.
-        elif (streq(a, "--events") == 1) { events_enable(); }
+        elif (streq(a, "--events") == 1) { events_enable(); stream = 1; }
         elif ((streq(a, "-o") == 1) || (streq(a, "--out") == 1)) {
             # consume the NEXT token as the output path (verbatim). A dangling -o at the end
             # has no path -> ignored (path stays 0). Like --json, -o does not force a run.
@@ -214,14 +255,26 @@ fn _oneshot_parse(args, n) {
                 if (load8(nxt) != 45) { _oneshot_set_tier(nxt); i = i + 1; }   # 45 == '-'
             }
         }
+        elif (_oneshot_is_option(a) == 1) { _oneshot_bad_set("unknown option", a); }
         else {
-            if (positional > 0) { _oneshot_task_append_cstr(" "); }
+            if (positional > 0) { _oneshot_task_append_cstr(" "); } else { first = a; }
             _oneshot_task_append_cstr(a);
             positional = positional + 1;
         }
         i = i + 1;
     }
+    if (_oneshot_bad != 0) { return ONESHOT_USAGE; }
+    if ((positional == 1) && (force == 0)) {        # 0.56.3: with any option beside it. `thoth gui --logs f` was a task named "gui"
+        var surf = ONESHOT_NONE;
+        if (streq(first, "gui") == 1) { surf = ONESHOT_GUI; }
+        if (streq(first, "acp") == 1) { surf = ONESHOT_ACP; }
+        if (surf != ONESHOT_NONE) {
+            if ((stream == 1) || (_oneshot_json == 1) || (_oneshot_out_path != 0)) { _oneshot_bad_set("--events, --json and -o go with a task, not with", first); return ONESHOT_USAGE; }
+            return surf;
+        }
+    }
     if ((positional > 0) || (force == 1)) { return ONESHOT_RUN; }
+    if (stream == 1) { _oneshot_bad_set("--events needs a task: on the command line, or piped in with -p", ""); return ONESHOT_USAGE; }   # 0.56.3: the TUI opened, over its own NDJSON
     return ONESHOT_NONE;
 }
 
@@ -230,13 +283,15 @@ fn _oneshot_parse(args, n) {
 # AGNOS — capped at 8 there, so long tasks belong on stdin).
 fn oneshot_mode() {
     var n = argc();
-    if (n > ONESHOT_ARGV_MAX) { n = ONESHOT_ARGV_MAX; }
+    if (_oneshot_argv == 0) { _oneshot_argv = alloc(ONESHOT_ARGV_MAX * 8); }
+    if (_oneshot_argv == 0) { return ONESHOT_NONE; }
+    if (n > ONESHOT_ARGV_MAX) { _oneshot_bad = "the task has more than 4094 words: quote it, or pipe it in with -p"; _oneshot_bad_arg = ""; return ONESHOT_USAGE; }
     var i = 0;
     while (i < n) {
-        store64(&_oneshot_argv + i * 8, argv(i));
+        store64(_oneshot_argv + i * 8, argv(i));
         i = i + 1;
     }
-    return _oneshot_parse(&_oneshot_argv, n);
+    return _oneshot_parse(_oneshot_argv, n);
 }
 
 # _oneshot_append_stdin: slurp ALL of stdin and append it to the task as the payload
@@ -294,17 +349,25 @@ fn oneshot_print_help() {
     emit_raw("  thoth --completion <sh>   print a bash|zsh completion script (source it)\n");
     emit_raw("  thoth --tier <mode>       presentation tier: auto (default) | rich (TUI) | simple (line)\n");
     emit_raw("  thoth --logs <file>       append a session log (task, rounds, tools, reply, errors)\n");
-    emit_raw("  thoth --log-level <lvl>   log level: trace|debug (default with --logs)|info|warn|error\n\n");
+    emit_raw("  thoth --log-level <lvl>   log level: trace|debug (default with --logs)|info|warn|error\n");
+    emit_raw("  thoth -- <task>...        everything after -- is the task, dashes and all\n\n");
     emit_raw("One-shot mode is non-interactive: only the answer goes to stdout (so it pipes\n");
     emit_raw("cleanly); progress is suppressed and an action needing authorization is denied\n");
-    emit_raw("(configure [tron].policy or run interactively). Config: .thoth/config.cyml.\n\n");
+    emit_raw("(configure [tron].policy or run interactively). A task is sent as it is: slash\n");
+    emit_raw("commands and [alias] macros are for a session. Config: .thoth/config.cyml.\n");
+    emit_raw("Exit status: 0 an answer, 1 none, 2 a command line thoth could not follow.\n\n");
     emit_raw("--events streams one JSON object per line AS THE TURN RUNS: turn_start, then\n");
-    emit_raw("tool_call/tool_result per tool, then response or error, then turn_end LAST.\n");
+    emit_raw("a tool_call and a tool_result per tool (calls that run together are all announced\n");
+    emit_raw("first, and the results keep their order), then response or error, then\n");
+    emit_raw("turn_end LAST. A tool_pinned or tool_withheld line can come after turn_start. When no\n");
+    emit_raw("turn starts (no gateway set, a [budget] already met) error is the only line. response\n");
+    emit_raw("carries finish_reason when the gateway sent one, and reply_cut when thoth kept part.\n");
     emit_raw("Unlike --json (one object at the END) it lets a caller show progress or act on tool\n");
     emit_raw("use while an agentic turn is still going. stdout is PURE NDJSON: the answer arrives\n");
     emit_raw("as the response event, not as bare text (-o still receives the plain reply).\n");
-    emit_raw("--json (or -j) prints {response, model, turns, tokens?, cost?, elapsed_ms} per\n");
-    emit_raw("turn instead of the plain answer; tokens/cost appear only once reported. A turn\n");
+    emit_raw("--json (or -j) prints {response, model, turns, tokens?, cost?, finish_reason?,\n");
+    emit_raw("reply_cut?, elapsed_ms} per turn instead of the plain answer; the ones marked ? appear\n");
+    emit_raw("only when known, and finish_reason \"length\" means the answer was cut. A turn\n");
     emit_raw("thoth stopped itself (a [budget] ceiling, the iteration cap, a full working set)\n");
     emit_raw("prints the object too, with stopped and stopped_why, and exits nonzero. On any other\n");
     emit_raw("failure nothing goes to stdout (diagnostic on stderr, nonzero exit).\n\n");
@@ -371,7 +434,9 @@ fn _completion_bash() {
     emit_raw("            return 0\n");
     emit_raw("            ;;\n");
     emit_raw("    esac\n");
-    emit_raw("    if [[ \"$cur\" == -* ]]; then\n");
+    emit_raw("    if [[ $COMP_CWORD -eq 1 && \"$cur\" != -* ]]; then\n");
+    emit_raw("        COMPREPLY=( $(compgen -W 'gui acp' -- \"$cur\") $(compgen -f -- \"$cur\") )\n");
+    emit_raw("    elif [[ \"$cur\" == -* ]]; then\n");
     emit_raw("        COMPREPLY=( $(compgen -W '-p --print --json -j --events -o --out --tier --logs --log-level -v --version -h --help --completion --completions' -- \"$cur\") )\n");
     emit_raw("    else\n");
     emit_raw("        COMPREPLY=( $(compgen -f -- \"$cur\") )\n");
@@ -401,7 +466,14 @@ fn _completion_zsh() {
     emit_raw("        '--tier[presentation tier]:tier:(auto rich simple)' \\\n");
     emit_raw("        '--logs[append a session log for this run]:log file:_files' \\\n");
     emit_raw("        '--log-level[session log level]:level:(trace debug info warn error)' \\\n");
-    emit_raw("        '*::task:_files'\n");
+    emit_raw("        '1:task or surface:_thoth_first' \\\n");
+    emit_raw("        '*:task:_files'\n");
+    emit_raw("}\n");
+    emit_raw("_thoth_first() {\n");
+    emit_raw("    local -a surfaces\n");
+    emit_raw("    surfaces=('gui:open the desktop window' 'acp:be driven by an editor')\n");
+    emit_raw("    _describe 'surface' surfaces\n");
+    emit_raw("    _files\n");
     emit_raw("}\n");
     emit_raw("compdef _thoth thoth\n");
     return 0;
@@ -425,7 +497,8 @@ fn _oneshot_report_error(rc) {
     if (rc < 0) { emit_err(" — is it up?\n"); return 0; }
     if (rc > 0) {
         emit_err(" "); emit_err_int(rc);
-        emit_err(" (run interactively to see the gateway's response body)\n");
+        if (agent_err_msg() != 0) { emit_err(": "); emit_err(agent_err_msg()); }   # 0.56.3: the reason, which a script saw nowhere
+        emit_err("\n");
         return 0;
     }
     # 0.44.4: rc == 0 with no answer is the "empty stream" case, and it is exactly where the PROVIDER's
@@ -498,6 +571,13 @@ fn oneshot_json_envelope(dst, cap, reply, reply_len, elapsed_ms) {
     return off;
 }
 
+# _oneshot_tee (0.56.3): the `-o` file, and a failure said. 0, or 1 as the exit code. --events and a stopped turn called the writer and ignored it.
+fn _oneshot_tee(buf, len) {
+    if (_oneshot_out_path == 0) { return 0; }
+    if (_oneshot_write_out(_oneshot_out_path, buf, len) == 0) { return 0; }
+    emit_err("thoth: could not write -o file ("); emit_err_clean(_oneshot_out_path); emit_err(")\n");
+    return 1;
+}
 # _oneshot_write_out: TEE the answer to `path` for the `-o` flag — write `buf[0..len)` plus a
 # trailing newline (if absent) so the file matches stdout byte-for-byte. Create + truncate at
 # 0644 (the `>`-like default; the user's OWN argv-named redirection — NOT t-ron-gated, since the
@@ -597,7 +677,7 @@ fn _oneshot_stop_object(elapsed) {
     _oneshot_stopped = 1;
     var n = oneshot_json_envelope(_oneshot_json_buf, ONESHOT_JSON_CAP, "", 0, elapsed);
     _oneshot_stopped = 0;
-    if (_oneshot_out_path != 0) { _oneshot_write_out(_oneshot_out_path, _oneshot_json_buf, n); }
+    _oneshot_tee(_oneshot_json_buf, n);
     emit_raw_n(_oneshot_json_buf, n);
     emit_raw("\n");
     return 1;
@@ -659,8 +739,7 @@ fn one_shot_run() {
         # would land un-delimited in the middle of the stream. `-o` still receives the plain reply: that
         # file is the user's own explicit redirection and is not the event channel.
         if (events_enabled() == 1) {
-            if (_oneshot_out_path != 0) { _oneshot_write_out(_oneshot_out_path, obuf, olen); }
-            return 0;
+            return _oneshot_tee(obuf, olen);
         }
         if (_oneshot_json == 1) {
             # one JSON object (clean for jq/CI); honest fields (tokens/cost omit-until-present),
@@ -671,17 +750,11 @@ fn one_shot_run() {
         }
         # TEE the SAME bytes to the -o file (the user's own redirection) and to stdout, each
         # with a trailing newline if absent — identical bytes to both sinks.
-        var orc = 0;
-        if (_oneshot_out_path != 0) { orc = _oneshot_write_out(_oneshot_out_path, obuf, olen); }
+        # A file that could not be written degrades closed: the answer still reached stdout, the failure is said, and the exit is nonzero.
+        var orc = _oneshot_tee(obuf, olen);
         emit_raw_n(obuf, olen);
         if ((olen == 0) || (load8(obuf + olen - 1) != 10)) { emit_raw("\n"); }
-        if (orc < 0) {
-            # the user asked for a file and we couldn't deliver it -> degrade closed (the
-            # answer still reached stdout; the failure is announced + a nonzero exit).
-            emit_err("thoth: could not write -o file ("); emit_err(_oneshot_out_path); emit_err(")\n");
-            return 1;
-        }
-        return 0;
+        return orc;
     }
     # Failure: nothing to stdout in EITHER mode (no partial/invalid JSON) — a concise
     # diagnostic to stderr and a nonzero exit; the jq/CI consumer checks the exit code.

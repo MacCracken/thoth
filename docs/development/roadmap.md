@@ -120,7 +120,7 @@ and 5 makes it pleasant. The gap numbers are [`gap-review.md`](gap-review.md)'s,
 
 | Version | Arc | Gate |
 |---|---|---|
-| 0.56.3–0.56.4 | [**Repair batches 21–22**](#repair-batches) | none |
+| 0.56.4 | [**Repair batch 22**](#repair-batches) | none |
 | 0.56.x | [**F13 — ACP server mode**](#056x--f13-acp-server-mode): its remaining cuts, after the batches | none |
 | 0.57.x | [**F8 — the AGNOS window**](#057x--f8-the-agnos-window) | a stable setu contract |
 | 0.58.x | [**F9 — untrusted reads through the subagent context**](#058x--f9-untrusted-reads-through-the-subagent-context) | ruling: gap-review question 2 |
@@ -131,22 +131,7 @@ and 5 makes it pleasant. The gap numbers are [`gap-review.md`](gap-review.md)'s,
 
 ### Repair batches
 
-From the 2026-12-20 review. **R** was reproduced on the binary against a scripted gateway; **S** was read in the source and not run.
-
-**Batch 21 → 0.56.3 — results, input, the command line and the docs**
-
-1. **An MCP result keeps only its first content block (S)** (`daimon_extract_text`).
-2. **A large MCP registry pushes out thoth's own tools (S).** It fills the 32 KB list first, then `read_file`, `search`, `edit` and `shell` do not fit. Add the local tools first, and name what was left out.
-3. **Typed characters outside ASCII are dropped in the TUI (R)** (`src/tui.cyr`). `café naïve` was sent as `caf nave`. Paste works.
-4. **An unknown flag becomes part of the prompt (R).** `thoth --model other "fix it"` asks the default model to `--model other fix it`. `gui` and `acp` count only as the sole argument, so `thoth gui --logs f` is a task named "gui" (S).
-5. `--events -o FILE` exits 0 when the write failed, and `--events` with no task opens the TUI over its own NDJSON (S).
-6. The Delete key, `CSI 1~ 4~ 7~ 8~`, and Esc in find or the picker under kitty's protocol do nothing (S). The window's Esc closes it when no turn runs, so a stop pressed late loses the draft (S).
-7. `/run` in the TUI keeps the head of a long output and loses the error at its end, a long alias argument is cut at 1 KB with no word, and `Yes` denies (S).
-8. `/context` and the status bar measure the plain path's 32 KiB, not the agentic loop's budget (S).
-9. **`dce = true` in `[build]`.** On cyrius 6.7.24 x86_64 goes from 5.26 MB to 2.76 MB, AGNOS from 5.26 to 2.75 and aarch64 from 6.46 to 5.96. The five suites passed that way on 6.7.18. Re-run the lanes with it.
-10. `src/exec.cyr` starts a bare `cmd` on the Windows lane; the floor's `_win_sys_exe` names it by its full path.
-11. **Docs against code:** the config example on when the loop runs, streaming usage and the budget, and alias refusals; `--help` and the examples on `finish_reason`, `reply_cut` and event order; README on the thinking fold
-   (the window's only) and aliases in one-shot; `thoth gui` in getting-started; the completion scripts, which offer neither `gui` nor `acp`.
+What is left of the 2026-12-20 review.
 
 **Batch 22 → 0.56.4 — what AGNOS closed**
 
@@ -256,7 +241,7 @@ re-vendor patch with a line-anchored needle in `tests/cases/vendor.cyr`.
 | Owner | What | Checked against | thoth's half |
 |---|---|---|---|
 | **hoosh** | multimodal content parts: `_build_anthropic_body_x` reads `content` as a string (`src/lib/provider.cyr:549`) and a plain `{role,content}` passes through verbatim, so an OpenAI-shaped `image_url` part is never translated to Anthropic `image` / Gemini `inline_data`; the per-model `vision` bit is there (the compiled table, and each live catalog entry's `capabilities.vision`) — the prerequisite for candidate F10 | hoosh **2.12.4** | none yet — thoth sends text only |
-| **hoosh** | an OpenAI **Responses API** path: gpt-6-astra and gpt-6.1-sol take no function calling on Chat Completions (OpenAI serves their tools through `/v1/responses` only), and hoosh speaks Chat Completions — so an agentic thoth turn cannot drive them | hoosh **2.12.4** | none — pick another model for agentic turns; a plain turn (`[hoosh].tools = false`) works |
+| **hoosh** | an OpenAI **Responses API** path. Measured on the real API on 2026-12-20: gpt-6-astra, 6.1-sol, 6.2-sol, 6.2-astra and 6.3-astra take no tools on Chat Completions at all, and the rest from gpt-5.4 up take them only with reasoning off, which hoosh 2.12.5 asks for by itself. So thoth's loop cannot drive the first five, and runs the rest without reasoning | hoosh **2.12.5** | none: pick another model for agentic turns, or `[hoosh].tools = false` for a plain one |
 | **hoosh** | `reasoning_effort` on **Gemini and Ollama**: mapped to Anthropic thinking and forwarded to OpenAI-compatible reasoning models, but not to Gemini's `thinkingConfig` or Ollama's `think` | hoosh **2.12.4** | done — thoth sends `reasoning_effort`; the row lights up when hoosh maps it |
 | **hoosh** | **prompt caching**: it never sends `cache_control`, so Anthropic caches nothing and every round pays full price for the whole prefix (gap 10). Its roadmap has the counting half only: `cache_creation_input_tokens` / `cache_read_input_tokens` and the cached-input rates | hoosh **2.12.4** | none — thoth prices from `[pricing]`, which has no cache rate either |
 | **sit** | `_status_blob_differs` inflates every tracked blob, 84% of a probe in zlib; `.git/index` stat data would spare it. `sit_repo_close` returns nothing to the heap | sit **1.13.5** | done: the walk runs in a child, and sankoch 2.10.2 took it from 9.4 s to 1.9 s over 4,454 files |

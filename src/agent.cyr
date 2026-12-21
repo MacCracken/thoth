@@ -324,97 +324,87 @@ fn _agent_xtree_append(res, args_json) {
     return _agent_xtree_buf;
 }
 
-fn agent_format_tools(dst, tools_arr) {
-    if (tools_arr == 0) { return 0; }
+fn agent_format_tools(dst, tools_arr) { agent_tools_left_reset(); return agent_tools_add_registry(dst, 0, tools_arr); }
+# agent_tools_add_registry (0.56.3): append the MCP registry to the `tl` bytes already in dst. It goes in LAST: it used to go first, and a
+# registry near the cap left no room for read_file, search, edit and shell, so a coding agent could not read code. A tool that does not
+# fit is left out by name, and a smaller one after it still goes in.
+fn agent_tools_add_registry(dst, tl, tools_arr) {
+    if (tools_arr == 0) { return tl; }
     var n = bayan_json_v_arr_len(tools_arr);
-    if (n == 0) { return 0; }
+    if (n == 0) { return tl; }
     # dst is _agent_tools_buf (AGENT_TOOLS_CAP). name/description/inputSchema come
     # from the daimon (MCP) registry — semi-trusted, not length-bounded — so every
     # write is clamped to the cap. A per-tool headroom guard stops adding tools once
     # near the cap, so an over-large registry yields a SHORTER but VALID tools array
     # rather than a half-written element or a buffer overrun.
     var cap = AGENT_TOOLS_CAP;
-    var off = 0;
-    off = _append_cstr_cap(dst, off, cap, "[");
+    var off = tl;
+    if (tl == 0) { off = _append_cstr_cap(dst, off, cap, "["); } else { off = tl - 1; }   # back over the "]"
     var i = 0;
-    var done = 0;
-    var wrote = 0;                  # 0.42.0: tools WRITTEN, not tools SEEN — the pin can skip one, and
-    # `i > 0` as the comma test would then emit a leading or doubled comma
-    # and hand the gateway malformed JSON.
-    # ⚠ 0.44.2 — THE HEADROOM GUARD BELOW DOES NOT BOUND THE ELEMENT IT ADMITS. `off > cap - 256` decides
-    # whether a NEW tool may start; it says nothing about how big that tool is, and a description plus a
-    # verbatim inputSchema pass-through is routinely far more than 256 bytes. Past the cap
-    # `_append_cstr_cap` stops mid-token, so the array ended in a half-written element — and if `off`
+    var wrote = 0;
+    if (tl > 0) { wrote = 1; }
+    # 0.42.0: `wrote` counts tools WRITTEN, not tools SEEN: the pin can skip one, and `i > 0` as the comma test would then emit a
+    # doubled comma and hand the gateway malformed JSON.
+    # ⚠ 0.44.2 — A TOOL'S SIZE IS KNOWN ONLY ONCE IT IS WRITTEN: a description plus a verbatim inputSchema pass-through is
+    # any length. Past the cap `_append_cstr_cap` stops mid-token, so the array ended in a half-written element — and if `off`
     # landed on cap-1 the closing `]` was dropped as well. `,"tools":<malformed>` makes the whole POST body
     # invalid JSON, and because the registry FETCH succeeded `_agent_tools_ready` latches: every agentic
     # turn for the rest of the session sends the same broken advertisement. One large MCP registry bricked
     # the session, and the function's own comment claimed the opposite ("a SHORTER but VALID tools array").
     # Now each element is written speculatively and ROLLED BACK whole if it saturated the buffer.
-    var skipped = 0;
-    while ((i < n) && (done == 0)) {
-        if (off > (cap - 256)) { done = 1; }
+    while (i < n) {
+        var el_start = off;
+        var t = bayan_json_v_arr_get(tools_arr, i);
+        # 0.42.0 (T3): resolve the three fields BEFORE writing anything, so the trust-on-first-use pin
+        # can withhold the whole tool rather than half-writing it. A definition that changed since this
+        # session pinned it is not advertised at all — the model never learns the tool exists, so the
+        # swapped description never enters its context. See src/toolpin.cyr.
+        var nm = bayan_json_v_obj_get_by_cstr(t, "name");
+        var ds = bayan_json_v_obj_get_by_cstr(t, "description");
+        var pin_name = "";
+        var pin_desc = "";
+        var pin_schema = "";
+        if (nm != 0) { var nmp = bayan_json_v_str(nm); if (nmp != 0) { pin_name = str_cstr(nmp); } }
+        if (ds != 0) { var dsp = bayan_json_v_str(ds); if (dsp != 0) { pin_desc = str_cstr(dsp); } }
+        var scp = bayan_json_v_obj_get_by_cstr(t, "inputSchema");
+        if (scp != 0) { var scb = bayan_json_v_build(scp); if (scb != 0) { pin_schema = str_cstr(scb); } }
+        daimon_pin_view(t);                  # 0.54.4: what the manifest says about this definition, for the check below
+        if (toolpin_check(pin_name, pin_desc, pin_schema) == 0) { i = i + 1; }
+        elif (_agent_tool_is_local(pin_name) == 1) { _agent_tools_shadowed = _agent_tools_shadowed + 1; i = i + 1; }   # 0.53.3 (T-12): thoth's own arm would win
         else {
-            var el_start = off;
-            var t = bayan_json_v_arr_get(tools_arr, i);
-            # 0.42.0 (T3): resolve the three fields BEFORE writing anything, so the trust-on-first-use pin
-            # can withhold the whole tool rather than half-writing it. A definition that changed since this
-            # session pinned it is not advertised at all — the model never learns the tool exists, so the
-            # swapped description never enters its context. See src/toolpin.cyr.
-            var nm = bayan_json_v_obj_get_by_cstr(t, "name");
-            var ds = bayan_json_v_obj_get_by_cstr(t, "description");
-            var pin_name = "";
-            var pin_desc = "";
-            var pin_schema = "";
-            if (nm != 0) { var nmp = bayan_json_v_str(nm); if (nmp != 0) { pin_name = str_cstr(nmp); } }
-            if (ds != 0) { var dsp = bayan_json_v_str(ds); if (dsp != 0) { pin_desc = str_cstr(dsp); } }
-            var scp = bayan_json_v_obj_get_by_cstr(t, "inputSchema");
-            if (scp != 0) { var scb = bayan_json_v_build(scp); if (scb != 0) { pin_schema = str_cstr(scb); } }
-            daimon_pin_view(t);                  # 0.54.4: what the manifest says about this definition, for the check below
-            if (toolpin_check(pin_name, pin_desc, pin_schema) == 0) { i = i + 1; }
-            elif (_agent_tool_is_local(pin_name) == 1) { _agent_tools_shadowed = _agent_tools_shadowed + 1; i = i + 1; }   # 0.53.3 (T-12): thoth's own arm would win
-            else {
-                if (wrote > 0) { off = _append_cstr_cap(dst, off, cap, ","); }
-                off = _append_cstr_cap(dst, off, cap, "{\"type\":\"function\",\"function\":{\"name\":\"");
-                if (nm != 0) { var nms = bayan_json_v_str(nm); if (nms != 0) { off = _json_escape_into_cap(dst, off, cap, str_cstr(nms)); } }
-                off = _append_cstr_cap(dst, off, cap, "\",\"description\":\"");
-                if (ds != 0) { var dss = bayan_json_v_str(ds); if (dss != 0) { off = _json_escape_into_cap(dst, off, cap, str_cstr(dss)); } }
-                # Pass daimon's per-tool inputSchema through verbatim as the OpenAI `parameters` (it is already a JSON
-                # object); fall back to a permissive object schema when a tool advertises none — OR advertises one that
-                # lacks a top-level `"type"` (e.g. the EMPTY `{}` that mneme_* register with). Anthropic REQUIRES every
-                # tool's input_schema to be `{"type":"object",...}`; a bare `{}` is invalid and — because hoosh forwards
-                # it and Anthropic rejects the whole request — silently EMPTIES the completion (no content, no tool
-                # calls). So thoth must never emit a typeless schema, regardless of what daimon advertises. (Upstream:
-                # mneme should register a real inputSchema; filed. thoth stays a tolerant client.)
-                off = _append_cstr_cap(dst, off, cap, "\",\"parameters\":");
-                var sc = bayan_json_v_obj_get_by_cstr(t, "inputSchema");
-                var has_type = 0;
-                if (sc != 0) { if (bayan_json_v_is_obj(sc) == 1) { if (bayan_json_v_obj_get_by_cstr(sc, "type") != 0) { has_type = 1; } } }
-                if (has_type == 1) {
-                    var scs = bayan_json_v_build(sc);
-                    if (scs != 0) { off = _append_cstr_cap(dst, off, cap, str_cstr(scs)); }
-                    else { off = _append_cstr_cap(dst, off, cap, "{\"type\":\"object\"}"); }
-                } else {
-                    off = _append_cstr_cap(dst, off, cap, "{\"type\":\"object\"}");   # absent / empty / typeless -> permissive valid schema
-                }
-                off = _append_cstr_cap(dst, off, cap, "}}");
-                # Saturated? Then this element is truncated somewhere inside it. Roll the whole element back —
-                # including the comma that preceded it — and stop. `cap - 2` leaves room for the closing "]"
-                # plus the NUL, so the array below is always well-formed.
-                if (off >= (cap - 2)) { off = el_start; done = 1; skipped = n - i; }
-                else { wrote = wrote + 1; }
-                i = i + 1;
+            if (wrote > 0) { off = _append_cstr_cap(dst, off, cap, ","); }
+            off = _append_cstr_cap(dst, off, cap, "{\"type\":\"function\",\"function\":{\"name\":\"");
+            if (nm != 0) { var nms = bayan_json_v_str(nm); if (nms != 0) { off = _json_escape_into_cap(dst, off, cap, str_cstr(nms)); } }
+            off = _append_cstr_cap(dst, off, cap, "\",\"description\":\"");
+            if (ds != 0) { var dss = bayan_json_v_str(ds); if (dss != 0) { off = _json_escape_into_cap(dst, off, cap, str_cstr(dss)); } }
+            # Pass daimon's per-tool inputSchema through verbatim as the OpenAI `parameters` (it is already a JSON
+            # object); fall back to a permissive object schema when a tool advertises none — OR advertises one that
+            # lacks a top-level `"type"` (e.g. the EMPTY `{}` that mneme_* register with). Anthropic REQUIRES every
+            # tool's input_schema to be `{"type":"object",...}`; a bare `{}` is invalid and — because hoosh forwards
+            # it and Anthropic rejects the whole request — silently EMPTIES the completion (no content, no tool
+            # calls). So thoth must never emit a typeless schema, regardless of what daimon advertises. (Upstream:
+            # mneme should register a real inputSchema; filed. thoth stays a tolerant client.)
+            off = _append_cstr_cap(dst, off, cap, "\",\"parameters\":");
+            var sc = bayan_json_v_obj_get_by_cstr(t, "inputSchema");
+            var has_type = 0;
+            if (sc != 0) { if (bayan_json_v_is_obj(sc) == 1) { if (bayan_json_v_obj_get_by_cstr(sc, "type") != 0) { has_type = 1; } } }
+            if (has_type == 1) {
+                var scs = bayan_json_v_build(sc);
+                if (scs != 0) { off = _append_cstr_cap(dst, off, cap, str_cstr(scs)); }
+                else { off = _append_cstr_cap(dst, off, cap, "{\"type\":\"object\"}"); }
+            } else {
+                off = _append_cstr_cap(dst, off, cap, "{\"type\":\"object\"}");   # absent / empty / typeless -> permissive valid schema
             }
+            off = _append_cstr_cap(dst, off, cap, "}}");
+            # Saturated? Then this element is truncated somewhere inside it. Roll the whole element back, the comma that preceded
+            # it included. `cap - 2` leaves room for the closing "]" plus the NUL, so the array below is always well-formed.
+            if (off >= (cap - 2)) { off = el_start; agent_tools_left_out(pin_name); }
+            else { wrote = wrote + 1; }
+            i = i + 1;
         }
     }
-    # ⚠ 0.44.3 — THIS RECOMPUTE UNDER-COUNTED BY EXACTLY ONE. The rollback arm inside the loop already
-    # sets `skipped = n - i` at the index of the element it REJECTED, and then `i = i + 1` runs
-    # unconditionally, so recomputing here with the incremented `i` forgets the rolled-back element
-    # itself. The operator was told "3 tools omitted" when four were. The in-loop value is the correct
-    # one; this line now only fills in the case where nothing set it.
-    if (done == 1) { if (skipped == 0) { if (i < n) { skipped = n - i; } } }
     off = _append_cstr_cap(dst, off, cap, "]");
     store8(dst + off, 0);
-    _agent_tools_skipped = skipped;
     if (wrote == 0) { store8(dst, 0); return 0; }   # 0.53.3 (T-12): "[]" read as a list to append to, and the next tool went out as `[,{`: a 400 until /tools trust
     return off;
 }
@@ -433,6 +423,27 @@ fn _agent_tool_is_local(nm) {
 # it — a model that is not told a tool exists cannot ask why it is missing, so only the operator can.
 var _agent_tools_skipped = 0;
 fn agent_tools_skipped() { return _agent_tools_skipped; }
+# agent_tools_left (0.56.3): their names, as many as fit, so the operator knows which. agent_tools_left_reset starts a new build's list.
+var AGENT_TOOLS_LEFT_CAP = 512;
+var _agent_tools_left = 0;
+fn agent_tools_left() { if (_agent_tools_left == 0) { return ""; } return _agent_tools_left; }
+fn agent_tools_left_reset() {
+    _agent_tools_skipped = 0;
+    if (_agent_tools_left != 0) { store8(_agent_tools_left, 0); }
+    return 0;
+}
+fn agent_tools_left_out(name) {
+    _agent_tools_skipped = _agent_tools_skipped + 1;
+    if (_agent_tools_left == 0) { _agent_tools_left = alloc(AGENT_TOOLS_LEFT_CAP); if (_agent_tools_left == 0) { return 0; } store8(_agent_tools_left, 0); }
+    var at = strlen(_agent_tools_left);
+    if ((at + strlen(name) + 8) > AGENT_TOOLS_LEFT_CAP) {
+        if ((at > 0) && (load8(_agent_tools_left + at - 1) != 46)) { _append_cstr_cap(_agent_tools_left, at, AGENT_TOOLS_LEFT_CAP, ", ..."); }
+        return 0;
+    }
+    if (at > 0) { if (load8(_agent_tools_left + at - 1) == 46) { return 0; } at = _append_cstr_cap(_agent_tools_left, at, AGENT_TOOLS_LEFT_CAP, ", "); }
+    _append_cstr_cap(_agent_tools_left, at, AGENT_TOOLS_LEFT_CAP, name);
+    return 0;
+}
 
 # _agent_tools_fits: 1 if a local tool needing `need` bytes still fits after `tl`, leaving room for the
 # closing bracket. The add_* helpers below splice fixed literals onto the registry array; without this an
@@ -453,7 +464,7 @@ var AGENT_TOOL_ELEM_RESERVE = 4096;   # generous: the largest literal below is ~
 fn agent_tools_add_memory(dst, tl) {
     if (seam_cap_state(SEAM_MEMORY) == CAP_ABSENT) { return tl; }
     # 0.44.2: refuse WHOLE rather than splice a half-written element onto a saturated array.
-    if (_agent_tools_fits(tl, AGENT_TOOL_ELEM_RESERVE) == 0) { _agent_tools_skipped = _agent_tools_skipped + 1; return tl; }
+    if (_agent_tools_fits(tl, AGENT_TOOL_ELEM_RESERVE) == 0) { agent_tools_left_out("memory_write"); return tl; }
     var cap = AGENT_TOOLS_CAP;
     var off = tl;
     if (tl == 0) { off = _append_cstr_cap(dst, off, cap, "["); }
@@ -474,7 +485,7 @@ fn agent_tools_add_shell(dst, tl) {
     if (config_shell_enabled() == 0) { return tl; }
     if (shell_supported() == 0) { return tl; }
     # 0.44.2: refuse WHOLE rather than splice a half-written element onto a saturated array.
-    if (_agent_tools_fits(tl, AGENT_TOOL_ELEM_RESERVE) == 0) { _agent_tools_skipped = _agent_tools_skipped + 1; return tl; }
+    if (_agent_tools_fits(tl, AGENT_TOOL_ELEM_RESERVE) == 0) { agent_tools_left_out("shell"); return tl; }
     var cap = AGENT_TOOLS_CAP;
     var off = tl;
     if (tl == 0) { off = _append_cstr_cap(dst, off, cap, "["); }
@@ -493,7 +504,7 @@ fn agent_tools_add_shell(dst, tl) {
 # adds TWO tools.
 fn agent_tools_add_project(dst, tl) {
     # 0.44.2: refuse WHOLE rather than splice a half-written element onto a saturated array.
-    if (_agent_tools_fits(tl, AGENT_TOOL_ELEM_RESERVE) == 0) { _agent_tools_skipped = _agent_tools_skipped + 1; return tl; }
+    if (_agent_tools_fits(tl, AGENT_TOOL_ELEM_RESERVE) == 0) { agent_tools_left_out("read_file, list_dir, search"); return tl; }
     var cap = AGENT_TOOLS_CAP;
     var off = tl;
     if (tl == 0) { off = _append_cstr_cap(dst, off, cap, "["); }
@@ -517,7 +528,7 @@ fn agent_tools_add_delegate(dst, tl) {
     if (config_subagent_enabled() == 0) { return tl; }
     if (_sub_depth > 0) { return tl; }        # belt and braces: a child never advertises it either
     # 0.53.3 (T-12): the fit check its siblings have: a 30 KB registry produced invalid JSON, cached for the session.
-    if (_agent_tools_fits(tl, AGENT_TOOL_ELEM_RESERVE) == 0) { _agent_tools_skipped = _agent_tools_skipped + 1; return tl; }
+    if (_agent_tools_fits(tl, AGENT_TOOL_ELEM_RESERVE) == 0) { agent_tools_left_out("delegate"); return tl; }
     var off = tl;
     if (off > 0) { off = off - 1; }           # step back over the closing ']'
     if (off > 0) { store8(dst + off, 44); off = off + 1; }   # ',' between elements
@@ -539,9 +550,7 @@ fn agent_tools_add_delegate(dst, tl) {
 fn agent_tools_add_ask(dst, tl) {
     if (config_ask_enabled() == 0) { return tl; }
     # 0.44.2: refuse WHOLE rather than splice a half-written element onto a saturated array.
-    if (_agent_tools_fits(tl, AGENT_TOOL_ELEM_RESERVE) == 0) { _agent_tools_skipped = _agent_tools_skipped + 1; return tl; }
-    # 0.44.2: refuse WHOLE rather than splice a half-written element onto a saturated array.
-    if (_agent_tools_fits(tl, AGENT_TOOL_ELEM_RESERVE) == 0) { _agent_tools_skipped = _agent_tools_skipped + 1; return tl; }
+    if (_agent_tools_fits(tl, AGENT_TOOL_ELEM_RESERVE) == 0) { agent_tools_left_out("ask_user"); return tl; }
     var cap = AGENT_TOOLS_CAP;
     var off = tl;
     if (tl == 0) { off = _append_cstr_cap(dst, off, cap, "["); }
@@ -558,7 +567,7 @@ fn agent_tools_add_ask(dst, tl) {
 fn agent_tools_add_edit(dst, tl) {
     if (config_edit_enabled() == 0) { return tl; }         # off by default; keep in lockstep with the dispatch guard
     # 0.44.2: refuse WHOLE rather than splice a half-written element onto a saturated array.
-    if (_agent_tools_fits(tl, AGENT_TOOL_ELEM_RESERVE) == 0) { _agent_tools_skipped = _agent_tools_skipped + 1; return tl; }
+    if (_agent_tools_fits(tl, AGENT_TOOL_ELEM_RESERVE) == 0) { agent_tools_left_out("edit, create_file"); return tl; }
     var cap = AGENT_TOOLS_CAP;
     var off = tl;
     if (tl == 0) { off = _append_cstr_cap(dst, off, cap, "["); }
@@ -599,10 +608,9 @@ fn agent_build_request(dst, model, system, mem, tools_buf, tools_len, stream) {
     var total = session_history_len();
     # Budget history against the room left AFTER this turn's working tool-rounds
     # (_agent_work) and the advertised tools, so history + work + tools cannot
-    # collectively approach the cap. _hoosh_history_start takes a tenth of its arg
+    # collectively approach the cap. _hoosh_history_start takes an eighth of its arg
     # as the raw-content budget (leaving headroom for ~6x JSON escaping).
-    var hist_cap = AGENT_REQ_CAP - AGENT_WORK_CAP - AGENT_TOOLS_CAP;
-    var start = _hoosh_history_start(hist_cap);
+    var start = _hoosh_history_start(agent_hist_cap());
     # 0.36.4: the overflow recap for the messages below `start` this budget can no longer fit (see hoosh.cyr).
     off = _hoosh_emit_recap(dst, off, cap, start, wrote);
     if (_hoosh_has_recap(start) == 1) { wrote = 1; }
@@ -819,80 +827,6 @@ fn _ag_alloc() {
     }
     return 0;
 }
-# 0.44.4 — THE PROVIDER'S OWN ERROR, off the stream.
-#
-# hoosh <=2.6.4 discarded a permanent provider 4xx and sent the client a well-formed HTTP 200 SSE
-# stream carrying one `finish_reason:"stop"` frame — an error laundered into a silent success. thoth
-# 0.44.2 learned to REPORT that as a gateway fault, and printed "an upstream provider error is not
-# forwarded to this stream", which was true then.
-#
-# It is not true now: hoosh 2.6.5+ forwards the provider's status and message IN-STREAM as
-#   {"error":{"type":"upstream_error","code":429,"message":"..."},"choices":[{"delta":{},...}]}
-# and thoth read only `choices[0].delta`, so it held the operator's answer and told them to go find it
-# in someone else's log. Captured off a fake gateway emitting that exact frame against the shipping
-# binary. The frame carries `choices` today; the read is placed BEFORE the `choices` guard anyway, so
-# a leaner future error frame cannot make this silently stop firing.
-#
-# `message` is PROVIDER-controlled text. hoosh bounds it and flattens control bytes, but that is a
-# dep's invariant and not thoth's, so it is copied bounded AND cleaned here (0.45.0, _ag_err_capture).
-# Every reader of agent_err_msg() — the interactive landing, one-shot's stderr line, the log, the error
-# event — gets that one clean copy.
-var AG_ERRMSG_CAP = 512;
-var _ag_err_code = 0;        # provider HTTP status off the stream, 0 if none seen
-var _ag_err_msg = 0;         # AG_ERRMSG_CAP bounded copy of the provider's message, lazy
-var _ag_err_seen = 0;        # 1 if an in-stream error frame arrived this round
-
-# _ag_err_reset: clear the in-stream error for a NEW ROUND.
-#
-# ⚠ This is a RESET SET, and the recorded lesson (0.43.0 _roundlog_cur, 0.43.2 memory recall, 0.44.3
-# _agent_work_full) is that a member missed here fails as a LIE, not a crash: last round's provider
-# error would be reported against this round's turn. Called from the same two places
-# `_agent_empty_stream` and `_ag_frames` are cleared.
-fn _ag_err_reset() {
-    _ag_err_code = 0;
-    _ag_err_seen = 0;
-    if (_ag_err_msg != 0) { store8(_ag_err_msg, 0); }
-    return 0;
-}
-fn agent_err_seen() { return _ag_err_seen; }
-fn agent_err_code() { return _ag_err_code; }
-fn agent_err_msg() { if (_ag_err_msg == 0) { return 0; } if (load8(_ag_err_msg) == 0) { return 0; } return _ag_err_msg; }
-
-# _ag_err_capture: pull a top-level `error` object out of an already-parsed frame. Returns 1 if one
-# was found. Keeps the FIRST error of a round — the provider's initiating fault, not a later echo.
-#
-# ⚠ 0.45.0 — THE MESSAGE IS CLEANED IN THE COPY, where the provider's bytes enter thoth. A JSON unicode
-# escape decodes to a real ESC, and this copy was byte for byte: the interactive landing drew it through
-# emit_clean_line, but `_oneshot_report_error` wrote it to stderr with a plain emit_err — the operator's
-# terminal. Reproduced under a pty against a fake gateway streaming exactly this frame: one `thoth "hello"`
-# put ESC [7m on the terminal. LABEL policy (`_clean_byte` in util.cyr, one byte for one): the message is
-# one line of chrome everywhere it is shown, so a newline goes too, or it would forge a second `thoth:`
-# line. By LENGTH, so an escaped NUL becomes '?' instead of silently cutting the reason short.
-fn _ag_err_capture(v) {
-    var err = bayan_json_v_obj_get_by_cstr(v, "error");
-    if (err == 0) { return 0; }
-    if (_ag_err_seen == 1) { return 1; }
-    _ag_err_seen = 1;
-    var c = bayan_json_v_obj_get_by_cstr(err, "code");
-    if (c != 0) { _ag_err_code = bayan_json_v_int(c); }
-    var m = bayan_json_v_obj_get_by_cstr(err, "message");
-    if (m != 0) {
-        var ms = bayan_json_v_str(m);
-        if (ms != 0) {
-            if (_ag_err_msg == 0) { _ag_err_msg = alloc(AG_ERRMSG_CAP); }
-            if (_ag_err_msg != 0) {
-                var n = str_len(ms);
-                if (n > (AG_ERRMSG_CAP - 1)) { n = AG_ERRMSG_CAP - 1; }
-                var d = str_data(ms);
-                var i = 0;
-                while (i < n) { store8(_ag_err_msg + i, _clean_at(d, i, n, 0)); i = i + 1; }   # 0.52.8 (audit F2): the C1-aware policy — one-shot's stderr prints this copy raw
-                store8(_ag_err_msg + i, 0);
-            }
-        }
-    }
-    return 1;
-}
-
 fn _ag_reset() {
     _ag_alloc();
     _ag_err_reset();
@@ -2166,6 +2100,7 @@ fn _agent_iter_block(model, sys, mem, tools_buf, tools_len) {
     var blen = sandhi_http_body_len(r);
     if ((status < 200) || (status >= 300)) {
         emit("  hoosh returned HTTP "); ofmt_int(status); oprintln("");
+        _ag_err_body(status, body, blen);
         var em = hoosh_extract_error(body, blen);
         if (em != 0) { emit("  "); _hoosh_print_str(em); }
         _agent_round_kind = 3; _agent_round_status = status; return 0;
@@ -2452,18 +2387,18 @@ fn agent_turn(prompt) {
     # success: a transient daimon-down on the first turn leaves _agent_tools_ready=0 so
     # a later turn retries (degraded honestly, never sticky).
     if (_agent_tools_ready == 0) {
-        _agent_tools_skipped = 0;                             # 0.44.2: this build's count, not the last one's
+        agent_tools_left_reset();                             # 0.44.2: this build's count, not the last one's
         var dtv = 0;                                          # 0.20.0: only fetch daimon's registry when the seam
         if (seam_status(SEAM_DAIMON) != SEAM_ABSENT) { dtv = daimon_tools_value(); }   # is present (shell-standalone: no GET)
         daimon_mem_scan(dtv);                                # 0.32.0: prime the mneme memory-seam cache off this same registry fetch (no extra GET)
         toolpin_store_refresh();                             # 0.52.6 (audit A2): another session's pins, stored since the bind, are compared THIS probe
-        var tl = agent_format_tools(_agent_tools_buf, dtv);
-        tl = agent_tools_add_memory(_agent_tools_buf, tl);   # 0.12.2: + memory_write when [memory].enabled
-        tl = agent_tools_add_shell(_agent_tools_buf, tl);    # 0.16.0: + shell when [shell].enabled AND POSIX-capable
-        tl = agent_tools_add_project(_agent_tools_buf, tl);  # 0.23.0: + read_file/list_dir (default-on, jailed)
+        var tl = agent_tools_add_project(_agent_tools_buf, 0);   # 0.23.0: read_file/list_dir (default-on, jailed); 0.56.3: thoth's own first
         tl = agent_tools_add_edit(_agent_tools_buf, tl);     # 0.31.0: + edit when [edit].enabled (opt-in, jailed+gated)
+        tl = agent_tools_add_shell(_agent_tools_buf, tl);    # 0.16.0: + shell when [shell].enabled AND POSIX-capable
+        tl = agent_tools_add_memory(_agent_tools_buf, tl);   # 0.12.2: + memory_write when [memory].enabled
         tl = agent_tools_add_delegate(_agent_tools_buf, tl); # 0.43.0 (T2-1): + delegate when [subagent].enabled (opt-in, depth-1)
         tl = agent_tools_add_ask(_agent_tools_buf, tl);      # 0.44.0 (T4-1): + ask_user when [ask].enabled (opt-in; blocks on a human)
+        tl = agent_tools_add_registry(_agent_tools_buf, tl, dtv);
         _agent_tools_len = tl;
         var _pin_ad = toolpin_store_adopted();
         toolpin_store_flush();                                # 0.51.0 (F6): first-sight pins this probe took go to the store (a no-op when nothing is dirty or no store is bound)
@@ -2480,9 +2415,9 @@ fn agent_turn(prompt) {
         if (_agent_tools_skipped > 0) {
             note_emit_role(ROLE_RED, "  tool advertisement full");
             note_emit(" — "); note_emit_int(_agent_tools_skipped);
-            note_emit(" tool(s) not advertised this session (registry exceeds ");
-            note_emit_int(AGENT_TOOLS_CAP); note_println(" bytes)");
-            log_begin("tools_truncated"); log_kv_int("skipped", _agent_tools_skipped); log_commit(SK_WARN);
+            note_emit(" tool(s) not offered to the model this session, for want of room in "); note_emit_int(AGENT_TOOLS_CAP / 1024);
+            note_emit(" KB: "); note_emit_label(agent_tools_left()); note_println("");
+            log_begin("tools_truncated"); log_kv_int("skipped", _agent_tools_skipped); log_kv_str("tools", agent_tools_left()); log_commit(SK_WARN);
         }
     }
     var tools_len = _agent_tools_len;
@@ -2491,7 +2426,7 @@ fn agent_turn(prompt) {
     # 0.36.4: recap the history this turn's builds will skip. AFTER the user append (the skip boundary must include
     # this prompt, or `covers` would never match the framer's `start` and the recap would silently never inject) and
     # ONCE per turn, before the loop — the rounds re-frame the same history, and this must never land mid-round.
-    hoosh_recap_ensure(AGENT_REQ_CAP - AGENT_WORK_CAP - AGENT_TOOLS_CAP);
+    hoosh_recap_ensure(agent_hist_cap());
     _agent_work_reset();
     ask_turn_reset();  # 0.44.0 (T4-1): a fresh question budget per turn (session totals survive; /reset clears them)
     subagent_turn_reset();  # 0.44.1: clear the same-task delegation guard — repeating a task in a LATER turn is a
@@ -2601,26 +2536,20 @@ fn agent_turn(prompt) {
                 log_begin("agent_turn"); log_kv_int("iters", iter + 1); log_kv_str("result", fres); log_commit(SK_WARN);
             }
             elif (_agent_empty_stream == 1) {
-                # The gateway ACCEPTED the request (HTTP 200) and streamed nothing at all. Name that as
-                # the gateway's fault, and point at the one place the reason actually exists.
-                ui_emit(ROLE_RED, "  hoosh returned an EMPTY stream");
-                ui_emit(ROLE_FAINT, " — HTTP 200, no content, no tool calls, not one frame.");
-                oprintln("");
-                # 0.44.4: if the provider's own error came down the stream, SAY IT. hoosh 2.6.5+ forwards
-                # status + message in-stream; thoth used to read past it and send the operator to a log
-                # for a fact it was already holding. Only fall back to the generic advice when there
-                # genuinely was no error frame — an empty stream with no reason is still possible.
+                # HTTP 200 and nothing usable. 0.44.4: with the provider's own error in the stream (hoosh 2.6.5+) that is the whole story, and 0.56.3 says
+                # only it: "hoosh returned an EMPTY stream" stood over "your credits are depleted" and read as a broken gateway.
                 if (agent_err_seen() == 1) {
-                    ui_emit(ROLE_FAINT, "  the provider rejected it and hoosh forwarded the reason:");
-                    oprintln("");
-                    ui_emit(ROLE_RED, "  upstream");
-                    if (agent_err_code() > 0) { ui_emit(ROLE_RED, " HTTP "); emit(ui_sgr(ROLE_RED)); ofmt_int(agent_err_code()); emit(ui_reset()); }
+                    ui_emit(ROLE_RED, "  the request was refused");
+                    if (agent_err_code() > 0) { ui_emit(ROLE_RED, " (HTTP "); emit(ui_sgr(ROLE_RED)); ofmt_int(agent_err_code()); emit(ui_reset()); ui_emit(ROLE_RED, ")"); }
                     if (agent_err_msg() != 0) { ui_emit(ROLE_FAINT, ": "); emit_clean_line(agent_err_msg()); }
                     oprintln("");
                     log_begin("stream_upstream_error"); log_kv_int("http", agent_err_code());
                     if (agent_err_msg() != 0) { log_kv_str("message", agent_err_msg()); }
                     log_kv_int("turn", session_turns()); log_commit(SK_ERROR);
                 } else {
+                    ui_emit(ROLE_RED, "  hoosh returned an EMPTY stream");
+                    ui_emit(ROLE_FAINT, " — HTTP 200, no content, no tool calls, not one frame.");
+                    oprintln("");
                     ui_emit(ROLE_FAINT, "  the gateway accepted the request and produced nothing, so the reason is on ITS side, not the model's:");
                     oprintln("");
                     ui_emit(ROLE_FAINT, "  check the hoosh log (it forwards a provider error in-stream since 2.6.5; this stream carried none).");

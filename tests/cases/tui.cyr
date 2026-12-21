@@ -253,7 +253,7 @@ fn test_tui() {
     assert_eq(_tui_kitty_u(116, 5), KEY_TOGGLE_THEME, "kitty Ctrl-T (116;5) -> toggle theme");
     assert_eq(_tui_kitty_u(97, 5), KEY_HOME, "kitty Ctrl-A (97;5) -> Home");
     assert_eq(_tui_kitty_u(101, 5), KEY_END, "kitty Ctrl-E (101;5) -> End");
-    assert_eq(_tui_kitty_u(27, 0 - 1), KEY_NONE, "kitty Esc (27) -> ignored");
+    assert_eq(_tui_kitty_u(27, 0 - 1), KEY_ESC, "kitty Esc (27) -> Esc, which find and the picker close on");
     # bracketed paste (0.17.0): the begin marker ESC[200~ decodes to KEY_PASTE; the end marker
     # ESC[201~ (and any other ~-final) stays KEY_NONE; the legacy 5~/6~ page keys are untouched.
     assert_eq(_tui_csi_final(126, 200, 0 - 1), KEY_PASTE, "CSI 200~ -> paste begin");
@@ -2691,5 +2691,77 @@ fn test_term_line() {
     _term_src = sv;
     term_kbd_reset();
     term_con_test(0, 0, 0);
+    return 0;
+}
+
+# _tk3_type: the keys in `s`, through the reader the loop uses, into the composer.
+fn _tk3_type(s) {
+    led_reset();
+    _tui_pushback = 0 - 1;
+    if (_t_fd0_bytes(s) < 0) { return 0 - 1; }
+    var k = tui_read_key();
+    while (k != KEY_EOF) {
+        if (k == KEY_UTF8) { led_utf8(); } else { led_feed(k, _tui_key_ch); }
+        k = tui_read_key();
+    }
+    _t_fd0_restore();
+    return 0;
+}
+fn test_keys_0563() {
+    test_group("typed characters outside ASCII, Delete, and the other Home and End (tui.cyr, 0.56.3)");
+    assert_eq(_tk3_type("caf\xc3\xa9 na\xc3\xafve \xe2\x82\xac \xf0\x9f\x9a\x80!"), 0, "keys reach the reader");
+    assert(streq(led_buf(), "caf\xc3\xa9 na\xc3\xafve \xe2\x82\xac \xf0\x9f\x9a\x80!") == 1, "every character is kept, two bytes to four");
+    assert_eq(led_cursor_col(), 15, "...and the caret counts characters");
+    _tk3_type("a\xc3\xa9b\x7f\x7f");
+    assert(streq(led_buf(), "a") == 1, "Backspace takes a whole one");
+    _tk3_type("a\xc2\x9bb\xffc\xe9d\xc0\xafe");
+    assert(streq(led_buf(), "abcde") == 1, "a C1 control, a stray byte, Latin-1 and an overlong form stay out, and cost no neighbour");
+    _tk3_type("a\xc3");
+    assert(streq(led_buf(), "a") == 1, "half a character at the end is dropped");
+    _tk3_type("abc\x1b[1~\x1b[3~");
+    assert(streq(led_buf(), "bc") == 1, "CSI 1~ is Home and CSI 3~ deletes under the caret");
+    _tk3_type("\xc3\xa9b\x1b[7~\x1b[3~X\x1b[8~Y");
+    assert(streq(led_buf(), "XbY") == 1, "...a whole character; 7~ and 8~ are Home and End");
+    _tk3_type("ab\x1b[H\x1b[4~\x1b[3~c");
+    assert(streq(led_buf(), "abc") == 1, "4~ is End, and Delete there does nothing");
+    # a character goes in whole or not at all when the composer is all but full
+    led_reset();
+    var i = 0;
+    while (i < (COMPOSER_CAP - 3)) { led_feed(KEY_CHAR, 120); i = i + 1; }
+    store8(&_tui_key_utf, 0xE2); store8(&_tui_key_utf + 1, 0x82); store8(&_tui_key_utf + 2, 0xAC); _tui_key_utf_n = 3;
+    led_utf8();
+    assert_eq(led_len(), COMPOSER_CAP - 3, "no room for all of it: none of it");
+    led_reset();
+
+    test_group("kitty's NumLock and CapsLock bits (tui.cyr, 0.56.3)");
+    assert_eq(_tui_csi_final(67, 1, 129), KEY_RIGHT, "Right with NumLock on is Right, not a word");
+    assert_eq(_tui_csi_final(67, 1, 133), KEY_WORD_RIGHT, "...and Ctrl-Right still is");
+    assert_eq(_tui_csi_final(117, 99, 133), KEY_CTRLC, "Ctrl-C with NumLock on");
+    assert_eq(_tui_csi_final(117, 99, 69), KEY_CTRLC, "...and with CapsLock on");
+    assert_eq(_tui_csi_final(117, 27, 129), KEY_ESC, "Esc with either");
+    assert_eq(_tui_csi_final(65, 0, 0 - 1), KEY_UP, "a key with no modifier field is as it was");
+
+    test_group("the composer's rows are cut between characters (tui.cyr, 0.56.3)");
+    var sc = _tui_cols;
+    _tui_cols = 16;
+    led_reset();
+    i = 0;
+    while (i < 12) { led_insert_cstr("\xc3\xa9"); i = i + 1; }
+    assert_eq(led_line_cols(0), 12, "twelve accents are twelve columns");
+    assert_eq(_comp_total_rows(), 2, "...and two rows of ten");
+    assert_eq(_led_off(0, 10), 20, "the first row ends after its tenth character");
+    assert_eq(_comp_prow_to_offset(1, 1), 22, "a column on the second row is a whole character on");
+    assert_eq(led_up(), 1, "Up goes to the row above");
+    assert_eq(_comp_cur, 4, "...at the same column");
+    _tui_cols = sc;
+    led_reset();
+
+    test_group("find takes the same characters (fsearch.cyr, 0.56.3)");
+    fsearch_init(); fsearch_reset();
+    fsearch_query_push(97); fsearch_query_push(0xC3); fsearch_query_push(0xA9);
+    assert_eq(fsearch_qcols(), 2, "the caret stands after two columns");
+    fsearch_query_pop();
+    assert(streq(fsearch_query_ptr(), "a") == 1, "Backspace takes a whole one");
+    fsearch_reset();
     return 0;
 }

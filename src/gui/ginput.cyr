@@ -206,9 +206,31 @@ fn gturn_settle() {
         elif (hoosh_resp_bad() == 1) { gturn_note_set(1, hoosh_resp_bad_text()); }
         elif (net_stalled() == 1) { gturn_note_set(1, net_stall_text()); }
         elif (hoosh_stream_was_cut() == 1) { gturn_note_set(1, hoosh_cut_text()); }
+        elif (agent_err_msg() != 0) { gturn_note_set(1, gturn_note_join("the request was refused: ", agent_err_msg(), "")); }   # 0.56.3: "is hoosh reachable?" stood under a provider's own reason
         elif (agent_stop_why() != 0) { gturn_note_set(1, agent_stop_why()); }   # 0.53.3 (W-8): a budget or a full working set, not "is hoosh reachable?"
         else { gturn_fail(); }
     } elif ((shortk == 2) || (hoosh_reply_cut() == 1)) { gturn_note_set(3, hoosh_finish_sentence()); }
+    return 0;
+}
+
+# --- Esc in an idle window (0.56.3) --------------------------------------------------------------------------------
+# One Esc used to close it. Esc is also the stop key, so a stop pressed a moment after the turn ended closed the window with the
+# draft in it. The first Esc now asks, on the input's hint line and over a draft too, and only a second one, nothing typed between and within
+# three seconds, closes. One that lands in the first second after a turn is that turn's, and asks nothing.
+var GESC_WINDOW_MS = 3000;
+var GESC_GRACE_MS = 1000;
+var _gesc_at = 0;                 # when the first Esc came, or 0
+var _gesc_turn_end = 0;           # when the last turn ended, or 0
+fn gesc_reset() { _gesc_at = 0; return 0; }
+fn gesc_turn_ended(now) { _gesc_turn_end = now; _gesc_at = 0; return 0; }
+# gesc_asked: 1 while the first Esc stands.
+fn gesc_asked(now) { if (_gesc_at == 0) { return 0; } if ((now - _gesc_at) > GESC_WINDOW_MS) { return 0; } return 1; }
+# gesc_press: an Esc at `now`. 1 closes the window.
+fn gesc_press(now) {
+    if (gesc_asked(now) == 1) { return 1; }
+    _gesc_at = 0;
+    if ((_gesc_turn_end != 0) && ((now - _gesc_turn_end) < GESC_GRACE_MS)) { return 0; }
+    _gesc_at = now;
     return 0;
 }
 

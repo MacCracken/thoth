@@ -4,6 +4,53 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.56.3] - 2026-12-20
+
+**Repair batch 21: what comes back, what you type, and the command line,** tested against the real Anthropic and OpenAI APIs. hoosh 2.12.5 is repaired with it: OpenAI's models from GPT-5.2 up refused every request.
+
+**What changes for you:**
+
+- **OpenAI's current models work,** with hoosh 2.12.5. Five cannot use tools yet (`gpt-6-astra`, `6.1-sol`, `6.2-sol`, `6.2-astra`, `6.3-astra`), and hoosh says so: OpenAI serves theirs on another endpoint. The others from GPT-5.4 up use tools with reasoning off.
+- **A tool's whole answer reaches the model.** Only the first block of an MCP result was read, so "2 records found" arrived without the records.
+- **A large MCP registry no longer pushes out `read_file`, `search`, `edit` and `shell`.** thoth's own tools go in first, and any tool left out for want of room is named.
+- **You can type `é`, `ï` and `€` in the TUI.** They were dropped. Delete works, and so do Home and End under tmux and rxvt.
+- **An option thoth does not know is refused,** with exit code 2. `thoth --model x "fix it"` sent `--model x fix it` to the model. `--` ends the options, and `thoth gui` and `thoth acp` take `--logs` and `--tier`.
+- **A provider's reason is shown everywhere.** The window asked "is hoosh reachable?" under a refusal the provider had explained, and a script saw only "HTTP error 502".
+- **Esc closes the window on the second press.** A stop pressed as a turn ended used to close it, with the draft.
+- **A long command keeps its end,** in `/run` and for the model's `shell`: a failed build's error is there.
+- **`Yes` at a prompt means yes.** Only `y`, `Y` and `yes` did.
+
+### Fixed
+
+- **kitty and its kin:** Esc closes find and the picker. With NumLock on, Right moved a word and Ctrl-C did nothing.
+- **The composer's caret** sat one cell right of the text for each accented character, and a wrapped row could cut one in half.
+- **`/context` and the status bar** measured the plain path's 32 KiB. With tools on, the default, 76 KiB is sent, so they turned red too soon.
+- **`--events`** with no task opened the TUI over its own stream, and with `-o` exited 0 when the file could not be written.
+- **An alias and its arguments** past 1 KB were cut without a word. The limit is 16 KB, and a longer line is refused.
+- An unquoted task lost every word after the 63rd.
+- **On the Windows lane** a `cmd.exe` in the project was run in place of the real one, for every command. It is started by its full path now.
+
+### Added
+
+- **`scripts/live/real-providers.py`:** thirteen scenarios against real models, through a private hoosh. Keys go only into hoosh's environment.
+- `tests/cases/results.cyr`.
+
+### Changed
+
+- **Unused functions are left out of the binary** (`dce`): x86_64 goes from 5.27 MB to 2.77 MB, AGNOS from 5.26 to 2.76, aarch64 from 6.46 to 5.96.
+- `--help`, the shell completions, the config example, README and the guides say what the code does: when the loop runs, streamed usage, alias refusals, the order of events, exit codes.
+
+### Verified
+
+- 985 (gui) + 2747 (core) + 2162 (agent) + 1098 (tui) + 190 (render) = 7,182 assertions, 0 failures, on Linux with stdin closed and held open, under `qemu-aarch64` and on a Raspberry Pi. macOS passes natively (7,123).
+- **Real providers,** through hoosh 2.12.5: `real-providers.py` passes 39 of 39 on claude-haiku-5-5, gpt-5.4-mini and gpt-6-luna. claude-sonnet-5-5 and gpt-4.1-mini passed the same work earlier on this tree. On 0.56.2 with hoosh 2.12.4, every OpenAI model from GPT-5.2 up failed. **Gemini was not tested:** the key works, and its account has no credit.
+- **Old against new, with Claude answering:** a two-block tool result (the old build could not say who owned the record), 120 MCP tools (the old build said it had no tool to read a file), and typed accents.
+- Twenty-one fixes were broken again on purpose, and the suites caught every one.
+- `hostile-wire.py` flags none of its 151 scenarios and `acp-drive.py` passes, on Linux and macOS. The TUI in a pty and the window on a headless compositor were driven live, against Claude.
+- **On Windows,** with the lane's nine vendored names stubbed: a planted `cmd.exe` ran under 0.56.2 and does not now.
+- **On AGNOS** (1.57.20): ring 3, `--turn` (hoosh 2.12.5, daimon 2.5.6), `--hostile` (204 runs, 0 flagged) and `--tui` (61 steps) pass.
+- **Not run:** iron.
+
 ## [0.56.2] - 2026-12-20
 
 **Repair batch 20: what the model reads, and what thoth keeps.** The review's worst defects are fixed, `/rewind` and the shared session file among them, and the toolchain moves to cyrius 6.7.24. Three siblings are repaired with it: agnosai 2.8.7, hoosh 2.12.4 and sit 1.13.5.

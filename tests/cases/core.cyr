@@ -410,7 +410,11 @@ fn test_conversations() {
 # _hoosh_history_start uses, so context pressure is visible before it silently drops old turns.
 fn test_ctx_meter() {
     test_group("context-budget meter (hoosh.cyr, 0.19.0)");
-    assert_eq(hoosh_ctx_budget(), 32768, "budget is HOOSH_REQ_CAP/8 = 32 KiB");
+    assert_eq(hoosh_ctx_budget(), 77824, "with tools on, the budget is the loop's, 76 KiB");
+    assert_eq(agent_hist_cap(), AGENT_REQ_CAP - AGENT_WORK_CAP - AGENT_TOOLS_CAP, "...which is what the loop's buffers leave");
+    var svt = _cfg_hoosh_tools;
+    _cfg_hoosh_tools = 0;
+    assert_eq(hoosh_ctx_budget(), 32768, "budget is HOOSH_REQ_CAP/8 = 32 KiB with tools off");
     session_history_clear();
     assert_eq(hoosh_ctx_bytes(), 0, "empty history is 0 bytes");
     assert_eq(hoosh_ctx_evicted(), 0, "empty history evicts nothing");
@@ -431,6 +435,9 @@ fn test_ctx_meter() {
     session_history_append("assistant", big, 20000);
     assert_eq(hoosh_ctx_bytes(), 40032, "two 20K messages = 40032 framed bytes (> 32K budget)");
     assert_eq(hoosh_ctx_evicted(), 1, "the oldest of two over-budget turns is evicted");
+    _cfg_hoosh_tools = 1;
+    assert_eq(hoosh_ctx_evicted(), 0, "...and still sent when the loop sends them");
+    _cfg_hoosh_tools = svt;
     session_history_clear();
     return 0;
 }
@@ -1018,17 +1025,20 @@ fn test_alias() {
 
     # bounding: a value longer than ALIAS_LINE_CAP truncates and stays nul-terminated
     # (white-box: install an oversized value directly, past the parsed table).
-    var bigval[2100];
+    var bigval = alloc(ALIAS_LINE_CAP + 1100);
     var bi = 0;
-    while (bi < 2048) { store8(&bigval + bi, 65); bi = bi + 1; }   # 2048 'A'
-    store8(&bigval + 2048, 0);
+    while (bi < (ALIAS_LINE_CAP + 1000)) { store8(bigval + bi, 65); bi = bi + 1; }
+    store8(bigval + ALIAS_LINE_CAP + 1000, 0);
     store64(_alias_names + config_alias_count() * 8, "big");
-    store64(_alias_vals + config_alias_count() * 8, &bigval);
+    store64(_alias_vals + config_alias_count() * 8, bigval);
     _alias_n = _alias_n + 1;
     var big = alias_expand("/big", 0);
     assert(big != 0, "oversized-value alias still resolves");
     assert_eq(strlen(big), ALIAS_LINE_CAP - 1, "expansion truncated to ALIAS_LINE_CAP-1");
     assert_eq(load8(big + ALIAS_LINE_CAP - 1), 0, "truncated expansion stays nul-terminated");
+    assert_eq(_alias_cut, 1, "...and is marked, so it is refused rather than run short");
+    alias_expand("/ship", 0);
+    assert_eq(_alias_cut, 0, "one that fits is not");
 
     # an alias name >= 256 chars is SKIPPED at load (it could never match a typed token,
     # which the TUI caps at 255) — so it is not a dead, count-inflating entry. Build
@@ -1302,6 +1312,62 @@ fn test_json_envelope() {
     assert(streq(&jb, "{\"response\":\"hi\",\"model\":\"m\\\"x\",\"turns\":1,\"elapsed_ms\":0}"), "envelope: model id JSON-escaped");
     session_set_model(0);
     session_reset();
+    return 0;
+}
+
+# The command line thoth cannot follow (0.56.3): said, with exit 2, where it used to become part of the prompt.
+fn _t_av(av, a, b, c, d) {
+    store64(av, "thoth"); store64(av + 8, a); store64(av + 16, b); store64(av + 24, c); store64(av + 32, d);
+    var n = 1;
+    while ((n < 5) && (load64(av + n * 8) != 0)) { n = n + 1; }
+    return _oneshot_parse(av, n);
+}
+fn test_oneshot_usage() {
+    test_group("options thoth does not know, and gui and acp with options (oneshot.cyr, 0.56.3)");
+    var av[64];
+    var sve = _ev_on;
+    assert_eq(_t_av(&av, "--model", "other", "fix it", 0), ONESHOT_USAGE, "an unknown option is not part of the task");
+    assert(streq(_oneshot_bad_arg, "--model") == 1, "...and is named");
+    assert_eq(_t_av(&av, "fix", "-x", 0, 0), ONESHOT_USAGE, "after the first word too");
+    assert_eq(_t_av(&av, "--bogus", "--help", 0, 0), ONESHOT_HELP, "--help still answers");
+    assert_eq(_t_av(&av, "- fix the list", 0, 0, 0), ONESHOT_RUN, "a quoted task may open with a dash");
+    assert_eq(_t_av(&av, "-", 0, 0, 0), ONESHOT_RUN, "...and a lone dash is a word");
+    assert_eq(_t_av(&av, "--", "--model", "is what?", 0), ONESHOT_RUN, "-- ends the options");
+    assert(streq(_oneshot_task, "--model is what?") == 1, "...and all after it is the task");
+    assert_eq(_t_av(&av, "--json", "--", "--version", 0), ONESHOT_RUN, "...an option's name included");
+    assert_eq(_oneshot_json, 1, "...while one before it counts");
+    assert_eq(_t_av(&av, "--", 0, 0, 0), ONESHOT_NONE, "-- alone is nothing");
+    assert_eq(_t_av(&av, "gui", 0, 0, 0), ONESHOT_GUI, "thoth gui");
+    assert_eq(_t_av(&av, "gui", "--logs", "f", 0), ONESHOT_GUI, "thoth gui --logs f was a task named gui");
+    assert(streq(oneshot_log_path(), "f") == 1, "...and the log is bound");
+    assert_eq(_t_av(&av, "--logs", "f", "acp", 0), ONESHOT_ACP, "in either order");
+    assert_eq(_t_av(&av, "gui", "is", "slow", 0), ONESHOT_RUN, "gui among other words is a word");
+    assert_eq(_t_av(&av, "-p", "gui", 0, 0), ONESHOT_RUN, "...and so is one -p sends");
+    assert_eq(_t_av(&av, "--", "gui", 0, 0), ONESHOT_RUN, "...or --");
+    assert_eq(_t_av(&av, "acp", "--json", 0, 0), ONESHOT_USAGE, "a surface has no answer to print");
+    assert_eq(_t_av(&av, "--events", 0, 0, 0), ONESHOT_USAGE, "--events needs a task: the TUI opened over its own stream");
+    assert_eq(_t_av(&av, "--events", "-p", 0, 0), ONESHOT_RUN, "...which may come from a pipe");
+    assert_eq(_t_av(&av, "plain", 0, 0, 0), ONESHOT_RUN, "a good line after a bad one is good");
+    assert_eq(oneshot_bad(), 0, "...with nothing left over");
+    _ev_on = sve;
+    # the -o file, in every mode
+    _oneshot_out_path = "/no_such_dir_thoth_xyz/f";
+    assert_eq(_oneshot_tee("x", 1), 1, "a file that cannot be written is a failed run");
+    _oneshot_out_path = 0;
+    assert_eq(_oneshot_tee("x", 1), 0, "no file asked for is none to fail");
+
+    test_group("a typed answer to the gate (gate.cyr, 0.56.3)");
+    assert_eq(_confirm_word("y"), 1, "y");
+    assert_eq(_confirm_word("Yes"), 1, "Yes");
+    assert_eq(_confirm_word(" YES "), 1, "spaces and case do not turn a yes into a no");
+    assert_eq(_confirm_word("a"), 2, "a grants");
+    assert_eq(_confirm_word("A "), 2, "A too");
+    assert_eq(_confirm_word(""), 0, "Enter is no");
+    assert_eq(_confirm_word("   "), 0, "...and so are spaces");
+    assert_eq(_confirm_word("yess"), 0, "anything else is no");
+    assert_eq(_confirm_word("ya"), 0, "...ya");
+    assert_eq(_confirm_word("yes no"), 0, "...a yes with more after it");
+    assert_eq(_confirm_word("n"), 0, "...and n");
     return 0;
 }
 

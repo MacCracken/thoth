@@ -227,6 +227,18 @@ THOTH_HOSTILE_ONLY=acp ./scripts/agnos-run.sh --hostile
 
 That is a ring-3 client in `tests/agnos/hostile.cyr`, the `A` row, which keeps stdin open across the conversation: the end of a client's stream ends a turn.
 
+## V-11 — The real providers
+
+A scripted gateway answers what its author expected. The first run of this one, on 2026-12-20, found that every OpenAI model from GPT-5.2 up refused hoosh's requests, on three rules no stub had.
+Build hoosh and daimon at their tags, then:
+
+```bash
+python3 -I scripts/live/real-providers.py --thoth "$PWD/build/thoth" --hoosh ../hoosh/build/hoosh --daimon ../daimon/build/daimon
+```
+
+It costs a few cents. `--only loop,edit` picks scenarios, and models can be named after the options. `theirs` marks a refusal that is the provider's own business, such as an account with no credit. Keys go from `AGNOS_KEY_FILE`
+to hoosh's environment and nowhere else. Run it when hoosh moves, a provider adds a model, or a request's shape changes, and A/B a surprise against the last release's binary.
+
 ## The ring-3 smoke
 
 This is not a table row, because every release runs it. `--private` builds the selftest kernel in a throwaway copy of the agnos tree, so the operator's own `build/agnos` is
@@ -268,7 +280,7 @@ The TUI has its own lane, and belongs in every release that touches a surface, `
 ./scripts/agnos-run.sh --tui
 ```
 
-It boots once and drives thoth from QEMU's keyboard, through the real agnsh: typing, a turn, recall, the chords, the tree and picker, a long reply, Esc, a confirm, `/quit`, then the other tiers, and a ring-3 emulator on a `#97` channel. A real puka window runs between them. The steps replay the serial log into a grid, and the framebuffer lands as PNGs in `/var/tmp/thoth-agnos-tui`. Look at them: the serial log cannot show what the console refused to draw, and that is how the caret's lost background was found. Text markers cannot see a dropped record either, so check the `EMU exit ... bytes` count against the last run.
+It boots once and drives thoth from QEMU's keyboard, through the real agnsh: typing, a turn, recall, the chords, the tree and picker, a long reply, Esc, a confirm, `/quit`, then the other tiers, and a ring-3 emulator on a `#97` channel. A real puka window runs between them. The steps replay the serial log into a grid, and the framebuffer lands as PNGs in `/var/tmp/thoth-agnos-tui`. Look at them: the serial log cannot show what the console refused to draw, and that is how the caret's lost background was found. Text markers cannot see a dropped record either, so check the `EMU exit ... bytes` count against the last run. It moves with how fast the stream arrives, since each arrival is a repaint: 231,700 to 241,500 over three runs on 2026-12-20, one thoth with two hooshes. To tell a loss from that, drive both builds through the same keys in a pty of the same size and compare the logs' sizes: they were equal to the byte.
 
 The hostile pass boots once and works through the audit's attacks: the 151 wire scenarios, a gateway going silent at each stage, the jail, the capture, the stores and real repositories read through sit. Each run gets its own `HOME` and `PWD` through `tests/agnos/hostile.cyr`, and the verdicts come from the wire, the exit status and the image read back after the run. The report is `/var/tmp/thoth-agnos-hostile/report.txt`. `THOTH_HOSTILE_ONLY=jail` runs one class, about a minute. Every store has a control that must write it: on the first pass the session control wrote nothing, so four "held" session attacks had proved nothing, and sessions now run in the line REPL on a scripted stdin. A scenario added to the kit needs an expectation in `EXPECT`, or a regression only scrolls past.
 

@@ -1,0 +1,145 @@
+# tests/cases/results.cyr — repair batch 21 (0.56.3): what the model gets back from a tool, and which tools it is offered.
+
+fn _rs_text(body) { var s = daimon_extract_text(body, strlen(body)); if (s == 0) { return 0; } return str_cstr(s); }
+
+fn test_results_blocks() {
+    test_group("every block of an MCP result is read (daimon.cyr, 0.56.3)");
+    assert(streq(_rs_text("{\"content\":[{\"type\":\"text\",\"text\":\"one\"}]}"), "one") == 1, "a lone text block is itself");
+    assert(streq(_rs_text("{\"content\":[{\"type\":\"text\",\"text\":\"3 matches\"},{\"type\":\"text\",\"text\":\"a.c:1\\na.c:2\"}]}"), "3 matches\na.c:1\na.c:2") == 1, "...and the ones after the first follow it");
+    var r = _rs_text("{\"content\":[{\"type\":\"image\",\"data\":\"AAAA\",\"mimeType\":\"image/png\"},{\"type\":\"text\",\"text\":\"a chart\"}]}");
+    assert(streq(r, "[image image/png: not shown, thoth passes on text only]\na chart") == 1, "what is not text is named, and its bytes stay out");
+    r = _rs_text("{\"content\":[{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///x\",\"text\":\"body\"}}]}");
+    assert(streq(r, "body") == 1, "an embedded resource's text is text");
+    r = _rs_text("{\"content\":[{\"type\":\"resource_link\",\"uri\":\"file:///y\",\"name\":\"y\"}]}");
+    assert(streq(r, "[resource_link file:///y: not shown, thoth passes on text only]") == 1, "a link keeps its address");
+    assert(streq(_rs_text("{\"content\":[],\"structuredContent\":{\"n\":3}}"), "{\"n\":3}") == 1, "a result that is only structured is given as JSON");
+    assert_eq(_rs_text("{\"content\":[]}"), 0, "an empty one is still nothing");
+    assert(streq(_rs_text("{\"content\":[7,{\"type\":\"text\",\"text\":\"x\"}]}"), "[content : not shown, thoth passes on text only]\nx") == 1, "a block that is no object costs nothing else");
+    return 0;
+}
+
+# _rs_registry: a registry of `n` tools named t0.., each with a description of `size` bytes, and then `tail`, a last element or "".
+fn _rs_registry(n, size, tail) {
+    var cap = n * (size + 200) + 4096;
+    var b = alloc(cap);
+    var o = _append_cstr_cap(b, 0, cap, "[");
+    var i = 0;
+    while (i < n) {
+        if (i > 0) { o = _append_cstr_cap(b, o, cap, ","); }
+        o = _append_cstr_cap(b, o, cap, "{\"name\":\"t");
+        o = _append_int_cap(b, o, cap, i);
+        o = _append_cstr_cap(b, o, cap, "\",\"description\":\"");
+        var k = 0;
+        while (k < size) { store8(b + o, 100); o = o + 1; k = k + 1; }
+        o = _append_cstr_cap(b, o, cap, "\",\"inputSchema\":{\"type\":\"object\"}}");
+        i = i + 1;
+    }
+    o = _append_cstr_cap(b, o, cap, tail);
+    o = _append_cstr_cap(b, o, cap, "]");
+    return bayan_json_v_parse_buf(b, o);
+}
+fn _rs_name(arr, i) {
+    var f = bayan_json_v_obj_get_by_cstr(bayan_json_v_arr_get(arr, i), "function");
+    return str_cstr(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(f, "name")));
+}
+
+fn test_results_tools() {
+    test_group("thoth's own tools come first, and what does not fit is named (agent.cyr, 0.56.3)");
+    toolpin_reset();
+    var sve = _cfg_edit_enabled;
+    _cfg_edit_enabled = 1;
+    var b = alloc(AGENT_TOOLS_CAP + 8);
+    agent_tools_left_reset();
+    var tl = agent_tools_add_project(b, 0);
+    tl = agent_tools_add_edit(b, tl);
+    var own = tl;
+    tl = agent_tools_add_registry(b, tl, _rs_registry(60, 700, ",{\"name\":\"small\",\"description\":\"s\"}"));
+    var v = bayan_json_v_parse_buf(b, tl);
+    assert(v != 0, "the list is valid JSON");
+    assert(streq(_rs_name(v, 0), "read_file") == 1, "read_file is there, whatever the registry's size");
+    assert(streq(_rs_name(v, 3), "edit") == 1, "...and edit");
+    assert(streq(_rs_name(v, 5), "t0") == 1, "...then the registry");
+    var n = bayan_json_v_arr_len(v);
+    assert(streq(_rs_name(v, n - 1), "small") == 1, "a small tool after the ones that did not fit still goes in");
+    assert_eq(n - 5 + agent_tools_skipped(), 61, "every tool is either in the list or counted out of it");
+    assert(_ui_contains(agent_tools_left(), "t59") == 1, "...and named");
+    assert(_ui_contains(agent_tools_left(), "small") == 0, "...only when it is out");
+    agent_tools_left_reset();
+    assert_eq(agent_tools_skipped(), 0, "a new build starts from none");
+    # an empty or absent registry leaves the list as it was
+    tl = agent_tools_add_project(b, 0);
+    assert_eq(agent_tools_add_registry(b, tl, 0), tl, "no registry changes nothing");
+    assert(bayan_json_v_parse_buf(b, tl) != 0, "...and the list is still closed");
+    # every tool of the registry has a local name: the list is untouched and valid
+    var sh = "[{\"name\":\"read_file\",\"description\":\"x\"}]";
+    var tl2 = agent_tools_add_registry(b, tl, bayan_json_v_parse_buf(sh, strlen(sh)));
+    assert_eq(tl2, tl, "a registry that is all shadowed adds nothing");
+    assert(bayan_json_v_parse_buf(b, tl2) != 0, "...and leaves no stray comma");
+    # the names stay within their buffer
+    var i = 0;
+    while (i < 200) { agent_tools_left_out("a_rather_long_tool_name_for_this"); i = i + 1; }
+    assert_eq(agent_tools_skipped(), 200, "all are counted");
+    assert(strlen(agent_tools_left()) < AGENT_TOOLS_LEFT_CAP, "...and the list of names is bounded");
+    assert(_ui_contains(agent_tools_left(), ", ...") == 1, "...and says it goes on");
+    agent_tools_left_reset();
+    _cfg_edit_enabled = sve;
+    toolpin_reset();
+    return 0;
+}
+
+fn test_results_shell() {
+    if (shell_supported() == 0) { return 0; }
+    test_group("a long command keeps its end, for the model and for /run (shell.cyr, commands.cyr, 0.56.3)");
+    var sven = _cfg_shell_enabled;
+    var svcap = _cfg_shell_output_cap;
+    var svg = _gate_tron;
+    _cfg_shell_enabled = 1;
+    _cfg_shell_output_cap = 2048;
+    var svm = out_mode();
+    _grant_add("run shell", "i=0; while [ $i -lt 900 ]; do echo line $i; i=$((i+1)); done; echo 'error: the reason'; exit 3");
+    out_mode_set(OUT_NULL);
+    var r = shell_run_tool("{\"command\":\"i=0; while [ $i -lt 900 ]; do echo line $i; i=$((i+1)); done; echo 'error: the reason'; exit 3\"}");
+    out_mode_set(svm);
+    assert(_ui_contains(r, "error: the reason") == 1, "the model gets the error a long build ends with");
+    assert(_ui_contains(r, "line 0\n") == 0, "...and not its head");
+    assert(_ui_contains(r, "only the last 2048 of 8008 bytes are above") == 1, "...and is told what it has");
+    assert(_ui_contains(r, "(exit 3") == 1, "...with the exit code");
+    _cfg_shell_output_cap = svcap;
+    out_mode_set(OUT_RING);
+    feed_clear();
+    _cmd_run_captured("i=0; while [ $i -lt 9000 ]; do echo line $i; i=$((i+1)); done; echo 'error: the reason'");
+    feed_flush_pending();
+    out_mode_set(svm);
+    assert(_ntr_feed_has("error: the reason") == 1, "/run shows it too");
+    assert(_ntr_feed_has("(only the last 65536 of ") == 1, "...and says what is missing, below it, where the ring still holds it");
+    feed_clear();
+    grants_clear();
+    _cfg_shell_enabled = sven;
+    _gate_tron = svg;
+    return 0;
+}
+
+fn test_results_errors() {
+    test_group("a provider's reason reaches every surface (hoosh.cyr, 0.56.3)");
+    _ag_err_reset();
+    var b = "{\"error\":{\"message\":\"upstream provider returned HTTP 400: Unsupported parameter: 'max_tokens'\",\"type\":\"upstream_error\"}}";
+    _ag_err_body(502, b, strlen(b));
+    assert(_ui_contains(agent_err_msg(), "Unsupported parameter") == 1, "a blocking error's message is kept");
+    assert_eq(agent_err_code(), 502, "...with the gateway's status when the body has none");
+    b = "{\"error\":{\"message\":\"slow down\",\"code\":429}}";
+    _ag_err_body(502, b, strlen(b));
+    assert_eq(agent_err_code(), 429, "...and the provider's when it has");
+    assert(streq(agent_err_msg(), "slow down") == 1, "a second one replaces the first");
+    _ag_err_body(500, "<html>", 6);
+    assert_eq(agent_err_msg(), 0, "a body that is no JSON leaves no message, and not the last one's");
+    _ag_err_reset();
+    return 0;
+}
+
+fn test_results() {
+    test_results_blocks();
+    test_results_tools();
+    test_results_shell();
+    test_results_errors();
+    return 0;
+}

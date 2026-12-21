@@ -84,7 +84,7 @@ removed). Both drive the same dispatch loop. The prompt below is shown as `{(o> 
 {(o> /resource <uri>     read one resource into the conversation (wrapped as untrusted data)
 {(o> /prompts            list the MCP prompts daimon's hosts expose (run one as /<name>)
 {(o> @file.cyr           mention a file in a message → its contents are appended as context
-{(o> write me a quicksort   free text → a coding task → the model (agentic loop if daimon is wired)
+{(o> write me a quicksort   free text → a coding task → the model, in a loop with its tools
 {(o> /quit               exit (also /exit; Ctrl-X in the TUI, Ctrl-D at the line REPL)
 {(o> /help               everything else — /context /compact /fork /history /bookmark /thumbs /retry /edit /find /copy /reprobe; /save --json|--plain; /tools [trust]; /audit [export F]
 ```
@@ -99,7 +99,7 @@ thoth -o out.md 'draft a README'         # tee the answer to a file as well as s
 thoth --logs session.log                 # append a session log (works interactively too)
 source <(thoth --completion bash)        # tab-complete thoth's flags (bash or zsh)
 thoth gui                                # open the desktop GUI instead of the TUI
-thoth --help                             # the one-shot flag reference (thoth gui is not listed there)
+thoth --help                             # every option, and the exit codes
 ```
 
 `--logs <file>` (0.44.2) records the session — the task, each agentic round, every tool call with
@@ -115,7 +115,7 @@ slash commands; an unknown `/<name>` expands and re-dispatches. In the rich TUI,
 opens the model picker. Its rows are what each provider serves right now (hoosh 2.8.0 asks the providers live).
 Each carries the health of the routes that would serve it, as hoosh's prober reports it: ● green healthy, ● red
 unhealthy, ● amber degraded (the routes disagree), ○ disabled or unknown. It also carries its rate: your
-`[pricing.<model>]` when declared, else the gateway's own, marked `(hoosh)`. Only yours feeds the cost tally.
+`[pricing.<model>]` when declared, else the gateway's own, marked `(hoosh)`. The cost tally uses the same two, in that order.
 `/models` and `/models <provider>` print the same facts, with each model's context window, and name a provider whose
 key hoosh's catalog request was refused with. thoth also **reads *and edits*** the project it was launched in: the agent has
 default-on jailed `read_file` / `list_dir` / `search` tools (reads and greps confined to the launch directory,

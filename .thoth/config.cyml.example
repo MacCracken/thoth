@@ -112,12 +112,13 @@ model = "claude-haiku-5-5"
 # independent — lower token use, no memory).
 # history = true
 
-# Agentic tool-calling. Default: true — when the [daimon] seam is wired, free-text
-# turns become a LOOP: thoth advertises daimon's MCP tools to the model, the model
-# decides which to call, thoth executes each through daimon (every call gated by
-# t-ron), feeds the results back, and repeats until the model answers. Agentic
-# turns are non-streaming. Set to false to keep plain single-shot turns even when
-# daimon is wired (tools are not advertised; the model just answers).
+# Agentic tool-calling. Default: true. A free-text turn is a LOOP: thoth offers the
+# model its own tools (read_file, list_dir and search always; edit, shell and the
+# others when enabled) and, when [daimon] is wired, daimon's MCP tools after them.
+# The model decides which to call, thoth runs each (MCP calls, edits and commands
+# through t-ron), feeds the results back, and repeats until the model answers. It
+# streams. The list has 32 KB of room: what does not fit is left out and named.
+# Set to false for plain single-shot turns (no tools; the model just answers).
 # tools = true
 
 # max_iters — how many TOOL ROUNDS one agentic turn may take (0.40.0). Default 8,
@@ -288,11 +289,10 @@ model = "claude-haiku-5-5"
 #
 # ⚠ THIS IS ONLY AS GOOD AS THE GATEWAY'S USAGE REPORTING, AND thoth SAYS SO.
 # thoth does not meter itself; it folds in whatever `usage` the gateway reports.
-# hoosh (re-checked at 2.6.10) sends NO usage frame on the STREAMING path and `[hoosh].stream`
-# defaults ON — so on the default path the tally never advances and the ceiling
-# can never be reached. thoth announces that once per session and marks the
-# `/state` row "NOT ENFORCEABLE" rather than letting you believe you are covered.
-# Set `[hoosh].stream = false` to make a token budget live.
+# hoosh >= 2.8.0 reports it on streams and blocking turns alike. With an older one
+# a streamed turn counts nothing and the ceiling can never be reached: thoth says so
+# once per session and marks the `/state` row "NOT ENFORCEABLE". There,
+# `[hoosh].stream = false` makes a token budget live.
 #
 # ⚠ A COST ceiling needs a price. Cost is tokens x `[pricing.<model>]`, and since
 # 0.54.3 a model with no declared rate takes the gateway's own figure for each
@@ -666,8 +666,11 @@ model = "claude-haiku-5-5"
 #   - Built-ins always win — an alias named like a real command (read, run, …) never fires.
 #   - An alias to /run, /write, or /call still passes through the SAME t-ron authorization
 #     gate (the expansion is re-dispatched normally — aliases can't bypass security).
-#   - An alias may NOT expand to `/tools trust` or `/allow` (authority must be typed by you):
-#     the line is refused whole (0.51.0).
+#   - An alias may NOT expand to `/tools trust`, `/allow`, `/save` or `/audit export`: those must
+#     be typed by you, and the line is refused whole. So is one whose text holds a control byte, or
+#     that comes to more than 16383 bytes with its arguments.
+#   - A repository's alias does not read the `@files` it names: they stay as text.
+#   - Aliases are for a session. `thoth '/ship'` on the command line sends the words to the model.
 #   - Recursion is bounded: an alias-to-alias chain is capped (a cycle is refused, not hung).
 #   - Values are taken VERBATIM (no shell/escape processing). Duplicate keys: the first wins.
 #   - The table is capped at 64 aliases; an alias name is at most 255 chars.
@@ -745,8 +748,8 @@ model = "claude-haiku-5-5"
 # read_roots = ["/home/you/Repos/otherrepo"]      # absolute roots readable from every startup
 # map = true                                      # the project-map hint on every turn (default on)
 
-# The [shell] table arms the model-invokable `shell` tool (0.16.0; ADR-0014). When enabled AND the
-# [daimon] seam is wired (agentic turns only), thoth advertises a `shell` tool to the backing model:
+# The [shell] table arms the model-invokable `shell` tool (0.16.0; ADR-0014). When enabled, thoth
+# advertises a `shell` tool to the backing model on agentic turns, with or without [daimon]:
 # the model can propose a shell command, thoth runs it under a timeout, captures the combined
 # stdout+stderr, and feeds the result back. This is DISTINCT from /run (the human's own shell escape,
 # gated as thoth_run) — the model's shell is gated under the SEPARATE reserved name `thoth_shell`, so a
@@ -765,7 +768,7 @@ model = "claude-haiku-5-5"
 #                partial output kept (default 30000 = 30s; clamped to 600000). Esc stops one sooner (0.52.0 —
 #                the TUI's tool phase, the window at any time): the same group kill, the partial output kept,
 #                the result naming the operator's stop; the same bound governs a captured /run.
-#   max_output — max bytes of captured output surfaced to the model; more is truncated with a marker
+#   max_output — max bytes of captured output surfaced to the model; of more, the END is kept, with a marker
 #                (default 65536 = 64 KiB; clamped to 1048576). Binary NUL bytes are scrubbed to spaces.
 #   env        — names of environment variables a command gets besides the ones it always does (0.56.2). GLOBAL-ONLY.
 #                Every command thoth runs (this tool, /run, [verify], [hooks]) gets your PATH, HOME, USER, LOGNAME, SHELL,

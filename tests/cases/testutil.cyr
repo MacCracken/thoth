@@ -103,3 +103,21 @@ fn _t_fd0_restore() {
     #endif
     return 0;
 }
+
+# _t_fd0_bytes (0.56.3): `s` on stdin, then its end, for code that reads keys. Undone by _t_fd0_restore.
+fn _t_fd0_bytes(s) {
+    #ifndef CYRIUS_TARGET_AGNOS
+    var p[8];
+    if (sys_pipe(&p) < 0) { return 0 - 1; }
+    var n = strlen(s);
+    if (sys_write(load32(&p + 4), s, n) != n) { return 0 - 1; }
+    file_close(load32(&p + 4));
+    if (sys_dup2(0, _T_FD0_PARK) < 0) { return 0 - 1; }
+    sys_dup2(load32(&p), 0);
+    file_close(load32(&p));
+    return 0;
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 0 - 1;
+    #endif
+}

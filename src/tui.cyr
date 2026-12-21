@@ -58,6 +58,8 @@ var KEY_FIND = 28;            # Ctrl-F — enter feed search (0.18.4)
 var KEY_ESC = 29;             # a lone Esc (best-effort) — closes search; a no-op elsewhere (0.18.4)
 var KEY_REPROBE = 30;         # Ctrl-R — re-probe hoosh reachability (0.19.3)
 var KEY_PICK = 31;            # Ctrl-P — open the model-picker palette (0.24.0)
+var KEY_DEL = 32;             # Delete — the character at the cursor (0.56.3)
+var KEY_UTF8 = 33;            # one typed character outside ASCII: its bytes are in _tui_key_utf (0.56.3)
 
 # Focus targets (which surface the nav keys drive when the tree is shown).
 var FOCUS_COMPOSER = 0;
@@ -117,12 +119,13 @@ fn led_cursor_line() {
     while (i < _comp_cur) { if (load8(_composer + i) == 10) { n = n + 1; } i = i + 1; }
     return n;
 }
-# led_cursor_col: column within the cursor's logical line = bytes since the last '\n'.
+# led_cursor_col: column within the cursor's logical line = characters since the last '\n' (0.56.3: it counted bytes, and the caret sat
+# one cell right of the text for every accent).
 fn led_cursor_col() {
     var c = 0;
     var i = 0;
     while (i < _comp_cur) {
-        if (load8(_composer + i) == 10) { c = 0; } else { c = c + 1; }
+        if (load8(_composer + i) == 10) { c = 0; } elif ((load8(_composer + i) & 192) != 128) { c = c + 1; }
         i = i + 1;
     }
     return c;
@@ -148,6 +151,17 @@ fn led_line_len(li) {
     while ((e < _comp_len) && (load8(_composer + e) != 10)) { e = e + 1; }
     return e - s;
 }
+# led_line_cols: the columns logical line `li` takes. _led_off: the byte `cols` columns on from `at`, no further than the line's end.
+fn led_line_cols(li) {
+    var i = led_line_start(li);
+    var c = 0;
+    while ((i < _comp_len) && (load8(_composer + i) != 10)) { if ((load8(_composer + i) & 192) != 128) { c = c + 1; } i = i + 1; }
+    return c;
+}
+fn _led_off(at, cols) {
+    while ((cols > 0) && (at < _comp_len) && (load8(_composer + at) != 10)) { at = _led_next(at); cols = cols - 1; }
+    return at;
+}
 # led_up / led_down: move the cursor up/down one VISUAL (physical, soft-wrapped) row, keeping the same visual
 # column where possible. Return 1 if it moved, 0 at the top/bottom PHYSICAL edge — so the TUI loop falls
 # through to input-history recall only at the true top/bottom of the wrapped composer (0.25.1; was per-logical-
@@ -166,11 +180,10 @@ fn led_down() {
 }
 
 # --- composer soft-wrap: the PHYSICAL-row model (0.25.1) -------------------
-# A logical line of L bytes wraps across _comp_line_rows = L/avail + 1 physical rows. avail = cols - 6 (cols
+# A logical line of L characters wraps across _comp_line_rows = L/avail + 1 physical rows. avail = cols - 6 (cols
 # 1..5 are the "{(o> " prompt / continuation indent, plus one trailing safety column so a full row never
-# auto-wraps at the terminal edge). Wrapping is byte-based (matches the pre-0.25.1 byte cursor model and the
-# feed's glyph-width-1 limit) — a multibyte glyph straddling a wrap boundary may render as a replacement
-# char; acceptable, documented, no regression from the old horizontal-scroll clamp which severed the same way.
+# auto-wraps at the terminal edge). A character counts as one column, as in the feed, so a CJK one, which a terminal draws two
+# wide, still puts the caret short. (Through 0.56.2 a byte was a column, and a wrap could cut a character in two.)
 fn _comp_avail() {
     var a = _tui_cols - 6;
     if (a < 1) { a = 1; }
@@ -182,7 +195,7 @@ fn _comp_total_rows() {
     var n = led_lines();
     var total = 0;
     var li = 0;
-    while (li < n) { total = total + ((led_line_len(li) / a) + 1); li = li + 1; }
+    while (li < n) { total = total + ((led_line_cols(li) / a) + 1); li = li + 1; }
     return total;
 }
 # _comp_cursor_prow: the cursor's absolute physical row (0-based) within the whole composer.
@@ -191,7 +204,7 @@ fn _comp_cursor_prow() {
     var cl = led_cursor_line();
     var before = 0;
     var j = 0;
-    while (j < cl) { before = before + ((led_line_len(j) / a) + 1); j = j + 1; }
+    while (j < cl) { before = before + ((led_line_cols(j) / a) + 1); j = j + 1; }
     return before + (led_cursor_col() / a);
 }
 # _comp_prow_to_offset: the buffer offset for absolute physical row `prow` at visual column `vcol` (clamped to
@@ -202,13 +215,8 @@ fn _comp_prow_to_offset(prow, vcol) {
     var acc = 0;
     var li = 0;
     while (li < n) {
-        var h = (led_line_len(li) / a) + 1;
-        if ((acc + h) > prow) {
-            var col = (prow - acc) * a + vcol;
-            var ll = led_line_len(li);
-            if (col > ll) { col = ll; }
-            return led_line_start(li) + col;
-        }
+        var h = (led_line_cols(li) / a) + 1;
+        if ((acc + h) > prow) { return _led_off(led_line_start(li), (prow - acc) * a + vcol); }
         acc = acc + h;
         li = li + 1;
     }
@@ -387,6 +395,17 @@ fn led_feed(key, ch) {
         }
         return ACT_NONE;
     }
+    if (key == KEY_DEL) {                          # 0.56.3: a whole character, as Backspace takes one
+        if (_comp_cur < _comp_len) {
+            var dto = _led_next(_comp_cur);
+            var dn = dto - _comp_cur;
+            var di = _comp_cur;
+            while (di < (_comp_len - dn)) { store8(_composer + di, load8(_composer + di + dn)); di = di + 1; }
+            _comp_len = _comp_len - dn;
+            store8(_composer + _comp_len, 0);
+        }
+        return ACT_NONE;
+    }
     if (key == KEY_LEFT) { if (_comp_cur > 0) { _comp_cur = _led_prev(_comp_cur); } return ACT_NONE; }
     if (key == KEY_RIGHT) { if (_comp_cur < _comp_len) { _comp_cur = _led_next(_comp_cur); } return ACT_NONE; }
     if (key == KEY_HOME) { _comp_cur = 0; return ACT_NONE; }
@@ -402,6 +421,14 @@ fn led_feed(key, ch) {
     return ACT_NONE;
 }
 
+# led_utf8 (0.56.3): insert the character _tui_read_utf8 read, whole or not at all: half of one is a request the gateway refuses.
+fn led_utf8() {
+    if (_composer == 0) { led_reset(); }
+    if ((_comp_len + _tui_key_utf_n) > (COMPOSER_CAP - 1)) { return 0; }
+    var i = 0;
+    while (i < _tui_key_utf_n) { led_feed(KEY_CHAR, load8(&_tui_key_utf + i) & 255); i = i + 1; }
+    return 0;
+}
 # led_insert_cstr: insert NUL-terminated `s` at the cursor via the tested led_feed KEY_CHAR path
 # (byte-by-byte; excess dropped at COMPOSER_CAP by led_feed's own guard). Returns bytes inserted.
 # Used by @file Tab completion (0.21.1). PURE (mutates the composer).
@@ -562,6 +589,7 @@ fn tui_active() {
 # keys (or exit/toggles break under kitty). Enter (13) + any modifier inserts a newline —
 # this is the Shift+Enter path. Ctrl-letters report the UNSHIFTED letter codepoint.
 fn _tui_kitty_u(cp, modk) {
+    if (cp == 27) { return KEY_ESC; }           # 0.56.3: Esc, which find and the picker close on
     if (cp == 13) {                          # Enter
         if (modk >= 2) { return KEY_NEWLINE; }  # Shift/Alt/Ctrl+Enter -> newline
         return KEY_ENTER;                       # bare CSI 13 u (defensive; plain Enter stays legacy)
@@ -585,7 +613,7 @@ fn _tui_kitty_u(cp, modk) {
         if (cp == 98) { return KEY_WORD_LEFT; }     # Alt-b -> word left
         if (cp == 102) { return KEY_WORD_RIGHT; }   # Alt-f -> word right
     }
-    return KEY_NONE;                          # Esc (27) + unmapped combos -> ignore
+    return KEY_NONE;                          # unmapped combos -> ignore
 }
 
 # _tui_csi_final: map a parsed CSI sequence (final byte `final`, params p1 / p2; p2 == -1
@@ -594,6 +622,7 @@ fn _tui_kitty_u(cp, modk) {
 # CSI-u keys (final 'u'). Unmodified arrows and the legacy '~'/'A'/'B' forms keep their
 # exact prior behavior, so a non-kitty terminal decodes byte-identically to before.
 fn _tui_csi_final(final, p1, p2) {
+    if (p2 > 0) { p2 = ((p2 - 1) & 63) + 1; }   # 0.56.3: kitty adds 64 for CapsLock and 128 for NumLock, and with NumLock on Right went a word and Ctrl-C did nothing
     if (final == 65) { if (p2 == 2) { return KEY_SCROLL_UP; } return KEY_UP; }     # 'A' Up / Shift+Up (mod 2)
     if (final == 66) { if (p2 == 2) { return KEY_SCROLL_DOWN; } return KEY_DOWN; } # 'B' Down / Shift+Down (mod 2)
     if (final == 67) { if (p2 >= 3) { return KEY_WORD_RIGHT; } return KEY_RIGHT; }  # 'C' Right / Ctrl|Alt+Right (mod>=3) -> word (0.17.1)
@@ -601,6 +630,9 @@ fn _tui_csi_final(final, p1, p2) {
     if (final == 72) { return KEY_HOME; }                                           # 'H'
     if (final == 70) { return KEY_END; }                                            # 'F'
     if (final == 126) {                                                             # '~' (p1 is the parsed int)
+        if ((p1 == 1) || (p1 == 7)) { return KEY_HOME; }                            # CSI 1~ (tmux, the Linux console), 7~ (rxvt) (0.56.3)
+        if (p1 == 3) { return KEY_DEL; }
+        if ((p1 == 4) || (p1 == 8)) { return KEY_END; }
         if (p1 == 5) { return KEY_PGUP; }                                           # CSI 5~ PageUp
         if (p1 == 6) { return KEY_PGDN; }                                           # CSI 6~ PageDown
         if (p1 == 200) { return KEY_PASTE; }                                        # CSI 200~ bracketed-paste BEGIN (0.17.0)
@@ -891,7 +923,32 @@ fn tui_read_key() {
         return k;
     }
     if ((b >= 32) && (b < 127)) { _tui_key_ch = b; return KEY_CHAR; }
+    if ((b & 255) >= 194) { return _tui_read_utf8(b & 255); }
     return KEY_NONE;
+}
+
+# _tui_read_utf8 (0.56.3): `b` leads a character outside ASCII. Its other bytes come with it, so a wait short of a key press is
+# enough. They used to be dropped one by one: `café naïve` typed was sent as `caf nave`. What is no character, and a C1 control, stays out.
+var _tui_key_utf[8];
+var _tui_key_utf_n = 0;
+fn _tui_read_utf8(b) {
+    var need = 1;
+    if (b >= 240) { need = 3; } elif (b >= 224) { need = 2; }
+    if (b > 244) { return KEY_NONE; }
+    store8(&_tui_key_utf, b);
+    var c[8];
+    var i = 1;
+    while (i <= need) {
+        if (_tui_getb_timed(&c, TUI_ESC_SEQ_MS) == 0) { return KEY_NONE; }
+        var t = load8(&c) & 255;
+        if ((t & 192) != 128) { _tui_push(t); return KEY_NONE; }
+        store8(&_tui_key_utf + i, t);
+        i = i + 1;
+    }
+    _tui_key_utf_n = need + 1;
+    if (_json_utf8_len(&_tui_key_utf, 0, _tui_key_utf_n) != _tui_key_utf_n) { return KEY_NONE; }
+    if (_c1_at(&_tui_key_utf, 0, _tui_key_utf_n) != 0) { return KEY_NONE; }
+    return KEY_UTF8;
 }
 
 # _tui_scroll_region: set DECSTBM to rows [top,bot] (1-indexed) — ESC[top;botr.
@@ -1291,7 +1348,7 @@ fn _tui_draw_search_hint() {
 
 # _tui_park_search: park the cursor at the query caret inside the input (after "{(o> find: " + the query).
 fn _tui_park_search() {
-    var col = 12 + fsearch_qlen();                # "{(o> " is 5 cols and "find: " 6 more, so the query starts at col 12
+    var col = 12 + fsearch_qcols();               # "{(o> " is 5 cols and "find: " 6 more, so the query starts at col 12
     if (col > _tui_cols) { col = _tui_cols; }
     frame_move(tui_composer_top(_tui_rows, _comp_total_rows(), _tui_show_status), col);
     return 0;
@@ -1370,6 +1427,12 @@ fn tui_search_from_cmd(q, qlen) {
 # query (incremental); edit==0 navigates (bare n/N). KEY_EOF must tear the loop down (else the modal
 # shadows the normal EOF exit -> busy-spin). Esc/Ctrl-C close. Enter commits (edit) or jumps (nav).
 fn _tui_search_key(key) {
+    if (key == KEY_UTF8) {
+        var ui = 0;
+        while (ui < _tui_key_utf_n) { fsearch_query_push(load8(&_tui_key_utf + ui) & 255); ui = ui + 1; }
+        _fsearch_edit = 1; _tui_search_after_query();
+        return 0;
+    }
     if (key == KEY_EOF) { _tui_search_exit(); _tui_running = 0; return 0; }
     if ((key == KEY_CTRLC) || (key == KEY_ESC)) { _tui_search_exit(); return 0; }
     if (_fsearch_edit == 1) {
@@ -1793,7 +1856,7 @@ fn _tui_draw_composer_paint() {
     var lastlen = 0;
     while ((li < n) && (p < H)) {
         var ls = led_line_start(li);
-        var ll = led_line_len(li);
+        var ll = led_line_cols(li);
         var segs = (ll / a) + 1;
         var sg = 0;
         while ((sg < segs) && (p < H)) {
@@ -1804,7 +1867,7 @@ fn _tui_draw_composer_paint() {
                 var segstart = sg * a;
                 var shown = ll - segstart;
                 if (shown > a) { shown = a; }
-                if (shown > 0) { emit_n(led_buf() + ls + segstart, shown); }
+                if (shown > 0) { var sb = _led_off(ls, segstart); emit_n(led_buf() + sb, _led_off(sb, shown) - sb); }
                 lastrow = top + p;
                 lastlen = shown;
                 if (lastlen < 0) { lastlen = 0; }
@@ -2655,9 +2718,9 @@ fn _tui_tree_key(key) {
     elif (key == KEY_ENTER) { _tui_tree_enter(); }
     elif (key == KEY_CTRLC) { _tui_running = 0; }
     elif (key == KEY_EOF) { _tui_running = 0; }
-    elif (key == KEY_CHAR) {
+    elif ((key == KEY_CHAR) || (key == KEY_UTF8)) {
         _tui_focus = FOCUS_COMPOSER;
-        led_feed(KEY_CHAR, _tui_key_ch);
+        if (key == KEY_UTF8) { led_utf8(); } else { led_feed(KEY_CHAR, _tui_key_ch); }
         tui_draw_composer();
     }
     return 0;
@@ -3188,7 +3251,8 @@ fn tui_loop() {
                 }
             } else {
                 var before_h = tui_composer_height(_tui_rows, _comp_total_rows(), _tui_show_status);
-                var act = led_feed(key, _tui_key_ch);
+                var act = ACT_NONE;
+                if (key == KEY_UTF8) { led_utf8(); } else { act = led_feed(key, _tui_key_ch); }
                 if (act == ACT_SUBMIT) {
                     var stored = inhist_push(led_buf(), led_len());   # record (ignoredups, skip-empty)
                     if (stored == 1) { inhist_persist_save(); }       # 0.11.2: mirror to [history].file if active

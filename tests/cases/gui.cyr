@@ -3710,3 +3710,43 @@ fn test_gmd_index() {
     _gfeed_live_n = 0;
     return 0;
 }
+
+# Esc in an idle window (0.56.3): the first asks, the second closes.
+fn test_gesc() {
+    test_group("Esc asks before it closes the window (ginput.cyr, 0.56.3)");
+    gesc_reset(); _gesc_turn_end = 0;
+    assert_eq(gesc_press(10000), 0, "the first Esc closes nothing");
+    assert_eq(gesc_asked(10500), 1, "...and asks");
+    gcomp_reset(); gcomp_append(0x68);
+    var cmds = gframe_build(900, 600);
+    assert(_gask_find_text(cmds, "Esc again closes the window") != 0, "...over a draft too");
+    assert_eq(gcomp_len(), 1, "...which is still there");
+    assert_eq(gesc_press(10900), 1, "the second closes");
+    gesc_reset();
+    gesc_press(20000);
+    assert_eq(gesc_press(23500), 0, "a second one too late asks again");
+    gesc_reset();
+    gesc_press(30000); gesc_reset();
+    assert_eq(gesc_press(30100), 0, "a key between them starts over");
+    gesc_turn_ended(40000);
+    assert_eq(gesc_press(40300), 0, "a stop pressed just after the turn ended");
+    assert_eq(gesc_asked(40301), 0, "...asks nothing");
+    assert_eq(gesc_press(40600), 0, "...however often it is pressed");
+    gesc_press(41100);
+    assert_eq(gesc_asked(41101), 1, "after a second it is the window's key again");
+    gesc_reset(); _gesc_turn_end = 0;
+    gcomp_reset();
+    cmds = gframe_build(900, 600);
+    assert_eq(_gask_find_text(cmds, "Esc again closes the window"), 0, "and the question goes when it lapses");
+    # a refusal the provider explained is the notice, not "is hoosh reachable?"
+    session_reset(); gturn_notices_clear(); _hoosh_finish = 0;
+    var b = "{\"error\":{\"message\":\"Your prepayment credits are depleted.\",\"code\":402}}";
+    gturn_begin("hi");
+    session_bump_turn();
+    _ag_err_body(502, b, strlen(b));
+    gturn_settle(); gturn_end();
+    assert_eq(gturn_failed(), 0, "a refusal is no unreachable gateway");
+    assert(streq(gturn_note_text(), "the request was refused: Your prepayment credits are depleted.") == 1, "...and gives the provider's words");
+    _ag_err_reset(); gturn_notices_clear(); session_reset();
+    return 0;
+}
