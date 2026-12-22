@@ -74,3 +74,14 @@ turn, and streams as one. What the model says while a command runs, such as a `/
 
 The checkpoint store learned where it is at the same time. It was one per process, keyed by relative paths. An editor's thoth works in each session's directory in turn, so the checkpoint directory was made in the first project only, and every edit of an existing file in a
 second project was refused. Each checkpoint now records its project. The directory is made per project, and `/rewind` lists and undoes the writes of the project it is asked in.
+
+## 0.62.4 update — the model and the persona, chosen in the editor
+
+`session/new`, `session/load` and `session/resume` answer with two config options, `model` and `persona`, and `session/set_config_option` changes them. ACP is retiring session modes in favour of these, so thoth sends no modes.
+
+- **The choice belongs to the session.** thoth has one model and one persona in force at a time, and an editor's process has many sessions. A choice is kept on the conversation, written to the store with it, and put in force when a prompt of that session starts.
+  The terminal and the window do not read it. A session nobody chose for follows the configuration, and is told with `config_option_update` when that moves.
+- **A choice may come during a turn.** The protocol allows it, and it changes nothing the turn uses, so it is the one request answered while a prompt runs. The turn ends with the model and persona it began with.
+- **A session does not wait for the gateway.** The list of models is a network request. The session is answered with what is known, and the list follows as an update. It is kept for a minute, and a list that cannot be read again leaves the last one standing, and says so.
+- **Only what was offered can be chosen:** a model the gateway lists, the configured one, or the one in use, and an archetype avatara has. The editor is always shown a value that is among the choices.
+- **Two processes on one store.** A choice made in one is taken by the other where the other made none, and the editor is told before the next turn. Where both chose, each keeps its own, and the later save is what the store holds.

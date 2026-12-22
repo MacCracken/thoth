@@ -329,7 +329,7 @@ fn test_acp_sessions() {
     assert_eq(_acp_mcp_unused, 1, "an offered MCP server is counted, to be announced");
     # 0.62.0: no table, so no end to it but memory: the hundredth session is found as the first was.
     var k = 0;
-    while (k < 100) { acp_test_line("{\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}"); k = k + 1; }
+    while (k < 100) { _at_clear(); acp_test_line("{\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}"); k = k + 1; }
     assert_eq(conv_count(), c0 + 102, "a hundred more sessions");
     return 0;
 }
@@ -943,7 +943,7 @@ fn test_acp_history() {
     var ps = _at_pos("\"text\":\"let me look\"");
     var pc = _at_pos("\"toolCallId\":\"past-1-0\",\"title\":\"read_file\",\"name\":\"read_file\",\"kind\":\"read\",\"status\":\"completed\"");
     var pr = _at_pos("\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hi back\"}");
-    var pe = _at_pos("\"id\":9,\"result\":{}");
+    var pe = _at_pos("\"id\":9,\"result\":{\"configOptions\":[");
     assert(pu >= 0, "what the operator said is replayed as theirs");
     assert((pu < pt) && (pt < ps) && (ps < pc) && (pc < pr) && (pr < pe), "...then the thinking, the words beside the call, the call, the reply, and the answer last");
     assert_eq(_at_has("\"rawInput\":{\"path\":\"a.txt\"}"), 1, "the call keeps the arguments it was made with");
@@ -987,7 +987,7 @@ fn test_acp_history() {
     ro = _append_cstr_cap(rb, ro, 4096, "\"}}");
     store8(rb + ro, 0);
     acp_test_line(rb);
-    assert_eq(_at_has("\"id\":9,\"result\":{}"), 1, "a resume answers, mcpServers or not");
+    assert_eq(_at_has("\"id\":9,\"result\":{\"configOptions\":["), 1, "a resume answers, mcpServers or not");
     assert_eq(_at_has("_message_chunk"), 0, "...and replays nothing");
     assert_eq(_at_has("available_commands_update"), 1, "...but tells the session its commands (0.62.2)");
     assert((conv_cwd(conv_find_uid(sid)) != 0) && (streq(conv_cwd(conv_find_uid(sid)), d1) == 1), "...and the session takes the new directory");
@@ -1602,6 +1602,338 @@ fn test_acp_ask() {
     return 0;
 }
 
+# --- 0.62.4: the model and the persona, as a session's config options ----------------------------------------------------------------------
+fn _ao_set(sid, opt, val) {
+    var b = alloc(2048);
+    var o = _append_cstr_cap(b, 0, 2048, "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"");
+    o = _append_cstr_cap(b, o, 2048, sid);
+    o = _append_cstr_cap(b, o, 2048, "\",\"configId\":\"");
+    o = _append_cstr_cap(b, o, 2048, opt);
+    o = _append_cstr_cap(b, o, 2048, "\",\"value\":\"");
+    o = _append_cstr_cap(b, o, 2048, val);
+    o = _append_cstr_cap(b, o, 2048, "\"}}");
+    store8(b + o, 0);
+    return b;
+}
+fn _ao_say(sid, text) {
+    var b = alloc(2048);
+    var o = _append_cstr_cap(b, 0, 2048, "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"");
+    o = _append_cstr_cap(b, o, 2048, sid);
+    o = _append_cstr_cap(b, o, 2048, "\",\"prompt\":[{\"type\":\"text\",\"text\":\"");
+    o = _append_cstr_cap(b, o, 2048, text);
+    o = _append_cstr_cap(b, o, 2048, "\"}]}}");
+    store8(b + o, 0);
+    acp_test_line(b);
+    return 0;
+}
+# _ao_turn: a turn that notes what it runs as, and may have a message arrive in it.
+var _ao_model = 0;
+var _ao_persona = 0;
+var _ao_mid = 0;
+var _ao_mid2 = 0;
+var _ao_moves = 0;
+var _ao_told = 0;                 # 1 when an update had gone out before the turn began
+fn _ao_turn(text) {
+    _ao_model = alloc(256); safe_label_copy(_ao_model, 256, hoosh_model_cur());
+    _ao_persona = persona_name();
+    _ao_told = _at_has("config_option_update");
+    _hoosh_acc_len = 5; _hoosh_finish = HOOSH_FIN_NONE;
+    if (_ao_mid != 0) { acp_test_line(_ao_mid); }
+    if (_ao_mid2 != 0) { acp_test_line(_ao_mid2); }
+    if (_ao_mid != 0) { if (streq(hoosh_model_cur(), _ao_model) == 0) { _ao_model = "moved mid-turn"; } if (streq(persona_name(), _ao_persona) == 0) { _ao_persona = "moved mid-turn"; } }
+    if (_ao_moves != 0) { _cfg_hoosh_model = _ao_moves; }
+    return 0;
+}
+fn _ao_catalog(cat, health) {
+    _hoosh_cat_canned = cat; _hoosh_cat_canned_len = strlen(cat); _hoosh_cat_canned_fail = 0;
+    _hp_canned = health; _hp_canned_len = strlen(health); _hp_canned_fail = 0;
+    _acp_cat_at = 0;
+    return 0;
+}
+fn test_acp_options() {
+    test_group("acp: the model and the persona, chosen in the editor (acp.cyr, 0.62.4)");
+    var sv_url = _cfg_hoosh_url; var sv_model = _cfg_hoosh_model; var sv_sess = session_model();
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    var sv_persona = persona_name(); var sv_p0 = _acp_persona0;
+    persona_switch("Thoth"); _acp_persona0 = 0;
+    session_set_model(0);
+    _cfg_hoosh_model = "house-model";
+    # no gateway: the model in use is all there is to offer, and nobody is asked for more
+    _cfg_hoosh_url = 0;
+    _mp_n = 0; _mp_fn = 0;
+    _at_ready();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("\"id\":2,\"result\":{\"sessionId\":\""), 1, "a new session is answered");
+    assert_eq(_at_has("\"configOptions\":[{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\""), 1, "...with its options, the model first");
+    assert_eq(_at_has("\"type\":\"select\",\"currentValue\":\"house-model\",\"options\":[{\"value\":\"house-model\",\"name\":\"house-model\"}]}"), 1, "...the configured one, the only choice");
+    assert_eq(_at_has("{\"id\":\"persona\",\"name\":\"Persona\",\"category\":\"_persona\""), 1, "...and the persona");
+    assert_eq(_at_has("\"currentValue\":\"Thoth\",\"options\":[{\"group\":\""), 1, "...thoth's own, among the traditions");
+    assert_eq(_at_has("config_option_update"), 0, "with no gateway there is no list to follow it");
+    assert_eq(_ad_count("\"group\":\""), vec_len(all_traditions()), "every tradition is a group");
+    assert_eq(_ad_count("\"value\":\""), vec_len(_acp_pnames) + 1, "...and every archetype a choice");
+    assert(vec_len(_acp_pnames) > 400, "...all of them");
+    assert_eq(_at_frames(), 2, "...in strict frames: the answer and the commands");
+    # a gateway: the answer goes first, and its list follows
+    _cfg_hoosh_url = "http://stub";
+    var cat = "{\"object\":\"list\",\"data\":[{\"id\":\"claude-x\",\"owned_by\":\"anthropic\",\"context_window\":1000000,\"pricing\":{\"input_micro_usd_per_1k\":4000,\"output_micro_usd_per_1k\":20000}},{\"id\":\"llama3\",\"owned_by\":\"ollama\"},{\"id\":\"claude-y\",\"owned_by\":\"anthropic\"},{\"id\":\"we\\\"ird\"}]}";
+    var health = "{\"providers\":[{\"provider\":\"anthropic\",\"status\":\"healthy\",\"last_check_ms\":5},{\"provider\":\"ollama\",\"status\":\"unhealthy\",\"last_check_ms\":5}],\"check_interval_secs\":30}";
+    _ao_catalog(cat, health);
+    _at_clear();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    var a = alloc(32);
+    _hex16(_at_sid(), a);
+    assert(_at_pos("\"id\":2,\"result\"") < _at_pos("config_option_update"), "the answer does not wait for the gateway: the list follows it");
+    assert(_at_pos("available_commands_update") < _at_pos("config_option_update"), "...after the commands");
+    assert_eq(_at_has("{\"group\":\"_configured\",\"name\":\"Configured\",\"options\":[{\"value\":\"house-model\",\"name\":\"house-model\",\"description\":\"Not in the gateway's list\"}]}"), 1, "a configured model the gateway does not list is still offered");
+    assert_eq(_at_has("{\"group\":\"anthropic\",\"name\":\"anthropic\",\"options\":[{\"value\":\"claude-x\",\"name\":\"claude-x\",\"description\":\"$4.00/$20.00 per M (hoosh) · 1M context\"},{\"value\":\"claude-y\",\"name\":\"claude-y\"}]}"), 1, "the gateway's are grouped by provider, with their rate and window");
+    assert_eq(_at_has("{\"group\":\"ollama\",\"name\":\"ollama\",\"options\":[{\"value\":\"llama3\",\"name\":\"llama3\",\"description\":\"unhealthy\"}]}"), 1, "...and their health when it is not good");
+    assert_eq(_at_has("{\"group\":\"_other\",\"name\":\"Other\",\"options\":[{\"value\":\"we\\\"ird\",\"name\":\"we\\\"ird\"}]}"), 1, "...those of no known provider last");
+    assert_eq(_at_frames(), 3, "...in strict frames");
+    _hoosh_cat_canned_fail = 1;
+    _at_clear();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    var b = alloc(32);
+    _hex16(_at_sid(), b);
+    assert_eq(_at_has("config_option_update"), 0, "a list just read is not asked for again");
+    assert_eq(_at_has("\"value\":\"claude-x\""), 1, "...the answer has it");
+    # hoosh's own table moving leaves the rows where they were
+    hoosh_providers_reset();
+    _at_clear();
+    acp_test_line(_ao_set(b, "model", "claude-x"));
+    assert_eq(_at_has("{\"group\":\"ollama\",\"name\":\"ollama\",\"options\":[{\"value\":\"llama3\",\"name\":\"llama3\",\"description\":\"unhealthy\"}]}"), 1, "/models rebuilding the provider table changes no group and no health here");
+    # a choice
+    assert_eq(_at_has("\"id\":31,\"result\":{\"configOptions\":[{\"id\":\"model\""), 1, "a choice is answered with the options");
+    assert_eq(_at_has("\"currentValue\":\"claude-x\""), 1, "...the model as chosen");
+    assert_eq(_at_has("\"id\":\"persona\""), 1, "...every one of them, not only the one that changed");
+    assert_eq(_at_has("\"value\":\"house-model\""), 1, "...the configured model still offered, to go back to");
+    assert_eq(_at_frames(), 1, "...in one frame: the answer says it all");
+    _at_clear();
+    acp_test_line(_ao_set(b, "persona", "Anubis"));
+    assert_eq(_at_has("\"currentValue\":\"Anubis\""), 1, "a persona is chosen the same way");
+    assert_eq(_at_has("\"currentValue\":\"claude-x\""), 1, "...and leaves the model as it was");
+    # what is refused
+    var bad = alloc(8 * 8);
+    store64(bad, _ao_set(b, "model", "gpt-nowhere"));
+    store64(bad + 8, _ao_set(b, "model", ""));
+    store64(bad + 16, _ao_set(b, "model", "default"));
+    store64(bad + 24, _ao_set(b, "persona", "anubis"));
+    store64(bad + 32, _ao_set(b, "persona", "claude-x"));
+    store64(bad + 40, _ao_set(b, "mode", "code"));
+    store64(bad + 48, "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"session/set_config_option\"}");
+    store64(bad + 56, _ao_set("0123456789abcdef", "model", "claude-x"));
+    var i = 0;
+    while (i < 8) {
+        _at_clear();
+        acp_test_line(load64(bad + i * 8));
+        assert_eq(_at_has("\"id\":31,\"error\":{\"code\":-32"), 1, load64(bad + i * 8));
+        assert_eq(_at_frames(), 1, "...once");
+        i = i + 1;
+    }
+    var hb = alloc(1024);
+    var forms = alloc(3 * 8);
+    store64(forms, "\"configId\":\"model\",\"value\":true"); store64(forms + 8, "\"configId\":\"model\""); store64(forms + 16, "\"configId\":7,\"value\":\"claude-x\"");
+    i = 0;
+    while (i < 3) {
+        _at_clear();
+        _ah_req(31, "session/set_config_option", load64(forms + i * 8));   # no sessionId
+        assert_eq(_at_has("\"error\":{\"code\":-32"), 1, "a set with no session is refused");
+        _at_clear();
+        var ho = _append_cstr_cap(hb, 0, 1024, "\"sessionId\":\"%S\",");
+        ho = _append_cstr_cap(hb, ho, 1024, load64(forms + i * 8)); store8(hb + ho, 0);
+        _ah_req(31, "session/set_config_option", hb);
+        assert_eq(_at_has("\"error\":{\"code\":-32602"), 1, "...and one whose option or value is no string");
+        i = i + 1;
+    }
+    assert_streq(_acp_model_of(conv_find_uid(b)), "claude-x", "none of it moved the session's model");
+    assert_streq(_acp_persona_of(conv_find_uid(b)), "Anubis", "...or its persona");
+    # in force where it was made, and only there
+    _acp_turn_fn = &_ao_turn;
+    _ao_say(b, "hello");
+    assert_streq(_ao_model, "claude-x", "the session's prompt goes to its model");
+    assert_streq(_ao_persona, "Anubis", "...as its persona");
+    assert(_ui_contains(persona_system_prompt(), prof_soul(persona_profile())) == 1, "...which the model is told");
+    _ao_say(a, "hello");
+    assert_streq(_ao_model, "house-model", "another session keeps the configured model");
+    assert_streq(_ao_persona, "Thoth", "...and thoth's own persona");
+    _at_clear();
+    _ao_say(b, "again");
+    assert_streq(_ao_model, "claude-x", "...and back");
+    assert_streq(_ao_persona, "Anubis", "...both");
+    assert_eq(_at_has("config_option_update"), 0, "the editor knows all this, and is not told again");
+    # while a turn runs
+    _ao_mid = _ao_set(b, "model", "llama3");
+    _ao_mid2 = _ao_set(a, "persona", "Ptah");
+    _at_clear();
+    _ao_say(b, "go");
+    assert_streq(_ao_model, "claude-x", "a choice made while a turn runs leaves that turn alone");
+    assert_streq(_ao_persona, "Anubis", "...so does one made for another session");
+    assert_eq(_ad_count("\"id\":31,\"result\":{\"configOptions\":["), 2, "...and each is answered at once");
+    assert(_at_pos("\"id\":31,\"result\"") < _at_pos("\"id\":32,\"result\":{\"stopReason\":\"end_turn\"}"), "...before the prompt is, under its own id");
+    assert_eq(_at_has("config_option_update"), 0, "...with nothing left to tell");
+    assert(_at_frames() > 0, "...in strict frames");
+    _ao_mid = "{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"session/set_config_option\",\"params\":{}}"; _ao_mid2 = _ao_set(b, "model", "nope");
+    _at_clear();
+    _ao_say(b, "go");
+    assert_streq(_ao_model, "llama3", "the next prompt runs with it");
+    assert_eq(_at_has("\"id\":31,\"error\":{\"code\":-32602"), 1, "a bad choice is refused in a turn as out of one");
+    assert_eq(_at_has("\"id\":null,\"error\":{\"code\":-32600"), 1, "...and so is one whose id is no id");
+    assert_eq(_at_has("\"id\":32,\"result\":{\"stopReason\":\"end_turn\"}"), 1, "...and the prompt keeps its own");
+    _ao_mid = 0; _ao_mid2 = 0;
+    _ao_say(a, "go");
+    assert_streq(_ao_persona, "Ptah", "the other session has the persona chosen for it");
+    # the configuration moves
+    _at_clear();
+    _ao_moves = "new-house";
+    _ao_say(a, "reloaded in this turn");
+    _ao_moves = 0;
+    assert_eq(_ad_count("config_option_update"), 1, "a configured model that moved is told, once");
+    assert_eq(_at_has("\"currentValue\":\"new-house\""), 1, "...as what it is now");
+    assert(_at_pos("config_option_update") < _at_pos("\"stopReason\""), "...before the prompt's answer");
+    _at_clear();
+    _ao_say(b, "still mine");
+    assert_streq(_ao_model, "llama3", "a session that chose is not moved by it");
+    assert_eq(_at_has("config_option_update"), 0, "...nor told");
+    _at_clear();
+    acp_test_line(_ao_set(b, "model", "new-house"));
+    assert_eq(_at_has("\"currentValue\":\"new-house\""), 1, "it can go back to the configured one");
+    # nothing configured: the gateway chooses, and that is a choice too
+    _cfg_hoosh_model = 0;
+    _at_clear();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("\"currentValue\":\"default\""), 1, "with no model configured the gateway's own choice is the value");
+    assert_eq(_at_has("{\"value\":\"default\",\"name\":\"default\",\"description\":\"The gateway chooses\"}"), 1, "...and is listed as that");
+    acp_test_line(_ao_set(_at_sid(), "model", "claude-y"));
+    _at_clear();
+    acp_test_line(_ao_set(_at_sid(), "model", "default"));
+    assert_eq(_at_has("\"currentValue\":\"default\""), 1, "...and can be gone back to");
+    # a gateway that stops answering, or names nothing
+    _acp_cat_at = 0;
+    _at_clear();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("config_option_update"), 1, "a list that could not be read again is told");
+    assert_eq(_at_has("could not be read again; this is the last one it gave"), 1, "...as the last one");
+    assert_eq(_ad_count("\"value\":\"claude-x\""), 2, "...which still stands");
+    _mp_n = 0; _mp_fn = 0;
+    _at_clear();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("only the model in use is offered"), 1, "with no list at all, that is said");
+    assert_eq(_at_has("\"options\":[{\"value\":\"default\",\"name\":\"default\",\"description\":\"The gateway chooses\"}]}"), 1, "...and the choices are the one in use");
+    _ao_catalog("{\"object\":\"list\",\"data\":[]}", health);
+    _at_clear();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("The gateway lists no models."), 1, "a gateway that lists none is not called unreadable");
+    # no health table: one flat list
+    _ao_catalog("{\"object\":\"list\",\"data\":[{\"id\":\"m1\",\"owned_by\":\"x\"},{\"id\":\"m2\"}]}", health);
+    _hp_canned_fail = 1;
+    _at_clear();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("\"options\":[{\"value\":\"default\",\"name\":\"default\",\"description\":\"The gateway chooses\"},{\"value\":\"m1\",\"name\":\"m1\"},{\"value\":\"m2\",\"name\":\"m2\"}]}"), 1, "with no provider known the list is flat, never half grouped");
+    # another thoth chose for this conversation, and this one's store has it now: the editor is told before the turn that runs with it
+    var gi = conv_find_uid(_at_sid());
+    conv_set_persona(gi, "Ptah"); conv_set_model(gi, "m2");
+    _at_clear();
+    _ao_say(_at_sid(), "hello");
+    assert_streq(_ao_model, "m2", "a model chosen elsewhere is in force");
+    assert_streq(_ao_persona, "Ptah", "...and a persona");
+    assert_eq(_ao_told, 1, "...and the editor is told before the turn that runs with them");
+    assert_eq(_ad_count("config_option_update"), 1, "...once");
+    assert_eq(_at_has("\"currentValue\":\"m2\""), 1, "...of the one");
+    assert_eq(_at_has("\"currentValue\":\"Ptah\""), 1, "...and the other");
+    # a kept persona that is gone gives way
+    conv_set_persona(gi, "Nobody Such");
+    _at_clear();
+    _ah_req(9, "session/resume", "\"sessionId\":\"%S\",\"cwd\":\"/tmp\"");
+    assert_eq(_at_has("\"id\":9,\"result\":{\"configOptions\":["), 1, "a resumed session has its options");
+    assert_eq(_at_has("\"currentValue\":\"Thoth\""), 1, "...a kept persona that no longer exists is shown as thoth's own");
+    assert_eq(_at_has("\"currentValue\":\"m2\""), 1, "...beside the model kept for it");
+    _ao_say(_at_sid(), "hello");
+    assert_streq(_ao_persona, "Thoth", "...and that is what the turn runs as");
+    _acp_turn_fn = &_at_turn;
+    _hoosh_cat_canned = 0; _hoosh_cat_canned_len = 0; _hoosh_cat_canned_fail = 0;
+    _hp_canned = 0; _hp_canned_len = 0; _hp_canned_fail = 0;
+    _mp_n = 0; _mp_fn = 0; _acp_cat_at = 0; _acp_cat_failed = 0;
+    hoosh_providers_reset();
+    persona_switch(sv_persona); _acp_persona0 = sv_p0;
+    _cfg_hoosh_url = sv_url; _cfg_hoosh_model = sv_model; session_set_model(sv_sess);
+    _at_clear();
+    out_mode_set(sv_mode);
+    return 0;
+}
+fn _hex16(s, d) { memcpy(d, s, strlen(s) + 1); return 0; }
+# The same choices in the store: kept with the conversation, and folded with another process's.
+fn test_acp_options_store() {
+    test_group("session: a session's model and persona in the store (session.cyr, 0.62.4)");
+    #ifdef CYRIUS_TARGET_WIN
+    return 0;
+    #endif
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    _ah_dir(0);
+    var p = "build/.thoth_ah/store";
+    xunlink(p); xunlink("build/.thoth_ah/store.lock");
+    session_reset(); session_history_clear(); _sess_path = 0;
+    assert_eq(sess_persist_init(p), 0, "premise: a fresh store binds");
+    _ah_say("user", "first");
+    var ci = conv_active();
+    var uid = conv_uid_of(ci);
+    conv_set_model(ci, "claude-x"); conv_set_persona(ci, "Anubis");
+    sess_persist_save();
+    session_reset(); session_history_clear(); _sess_path = 0;
+    assert(sess_persist_init(p) > 0, "premise: the store binds again");
+    ci = conv_find_uid(uid);
+    assert_streq(conv_model(ci), "claude-x", "the model comes back with the conversation");
+    assert_streq(conv_persona(ci), "Anubis", "...and the persona");
+    var fk = conv_fork(ci);
+    assert_streq(conv_model(conv_active()), "claude-x", "a fork has its model");
+    assert_streq(conv_persona(conv_active()), "Anubis", "...and its persona");
+    conv_switch(conv_find_uid(uid));
+    sess_persist_save();
+    # another process chooses, and goes on with it
+    var st[4];
+    var pid = sys_fork();
+    if (pid == 0) {
+        var oc = conv_find_uid(uid);
+        conv_set_model(oc, "llama3");
+        sess_persist_save();
+        sys_exit_group(0);
+    }
+    sys_waitpid(pid, &st, 0);
+    conv_set_persona(conv_find_uid(uid), "Ptah");
+    sess_persist_save();
+    ci = conv_find_uid(uid);
+    assert_streq(conv_model(ci), "llama3", "a model chosen elsewhere, and not here, is taken");
+    assert_streq(conv_persona(ci), "Ptah", "...and the persona chosen here stays");
+    pid = sys_fork();
+    if (pid == 0) {
+        var oc2 = conv_find_uid(uid);
+        conv_set_model(oc2, "theirs"); conv_set_persona(oc2, "Seshat");
+        conv_switch(oc2);
+        _ah_say("user", "and they went on");
+        sess_persist_save();
+        sys_exit_group(0);
+    }
+    sys_waitpid(pid, &st, 0);
+    conv_set_model(conv_find_uid(uid), "ours");
+    sess_persist_save();
+    ci = conv_find_uid(uid);
+    assert_eq(vec_len(conv_msgs(ci)), 2, "premise: their words came over");
+    assert_streq(conv_model(ci), "ours", "a choice made here is not undone by one made there");
+    assert_streq(conv_persona(ci), "Seshat", "...and what was not chosen here is theirs");
+    session_reset(); session_history_clear(); _sess_path = 0;
+    # the frames are a door
+    var bad = "THOTH-SESSION-2\t0\nCONV\t1\nt\nUID\t16\nfedcba9876543210\nMDL\t3\na\x1Bb\nPRS\t0\n\nuser\t2\nhi\n";
+    xunlink(p);
+    file_write_all(p, bad, strlen(bad));
+    sys_chmod(p, 384);
+    sess_persist_init(p);
+    assert_eq(vec_len(conv_msgs(0)), 1, "premise: that store loads");
+    assert_eq(conv_model(0), 0, "a stored model holding a control byte is left out");
+    assert_eq(conv_persona(0), 0, "...and an empty persona");
+    session_reset(); session_history_clear(); _sess_path = 0;
+    xunlink(p); xunlink("build/.thoth_ah/store.lock");
+    out_mode_set(sv_mode);
+    return 0;
+}
+
 fn test_acp() {
     test_acp_scan();
     test_acp_routing();
@@ -1616,6 +1948,8 @@ fn test_acp() {
     test_acp_commands();    # 0.62.2
     test_acp_projects();
     test_acp_ask();         # 0.62.3
+    test_acp_options();     # 0.62.4
+    test_acp_options_store();
     _acp_turn_fn = 0;
     return 0;
 }

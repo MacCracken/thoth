@@ -35,9 +35,16 @@ project it was in last ([ADR-0029](../adr/0029-an-editors-session-is-a-conversat
 | Reach a gated action | A permission request: allow once, allow for this session, or reject |
 | Let the model ask you something | A form with the question: pick a suggested answer, or type your own. Needs `[ask].enabled`, and an editor that renders forms |
 | Let the model change a file | The permission request shows the change as a diff, and the finished call shows it again. A file over 1 MiB is named instead |
+| Open the model or persona menu | The gateway's models, by provider, with their rate, window and any trouble; and every archetype, by tradition |
 | Press stop | The turn ends `cancelled`. A running command is stopped |
 | Open the history | Every session with something said in it, newest first, with its title (its first prompt) and when it was last used |
 | Reopen a past session | What was said, the thinking, each tool call with its arguments and result, and the replies, then the session takes prompts again |
+
+**Choosing the model and the persona.** Each session has its own. It starts with the model its project's configuration names and the persona thoth started with, and what you
+choose in the editor holds from the session's next prompt on. You can choose while a turn runs; that turn finishes as it began. The choice stays with the session, in `[session].file` too, so it is there
+when you reopen it. The terminal and the window do not take it up: they have a model and a persona of their own. A session you chose nothing for follows the configuration, `/reload` included, and the
+menu shows the change. The gateway's list is read when a session opens, at most once a minute, and arrives just after the session does. When it cannot be read, the menu says so and offers the model in
+use.
 
 **Slash commands.** The editor offers thoth's commands after a `/`:
 
@@ -86,7 +93,7 @@ A turn that failed, or came back with no reply and no reason, is a JSON-RPC erro
 - Reading through the editor's buffers (`fs/*`) and showing commands in its terminal (`terminal/*`) are not used. thoth reads the disk and runs
   commands itself.
 - **`mcpServers` from the editor are not connected.** thoth's tools come from daimon. It says so once, at the session's first prompt.
-- One prompt runs at a time per process. Another request during a turn is refused with `-32603` until you cancel the turn or it ends.
+- One prompt runs at a time per process. Another request during a turn, except a choice of model or persona, is refused with `-32603` until you cancel the turn or it ends.
 
 The roadmap's F13 lists the cuts still to come.
 

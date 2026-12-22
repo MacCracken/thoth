@@ -120,7 +120,8 @@ def schema_check(def_name, v):
     Client.schema_ok += 1
 
 RESULT_DEF = {'initialize': 'InitializeResponse', 'session/new': 'NewSessionResponse', 'session/prompt': 'PromptResponse',
-              'session/load': 'LoadSessionResponse', 'session/resume': 'ResumeSessionResponse', 'session/list': 'ListSessionsResponse'}
+              'session/load': 'LoadSessionResponse', 'session/resume': 'ResumeSessionResponse', 'session/list': 'ListSessionsResponse',
+              'session/set_config_option': 'SetSessionConfigOptionResponse'}
 ISO = __import__('re').compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
 
 def shape_block(c):
@@ -139,6 +140,25 @@ def shape_tool_content(c):
         raise Bad('tool content: %r' % (c,))
     shape_block(c.get('content'))
 
+def choices_of(o):
+    """A select's values, whether its choices are flat or grouped (0.62.4)."""
+    opts = o['options']
+    grouped = [('group' in x) for x in opts]
+    if any(grouped) and not all(grouped):
+        raise Bad('choices half grouped: %r' % (o['id'],))
+    if any(grouped) and (len({x['group'] for x in opts}) != len(opts) or any(not x['options'] for x in opts)):
+        raise Bad('groups: %r' % ([x['group'] for x in opts],))
+    return [v['value'] for x in opts for v in (x['options'] if 'group' in x else [x])]
+
+def shape_options(opts):
+    """What every message that carries the options must hold: all of them, each showing where it stands among its own choices."""
+    if [o['id'] for o in opts] != ['model', 'persona']:
+        raise Bad('options: %r' % ([o['id'] for o in opts],))
+    for o in opts:
+        vals = choices_of(o)
+        if o['type'] != 'select' or o['currentValue'] not in vals or len(set(vals)) != len(vals):
+            raise Bad('option %s: %r among %d' % (o['id'], o['currentValue'], len(vals)))
+
 def shape_update(u, sessions):
     if u.get('sessionId') not in sessions:
         raise Bad('update for a session nobody opened: %r' % (u.get('sessionId'),))
@@ -155,6 +175,8 @@ def shape_update(u, sessions):
         for x in cmds:
             if 'input' in x and not isinstance((x['input'] or {}).get('hint'), str):
                 raise Bad('command input: %r' % (x,))
+    if v == 'config_option_update':
+        shape_options(up['configOptions'])
     if v == 'session_info_update':
         if 'title' in up and not isinstance(up['title'], str):
             raise Bad('session_info_update title: %r' % (up,))
@@ -275,6 +297,8 @@ class Client:
                 schema_check('Error', m['error'])
             elif self.sent.get(m.get('id')) in RESULT_DEF:
                 schema_check(RESULT_DEF[self.sent[m['id']]], m['result'])
+                if 'configOptions' in m['result']:
+                    shape_options(m['result']['configOptions'])      # 0.62.4
                 if self.sent[m['id']] == 'session/new' and isinstance(m['result'].get('sessionId'), str):
                     self.sessions.add(m['result']['sessionId'])      # 0.62.2: its command list follows the answer, in the same read
         except (ValueError, KeyError, TypeError, Bad) as e:
@@ -420,7 +444,7 @@ def selected(name):
 def main():
     env = lab()
     stublog = open(LAB + '/stub.log', 'w')
-    stubenv = dict(os.environ, STUB_WATCH='agents-note-of-one,' + LAB + '/one,' + LAB + '/two')
+    stubenv = dict(os.environ, STUB_CATALOG=LAB + '/catalog.json', STUB_WATCH='agents-note-of-one,' + LAB + '/one,' + LAB + '/two')
     stub = subprocess.Popen([sys.executable, '-I', HERE + '/stubhoosh.py', str(PORT)], stdout=stublog, stderr=subprocess.STDOUT, env=stubenv)
     daimonp = None
     if DAIMON:
@@ -801,8 +825,8 @@ def run(env):
     r = c.request('session/load', {'sessionId': s, 'cwd': one, 'mcpServers': []}, secs=20)
     ups = [f['params']['update'] for f in c.frames[mark:] if f.get('method') == 'session/update']
     kinds = [u['sessionUpdate'] for u in ups]
-    hist = [f for f in c.frames[mark:] if f.get('method') == 'session/update' and f['params']['update']['sessionUpdate'] != 'available_commands_update']
-    check('...and loads it: the answer comes after the history', r and r.get('result') == {} and c.frames.index(r) > max([c.frames.index(f) for f in hist] or [0]), (r, kinds))
+    hist = [f for f in c.frames[mark:] if f.get('method') == 'session/update' and f['params']['update']['sessionUpdate'] not in ('available_commands_update', 'config_option_update')]
+    check('...and loads it: the answer comes after the history', r and set(r.get('result', {'none': 0})) <= {'configOptions'} and c.frames.index(r) > max([c.frames.index(f) for f in hist] or [0]), (r, kinds))
     users = [u['content']['text'] for u in ups if u['sessionUpdate'] == 'user_message_chunk']
     check('...what the operator said, in order', users == ['hello', 'read: only-in-one.txt'], users)
     check('...and what the model said', text_of(ups).count('hello from stub') >= 1, kinds)
@@ -815,7 +839,7 @@ def run(env):
     check('...and the model reads the conversation before it', sent and int(sent[-1]) > 3, sent[-3:])
     mark = len(c.frames)
     r = c.request('session/resume', {'sessionId': s, 'cwd': two}, secs=20)
-    check('session/resume answers with no history', r and r.get('result') == {} and not [f for f in c.frames[mark:] if f.get('method') == 'session/update' and f['params']['update']['sessionUpdate'] != 'available_commands_update'], r)
+    check('session/resume answers with no history', r and set(r.get('result', {'none': 0})) <= {'configOptions'} and not [f for f in c.frames[mark:] if f.get('method') == 'session/update' and f['params']['update']['sessionUpdate'] not in ('available_commands_update', 'config_option_update')], r)
     r = c.request('session/load', {'sessionId': '0000000000000000', 'cwd': one, 'mcpServers': []})
     check('loading a session nobody made is -32002', r and r.get('error', {}).get('code') == -32002, r)
     r = c.request('session/list', {'cursor': 'not-ours'})
@@ -889,6 +913,106 @@ def run(env):
     rsp, up, _ = c.turn(s, FREE, secs=15)
     check('an editor without forms is sent none, and the model is told nobody could be asked', 'nobody could be asked' in told() and stop_of(rsp) == 'end_turn' and c.violations == [], (told(), c.violations[:2]))
     c.close()
+
+    # --- the model and the persona, chosen in the editor (0.62.4) ----------------------------------------------------------------------
+    os.makedirs(LAB + '/home6/.thoth', exist_ok=True)
+    def config6(model):
+        open(LAB + '/home6/.thoth/config.cyml', 'w').write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "%s"\n[shell]\nenabled = true\n[session]\nfile = "%s/home6/store"\n---\n' % (PORT, model, LAB))
+    def catalog(**kw):
+        json.dump(dict({'data': [{'id': 'claude-x', 'object': 'model', 'owned_by': 'anthropic', 'context_window': 1000000},
+                                 {'id': 'llama3', 'object': 'model', 'owned_by': 'ollama'}, {'id': 'claude-y', 'object': 'model', 'owned_by': 'anthropic'}],
+                        'providers': [{'provider': 'anthropic', 'status': 'healthy', 'last_check_ms': 5}, {'provider': 'ollama', 'status': 'unhealthy', 'last_check_ms': 5}]}, **kw),
+                  open(LAB + '/catalog.json', 'w'))
+    def runs(n=1):
+        """What the last n requests to the gateway ran as: (model, the start of the system message)."""
+        got = [l[3:].rstrip('\n').split(' | ', 1) for l in open(LAB + '/stub.log', errors='replace') if l.startswith('AS ')]
+        return got[-n:]
+    def options(m):
+        """The options a message carries, by id."""
+        if m is None:
+            return {}
+        held = m.get('result', {}).get('configOptions') or m.get('params', {}).get('update', {}).get('configOptions') or []
+        return {o['id']: o for o in held}
+    def at(m):
+        return tuple(options(m).get(k, {}).get('currentValue') for k in ('model', 'persona'))
+    def choose(c, s, k, v):
+        return c.request('session/set_config_option', {'sessionId': s, 'configId': k, 'value': v})
+    def updates(frames):
+        return [f for f in frames if f.get('method') == 'session/update' and f['params']['update']['sessionUpdate'] == 'config_option_update']
+    env6 = dict(HOME=LAB + '/home6', PATH='/usr/bin:/bin', PWD=LAB + '/launch')
+    config6('stub-model')
+    catalog(wait=3)
+    c = Client(env6, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    t0 = time.time()
+    r = c.request('session/new', {'cwd': one, 'mcpServers': []})
+    took = time.time() - t0
+    s = r['result']['sessionId']
+    check('a new session offers the model and the persona', at(r) == ('stub-model', 'Thoth'), at(r))
+    check('...without waiting for a slow gateway', took < 2.5, took)
+    u = c.wait(lambda f: updates([f]) != [], 10)
+    groups = [g.get('name') for g in options(u).get('model', {}).get('options', [])]
+    check("...and the gateway's list follows, by provider", groups == ['Configured', 'anthropic', 'ollama'], groups)
+    check('...with every archetype thoth has', len(choices_of(options(u)['persona'])) > 400 if u else False)
+    catalog()
+    c.turn(s, 'hello')
+    thoths = runs()
+    check('a prompt goes to the configured model', thoths and thoths[0][0] == 'stub-model', thoths)
+    r = choose(c, s, 'model', 'claude-x')
+    check('a model is chosen', at(r) == ('claude-x', 'Thoth'), at(r))
+    r = choose(c, s, 'persona', 'Anubis')
+    check('...and a persona', at(r) == ('claude-x', 'Anubis'), at(r))
+    mark = len(c.frames)
+    c.turn(s, 'hello')
+    check('...and the next prompt goes to that model, as that persona', runs() and thoths and runs()[0][0] == 'claude-x' and runs()[0][1] != thoths[0][1], runs())
+    check('...with nothing said again to the editor that chose', updates(c.frames[mark:]) == [])
+    s2 = c.new_session(two)
+    c.turn(s2, 'hello')
+    check('another session keeps its own', runs() == thoths, runs())
+    mark = len(c.frames)
+    rid = c.prompt_async(s, 'run: true')
+    q = c.wait(lambda f: f.get('method') == 'session/request_permission', 15, mark)
+    r = choose(c, s, 'model', 'llama3')
+    early = c.wait(lambda f: f.get('id') == rid and 'method' not in f, 0, mark) is None
+    c.send({'jsonrpc': '2.0', 'id': q['id'] if q else 0, 'result': {'outcome': {'outcome': 'selected', 'optionId': 'once'}}})
+    r2 = c.wait(lambda f: f.get('id') == rid and 'method' not in f, 15, mark)
+    check('a model chosen while a turn runs is answered while it runs', early and at(r) == ('llama3', 'Anubis') and stop_of(r2) == 'end_turn', (early, at(r), r2))
+    check('...which goes on with the one it began with', [m for m, _ in runs(2)] == ['claude-x', 'claude-x'], runs(2))
+    c.turn(s, 'hello')
+    check('...and the next has the new one', runs()[0][0] == 'llama3', runs())
+    refused = [choose(c, s, *kv).get('error', {}).get('code') for kv in (('model', 'nowhere'), ('persona', 'Nobody'), ('mode', 'code'), ('model', True))]
+    check('what was not offered is refused', refused == [-32602] * 4, refused)
+    check('...a session nobody opened too', choose(c, '0123456789abcdef', 'model', 'llama3').get('error', {}).get('code') is not None)
+    config6('new-house')
+    rsp, up, _ = c.turn(s2, '/reload')
+    told6 = [x for x in up if x['sessionUpdate'] == 'config_option_update']
+    check('a configured model that moved is told to a session that follows it', len(told6) == 1 and told6[0]['configOptions'][0]['currentValue'] == 'new-house', [x['configOptions'][0]['currentValue'] for x in told6])
+    c.turn(s2, 'hello')
+    check('...and runs with it', runs()[0][0] == 'new-house', runs())
+    # a second editor on the same store
+    d = Client(env6, LAB + '/launch')
+    d.request('initialize', {'protocolVersion': 1})
+    d.sessions |= {s, s2}
+    r = d.request('session/resume', {'sessionId': s, 'cwd': one})
+    check('a session opened in another process has its model and persona', at(r) == ('llama3', 'Anubis'), at(r))
+    d.turn(s, 'hello')
+    check('...and runs with them', runs()[0][0] == 'llama3' and runs()[0][1] != thoths[0][1], runs())
+    choose(d, s, 'persona', 'Ptah')
+    c.request('session/list', {})
+    mark = len(c.frames)
+    c.turn(s, 'hello')
+    got = updates(c.frames[mark:])
+    check('a persona chosen there reaches the editor here, before the turn that runs with it', len(got) == 1 and at(got[0]) == ('llama3', 'Ptah') and c.frames[mark] is got[0], [at(x) for x in got])
+    check('...all in clean JSON-RPC', c.violations == [] and d.violations == [], (c.violations + d.violations)[:3])
+    check('...and both end cleanly', c.close() == 0 and d.close() == 0, (c.err[-200:], d.err[-200:]))
+    catalog(status=503)
+    c = Client(env6, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    s = c.new_session(one)
+    u = c.wait(lambda f: updates([f]) != [], 10)
+    check('a gateway whose list cannot be read leaves the configured model, and says why', choices_of(options(u)['model']) == ['new-house'] and 'could not be read' in options(u)['model'].get('description', '') if u else False, u and options(u)['model'])
+    check('...in clean JSON-RPC', c.close() == 0 and c.violations == [], c.violations[:3])
+    os.unlink(LAB + '/catalog.json')
 
     if DAIMON:
         c = Client(env, LAB + '/launch')

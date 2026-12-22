@@ -318,7 +318,8 @@ def main():
                 '{"jsonrpc":"2.0","id":3,"result":{"action":"accept","content":{"choice":"2"}}}', END,
                 req(13, "session/list", {}), '"sessions":[{"sessionId":"',          # 0.62.0: the session is listed, and its history replays
                 '{"jsonrpc":"2.0","id":14,"method":"session/load","params":{%s,"cwd":"%s","mcpServers":[]}}' % (sess, acph + "/work"), '"sessionUpdate":"user_message_chunk"',
-                '{"jsonrpc":"2.0","id":15,"method":"session/resume","params":{%s,"cwd":"%s"}}' % (sess, acph + "/work"), '"id":15,"result":{}',
+                '{"jsonrpc":"2.0","id":15,"method":"session/resume","params":{%s,"cwd":"%s"}}' % (sess, acph + "/work"), '"id":15,"result":{"configOptions":[',
+                '{"jsonrpc":"2.0","id":18,"method":"session/set_config_option","params":{%s,"configId":"persona","value":"Anubis"}}' % sess, '"currentValue":"Anubis"',   # 0.62.4
                 '{"jsonrpc":"2.0","id":9,"method":"session/prompt","params":{"sessionId":"nope","prompt":[]}}', "-32002",
                 "this is not json", "-32700",
                 '{"jsonrpc":"2.0","id":10,"method":"session/close","params":{}}', "-32601",

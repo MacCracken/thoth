@@ -243,6 +243,8 @@ Kept sessions (0.62.0): the driver's last section runs two processes on one `[se
 prompts and resumes it, and a relative store is refused. Once a release, check the store across surfaces by hand, with `ptydrive.py` and two binaries. A TUI conversation, then an
 editor session, then the TUI again must resume its own conversation and list the editor's. `/switch` to the editor session in the TUI and add to it, and a load in the editor must
 show what was added. The last release must read the store, and once it saves, the editor sessions leave the list, with their conversations kept.
+The model and the persona (0.62.4): the driver chooses both and reads in the stub's log (`AS <model> | …`) what each request ran as. It holds the gateway's list back for three seconds, chooses during a turn,
+moves the configured model under a session, and opens one session in two processes. `STUB_CATALOG` names the file the stub's list comes from. On AGNOS the `A` row chooses a persona.
 
 ## V-11 — The real providers
 

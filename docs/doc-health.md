@@ -6,6 +6,8 @@ type: state
 
 # Documentation Health — thoth
 
+> **The model and the persona in an editor (0.62.4)** (2026-12-21): ADR-0024's third update, `guides/acp.md` (a row, choosing, what may arrive during a turn), README (a clause), `getting-started.md` (a module row), `verification-pass.md` (V-10), the roadmap (F13's config-option bullet out), both gap-review twins (gap 6), `state.md`, CHANGELOG and the stamps.
+
 > **The model's question in an editor (0.62.3)** (2026-12-21): ADR-0020's update, `guides/acp.md` (a row, what an answer means), README (a clause), the config example (`[ask]`'s surfaces), `verification-pass.md` (V-10), the roadmap (F13's elicitation bullet out), both gap-review twins (gap 6), `state.md`, CHANGELOG and the stamps.
 
 > **An editor's commands (0.62.2)** (2026-12-21): ADR-0024's second update, `guides/acp.md` (the commands, what is refused), `getting-started.md` (a module row), `verification-pass.md` (V-10), the roadmap (F13's command bullet out), both gap-review twins (gap 6), `state.md`, CHANGELOG and the stamps.

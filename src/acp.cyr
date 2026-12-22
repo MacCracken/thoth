@@ -12,6 +12,7 @@
 #   a conversation   a session: its id is the conversation's, its directory is kept on it, and session/load replays it (0.62.0, ADR-0029)
 #   a slash command  the ones that make sense in an editor, advertised, run under a capture, their output one fenced message (0.62.2)
 #   ask_user         the model's question, as elicitation/create when the editor offers forms (0.62.3, ADR-0020's update)
+#   model, persona   the session's config options: chosen in the editor, kept on the conversation, in force from its next prompt (0.62.4)
 #
 # ⚠ STDOUT IS THE PROTOCOL, AND NOTHING ELSE MAY REACH IT. The spec makes that a MUST, and thoth has writers that ignore out_mode (emit_raw,
 # darshana, the stdlib's print). So the real stdout moves to a private fd, and fd 1 becomes stderr: a stray writer lands in the editor's log
@@ -621,12 +622,15 @@ fn _acp_session_new(params) {
     conv_set_cwd(ci, cwd);
     var id = conv_uid_of(ci);                                 # the conversation's own id, which the store keeps
     _acp_last_sid = id;
+    _acp_model_sync(ci);
     _acp_result_open();
     _acp_puts("{\"sessionId\":\"");
     _acp_esc_c(id);
-    _acp_puts("\"}}");
+    _acp_puts("\",");
+    _acp_put_options(ci);                                     # 0.62.4
+    _acp_puts("}}");
     _acp_send();
-    _acp_commands_for(id);                                    # 0.62.2: after the answer, so the editor knows the session it names
+    _acp_opened(ci);
     return 0;
 }
 # _acp_conv_of: the conversation a sessionId names, or -1. Only a conversation that has an id is a candidate: a scan never makes one.
@@ -1030,6 +1034,389 @@ fn _acp_run_cmd(ci, line, rest) {
     return "end_turn";
 }
 
+# --- the model and the persona, chosen in the editor (0.62.4) ------------------------------------------------------------------------------
+#
+# Two config options, as ACP calls them: `model`, from the gateway's catalog, and `persona`, from avatara's archetypes. thoth has one model and one
+# persona at a time, and an editor's process has many sessions, so a choice is kept on the session's conversation (session.cyr, and the store) and
+# put in force when a prompt of that session starts. A session nobody chose for has its project's configured model and the persona thoth started
+# with. A choice may come while a turn runs: it is kept at once, and the turn goes on as it began.
+#
+# The catalog is a request to the gateway, which may be slow or down, so a session is answered first with what is known, and the list follows as
+# config_option_update. The model in use is always listed, whether or not the gateway names it: a client must show where it stands.
+var ACP_CAT_FRESH_MS = 60000;     # a catalog read this recently is not asked for again
+var _acp_cat_at = 0;              # when it was last read, or 0
+var _acp_cat_failed = 0;          # 1 when the last read got nothing
+var _acp_persona0 = 0;            # the persona thoth started with: the configuration's
+var _acp_pnames = 0;              # vec of every archetype's name
+var _acp_pjson = 0;               # the persona option's choices as JSON, made once: five hundred names, by tradition
+var _acp_pjson_n = 0;
+
+fn _acp_model_configured() {
+    var m = config_hoosh_model();
+    if (m != 0) { return m; }
+    return "default";                                         # what hoosh.cyr sends when nothing is set: the gateway routes as it is configured
+}
+# _acp_model_sync: note what the configuration says for session `ci`, now that its project's is the one in force.
+fn _acp_model_sync(ci) {
+    var d = _acp_model_configured();
+    var was = conv_model_default(ci);
+    if (was != 0) { if (streq(was, d) == 1) { return 0; } }
+    var c = alloc(strlen(d) + 1);
+    if (c == 0) { return 0; }
+    memcpy(c, d, strlen(d) + 1);
+    conv_set_model_default(ci, c);
+    return 1;
+}
+fn _acp_model_of(ci) {
+    if (conv_model(ci) != 0) { return conv_model(ci); }
+    if (conv_model_default(ci) != 0) { return conv_model_default(ci); }
+    return _acp_model_configured();
+}
+# _acp_persona_of: a kept persona that no longer exists gives way to thoth's own: what the editor is told must be one of the choices.
+fn _acp_persona_of(ci) {
+    if (_acp_persona0 == 0) { _acp_persona0 = persona_name(); }   # first of all: before a session's own is ever put in force
+    var p = conv_persona(ci);
+    if (p != 0) { if (_acp_persona_known(p) == 1) { return p; } }
+    return _acp_persona0;
+}
+# _acp_choices_apply: session `ci`'s model and persona, in force.
+fn _acp_choices_apply(ci) {
+    if (conv_model(ci) != 0) { session_set_model_copy(conv_model(ci)); } else { session_set_model(0); }
+    var p = _acp_persona_of(ci);
+    if (streq(persona_name(), p) == 0) { persona_switch(p); }
+    return 0;
+}
+# The provider and the health of each row, as the catalog was read: /models and /reprobe rebuild hoosh.cyr's own table, and a row's place in it means
+# nothing after.
+var _acp_gnames = 0;              # HOOSH_PROV_MAX * HOOSH_PROV_NAME_CAP
+var _acp_gn = 0;
+var _acp_gof = 0;                 # MPICK_MAX * 8: the row's place in _acp_gnames, or -1
+var _acp_gst = 0;                 # MPICK_MAX * 8: what to say of its health (cstr), or 0
+fn _acp_row_state(i) {
+    if (mpick_keybad_at(i) > 0) { return "key rejected"; }
+    var st = mpick_state_at(i);
+    if ((st == HOOSH_PROV_HEALTHY) || (st == HOOSH_PROV_UNKNOWN)) { return 0; }
+    return hoosh_provider_state_word(st);
+}
+fn _acp_groups_take() {
+    if (_acp_gnames == 0) { _acp_gnames = alloc(HOOSH_PROV_MAX * HOOSH_PROV_NAME_CAP); }
+    if (_acp_gst == 0) { _acp_gst = alloc(MPICK_MAX * 8); }
+    if ((_acp_gof == 0) && (_acp_gst != 0)) { _acp_gof = alloc(MPICK_MAX * 8); }
+    _acp_gn = 0;
+    if ((_acp_gnames == 0) || (_acp_gof == 0)) { return 0; }
+    while ((_acp_gn < hoosh_provider_count()) && (_acp_gn < HOOSH_PROV_MAX)) {
+        safe_label_copy(_acp_gnames + _acp_gn * HOOSH_PROV_NAME_CAP, HOOSH_PROV_NAME_CAP, hoosh_provider_name_at(_acp_gn));
+        _acp_gn = _acp_gn + 1;
+    }
+    var i = 0;
+    while (i < mpick_count()) {
+        store64(_acp_gof + i * 8, mpick_provider_slot_at(i));
+        store64(_acp_gst + i * 8, _acp_row_state(i));
+        i = i + 1;
+    }
+    return 0;
+}
+fn _acp_group_of(i) {
+    if (_acp_gof == 0) { return 0 - 1; }
+    var g = load64(_acp_gof + i * 8);
+    if (g >= _acp_gn) { return 0 - 1; }
+    return g;
+}
+# _acp_catalog_refresh: read the gateway's list when it is not fresh. 1 when it was read, whatever came of it.
+fn _acp_catalog_refresh() {
+    if (seam_status(SEAM_HOOSH) == SEAM_ABSENT) { return 0; }
+    if ((_acp_cat_at != 0) && ((clock_now_ms() - _acp_cat_at) < ACP_CAT_FRESH_MS)) { return 0; }
+    if (mpick_load() == MPICK_OK) { _acp_cat_failed = 0; _acp_cat_at = clock_now_ms(); }
+    else { _acp_cat_failed = 1; _acp_cat_at = 0; }            # asked again when the next session opens; until then the last list stands
+    _acp_groups_take();
+    return 1;
+}
+fn _acp_catalog_has(id) {
+    var i = 0;
+    while (i < mpick_count()) { if (streq(mpick_id_at(i), id) == 1) { return 1; } i = i + 1; }
+    return 0;
+}
+# _acp_put_choice: one choice of a select. `desc` 0 for none.
+fn _acp_put_choice(value, desc) {
+    _acp_puts("{\"value\":\"");
+    _acp_esc_c(value);
+    _acp_puts("\",\"name\":\"");
+    _acp_esc_c(value);
+    _acp_puts("\"");
+    if (desc != 0) { _acp_puts(",\"description\":\""); _acp_esc_c(desc); _acp_puts("\""); }
+    _acp_puts("}");
+    return 0;
+}
+# _acp_model_desc: what is known of catalog row `i`: its rate (the operator's, else the gateway's), its window, and its health when that is not good.
+fn _acp_model_desc(i, dst, cap) {
+    var id = mpick_id_at(i);
+    var pb[80];
+    var n = hoosh_price_label(id, &pb, 80);
+    if (n == 0) {
+        var gp[16];
+        if (mpick_gw_price_at(i, &gp) == 1) { n = hoosh_gw_price_label(load64(&gp), load64(&gp + 8), &pb, 80); }
+    }
+    var o = 0;
+    if (n > 0) { o = _append_cstr_cap(dst, o, cap, &pb); }
+    if (_hoosh_ctx_label(mpick_ctx_at(i), &pb, 80) > 0) {
+        if (o > 0) { o = _append_cstr_cap(dst, o, cap, " \xC2\xB7 "); }
+        o = _append_cstr_cap(dst, o, cap, &pb);
+    }
+    var w = 0;
+    if (_acp_gof != 0) { w = load64(_acp_gst + i * 8); }
+    if (w != 0) {
+        if (o > 0) { o = _append_cstr_cap(dst, o, cap, " \xC2\xB7 "); }
+        o = _append_cstr_cap(dst, o, cap, w);
+    }
+    store8(dst + o, 0);
+    return o;
+}
+# _acp_put_models: the catalog rows of provider slot `slot` (-2: every row), as choices. Returns how many.
+fn _acp_put_models(slot) {
+    var db[256];
+    var n = 0;
+    var i = 0;
+    while (i < mpick_count()) {
+        if ((slot == (0 - 2)) || (_acp_group_of(i) == slot)) {
+            if (n > 0) { _acp_puts(","); }
+            if (_acp_model_desc(i, &db, 256) > 0) { _acp_put_choice(mpick_id_at(i), &db); } else { _acp_put_choice(mpick_id_at(i), 0); }
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+# _acp_unlisted: what a session must be offered although the gateway does not list it: the model it is on (`k` 0), and the configured one (1), so
+# that a session that chose another can go back. 0 when the catalog has it.
+fn _acp_unlisted(ci, k) {
+    var m = _acp_model_of(ci);
+    if (k == 1) {
+        var d = conv_model_default(ci);
+        if (d == 0) { d = _acp_model_configured(); }
+        if (streq(d, m) == 1) { return 0; }
+        m = d;
+    }
+    if (_acp_catalog_has(m) == 1) { return 0; }
+    return m;
+}
+fn _acp_put_unlisted(ci) {
+    var n = 0;
+    var k = 0;
+    while (k < 2) {
+        var m = _acp_unlisted(ci, k);
+        if (m != 0) {
+            if (n > 0) { _acp_puts(","); }
+            if (streq(m, "default") == 1) { _acp_put_choice(m, "The gateway chooses"); }
+            elif (mpick_count() > 0) { _acp_put_choice(m, "Not in the gateway's list"); }
+            else { _acp_put_choice(m, 0); }
+            n = n + 1;
+        }
+        k = k + 1;
+    }
+    return n;
+}
+fn _acp_put_model_option(ci) {
+    var cur = _acp_model_of(ci);
+    _acp_puts("{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"description\":\"In force from the next prompt.");
+    if ((_acp_cat_failed == 1) && (mpick_err() == MPICK_ERR_EMPTY)) { _acp_puts(" The gateway lists no models."); }
+    elif ((_acp_cat_failed == 1) && (mpick_count() == 0)) { _acp_puts(" The gateway's list could not be read, so only the model in use is offered."); }
+    elif (_acp_cat_failed == 1) { _acp_puts(" The gateway's list could not be read again; this is the last one it gave."); }
+    elif (mpick_unloaded() > 0) { _acp_puts(" "); _acp_int(mpick_unloaded()); _acp_puts(" more of the gateway's models are not listed."); }
+    _acp_puts("\",\"type\":\"select\",\"currentValue\":\"");
+    _acp_esc_c(cur);
+    _acp_puts("\",\"options\":[");
+    var known = 0;
+    var i = 0;
+    while (i < mpick_count()) { if (_acp_group_of(i) >= 0) { known = 1; } i = i + 1; }
+    if (known == 0) {                                         # no provider is known for any: one flat list
+        var on = _acp_put_unlisted(ci);
+        if ((on > 0) && (mpick_count() > 0)) { _acp_puts(","); }
+        _acp_put_models(0 - 2);
+        _acp_puts("]}");
+        return 0;
+    }
+    var g = 0;
+    if ((_acp_unlisted(ci, 0) != 0) || (_acp_unlisted(ci, 1) != 0)) {
+        _acp_puts("{\"group\":\"_configured\",\"name\":\"Configured\",\"options\":[");
+        _acp_put_unlisted(ci);
+        _acp_puts("]}");
+        g = 1;
+    }
+    var s = 0 - 1;                                            # the ones with no known provider come last
+    var slots = _acp_gn;
+    var k = 0;
+    while (k <= slots) {
+        s = k;
+        if (k == slots) { s = 0 - 1; }
+        var any = 0;
+        i = 0;
+        while (i < mpick_count()) { if (_acp_group_of(i) == s) { any = 1; i = mpick_count(); } i = i + 1; }
+        if (any == 1) {
+            if (g > 0) { _acp_puts(","); }
+            _acp_puts("{\"group\":\"");
+            if (s >= 0) { _acp_esc_c(_acp_gnames + s * HOOSH_PROV_NAME_CAP); } else { _acp_puts("_other"); }
+            _acp_puts("\",\"name\":\"");
+            if (s >= 0) { _acp_esc_c(_acp_gnames + s * HOOSH_PROV_NAME_CAP); } else { _acp_puts("Other"); }
+            _acp_puts("\",\"options\":[");
+            _acp_put_models(s);
+            _acp_puts("]}");
+            g = g + 1;
+        }
+        k = k + 1;
+    }
+    _acp_puts("]}");
+    return 0;
+}
+# _acp_personas: the persona choices, built once into a buffer of their own out of the frame builder, and the names beside them.
+fn _acp_personas() {
+    if (_acp_pjson != 0) { return 1; }
+    var at = _acp_on;                                         # built at the end of the frame in hand, then lifted out of it
+    var names = vec_new();
+    var tr = all_traditions();
+    var t = 0;
+    while (t < vec_len(tr)) {
+        var tn = vec_get(tr, t);
+        if (t > 0) { _acp_puts(","); }
+        _acp_puts("{\"group\":\"");
+        _acp_esc_c(tn);
+        _acp_puts("\",\"name\":\"");
+        _acp_esc_c(tn);
+        _acp_puts("\",\"options\":[");
+        var ps = by_tradition(tn);
+        var i = 0;
+        while (i < vec_len(ps)) {
+            var p = vec_get(ps, i);
+            if (i > 0) { _acp_puts(","); }
+            _acp_put_choice(prof_name(p), prof_desc(p));
+            vec_push(names, prof_name(p));
+            i = i + 1;
+        }
+        _acp_puts("]}");
+        t = t + 1;
+    }
+    var n = _acp_on - at;
+    _acp_on = at;
+    var b = alloc(n + 1);
+    if (b == 0) { return 0; }
+    memcpy(b, _acp_o + at, n);
+    _acp_pjson_n = n;
+    _acp_pnames = names;
+    _acp_pjson = b;
+    return 1;
+}
+fn _acp_persona_known(p) {
+    if (_acp_personas() == 0) { return 0; }
+    var i = 0;
+    while (i < vec_len(_acp_pnames)) { if (streq(vec_get(_acp_pnames, i), p) == 1) { return 1; } i = i + 1; }
+    return 0;
+}
+fn _acp_put_persona_option(ci) {
+    _acp_puts("{\"id\":\"persona\",\"name\":\"Persona\",\"category\":\"_persona\",\"description\":\"The archetype thoth speaks as. In force from the next prompt.\",\"type\":\"select\",\"currentValue\":\"");
+    _acp_esc_c(_acp_persona_of(ci));
+    _acp_puts("\",\"options\":[");
+    if (_acp_personas() == 1) {
+        if (_acp_room(_acp_pjson_n) == 1) { memcpy(_acp_o + _acp_on, _acp_pjson, _acp_pjson_n); _acp_on = _acp_on + _acp_pjson_n; }
+    }
+    _acp_puts("]}");
+    return 0;
+}
+# _acp_put_options: session `ci`'s options, whole, as every message that carries them must: the setup answers, a set's answer, and the update.
+fn _acp_put_options(ci) {
+    conv_set_told(ci, _acp_model_of(ci), _acp_persona_of(ci));
+    _acp_puts("\"configOptions\":[");
+    _acp_put_model_option(ci);
+    _acp_puts(",");
+    _acp_put_persona_option(ci);
+    _acp_puts("]");
+    return 0;
+}
+fn _acp_options_update(ci) {
+    var sv = _acp_sid;
+    _acp_sid = conv_uid_of(ci);
+    _acp_update_open("config_option_update");
+    _acp_puts(",");
+    _acp_put_options(ci);
+    _acp_update_close();
+    _acp_sid = sv;
+    return 0;
+}
+# _acp_options_sync: tell the editor when what it was last told no longer holds: the configuration moved under a session that follows it, or another
+# thoth chose for this conversation.
+fn _acp_options_sync(ci) {
+    _acp_model_sync(ci);
+    if ((_conv_name_same(conv_told_model(ci), _acp_model_of(ci)) == 1) && (_conv_name_same(conv_told_persona(ci), _acp_persona_of(ci)) == 1)) { return 0; }
+    return _acp_options_update(ci);
+}
+# _acp_set_option: session/set_config_option. The answer is every option as it now stands. Another message may be mid-turn above this one, so it
+# reads nothing from the store on disk then, and leaves the model and the persona in force alone.
+fn _acp_set_option(params) {
+    if ((params == 0) || (bayan_json_v_tag(params) != JTAG_OBJ)) { _acp_error(ACP_E_PARAMS, "params must be an object"); return 0; }
+    var sf = _acp_str_field(params, "sessionId");
+    var ci = 0 - 1;
+    if (_acp_busy == 1) { ci = _acp_conv_of(sf); } else { ci = _acp_conv_find(sf); }
+    if (ci >= 0) { if (conv_cwd(ci) == 0) { ci = 0 - 1; } }
+    if (ci < 0) { return _acp_no_session(sf); }
+    var id = _acp_str_field(params, "configId");
+    var v = _acp_cstr(_acp_str_field(params, "value"));
+    if ((id == 0) || (v == 0)) { _acp_error(ACP_E_PARAMS, "configId and a value, both strings, are required"); return 0; }
+    var which = 0;
+    if (str_eq_cstr(bayan_json_v_str(id), "model") == 1) {
+        which = 1;
+        var ok = _acp_catalog_has(v);
+        var k = 0;
+        while (k < 2) {
+            var u = _acp_unlisted(ci, k);
+            if (u != 0) { if (streq(v, u) == 1) { ok = 1; } }
+            k = k + 1;
+        }
+        if (ok == 0) { _acp_error(ACP_E_PARAMS, "the gateway does not list that model"); return 0; }
+    } elif (str_eq_cstr(bayan_json_v_str(id), "persona") == 1) {
+        which = 2;
+        if (_acp_persona_known(v) == 0) { _acp_error(ACP_E_PARAMS, "no such persona"); return 0; }
+    } else { _acp_error(ACP_E_PARAMS, "no such option: this agent has model and persona"); return 0; }
+    var c = alloc(strlen(v) + 1);
+    if (c == 0) { _acp_error(ACP_E_INTERNAL, "out of memory"); return 0; }
+    memcpy(c, v, strlen(v) + 1);
+    if (which == 1) { conv_set_model(ci, c); log_begin("model_switch"); log_kv_str("model", c); log_commit(SK_INFO); }
+    else { conv_set_persona(ci, c); log_begin("persona_switch"); log_kv_str("persona", c); log_commit(SK_INFO); }
+    if ((_acp_busy == 0) && (sess_persist_active() == 1) && (vec_len(conv_msgs(ci)) > 0)) {   # kept now; a session with nothing said in it is kept with its first prompt
+        var uid = conv_uid_of(ci);
+        sess_persist_save();
+        ci = conv_find_uid(uid);                              # a save folds in other processes' work, which may move it
+        if (ci < 0) { return _acp_no_session(sf); }
+    }
+    _acp_result_open();
+    _acp_puts("{");
+    _acp_put_options(ci);
+    _acp_puts("}}");
+    _acp_send();
+    return 0;
+}
+# _acp_set_option_busy: the same while a prompt runs, answered under its own id: the register holds the prompt's, which its answer still needs.
+fn _acp_set_option_busy(idv, params) {
+    var k = _acp_id_kind;
+    var iv = _acp_id_int;
+    var sv = _acp_id_str;
+    var sc = _acp_id_cap;
+    _acp_id_str = _acp_nid_str;
+    _acp_id_cap = _acp_nid_cap;
+    if (_acp_note_id(idv) == 1) { _acp_set_option(params); }
+    else { _acp_error(ACP_E_REQUEST, "id must be a number or a string"); }
+    _acp_nid_str = _acp_id_str;
+    _acp_nid_cap = _acp_id_cap;
+    _acp_id_kind = k;
+    _acp_id_int = iv;
+    _acp_id_str = sv;
+    _acp_id_cap = sc;
+    return 0;
+}
+# _acp_opened: what follows the answer that opened session `ci`: its commands, and its models when the gateway had to be asked for them.
+fn _acp_opened(ci) {
+    _acp_commands_for(conv_uid_of(ci));                       # 0.62.2: after the answer, so the editor knows the session it names
+    if (_acp_catalog_refresh() == 1) { _acp_options_update(ci); }
+    return 0;
+}
+
 # _acp_session_open: session/load (`replay` 1) and session/resume (0). The session takes the directory the client gives now.
 fn _acp_session_open(params, replay) {
     var sf = _acp_str_field(params, "sessionId");
@@ -1048,10 +1435,13 @@ fn _acp_session_open(params, replay) {
         _acp_replay();
         _acp_sid = 0;
     }
+    _acp_model_sync(ci);
     _acp_result_open();
-    _acp_puts("{}}");
+    _acp_puts("{");
+    _acp_put_options(ci);                                     # 0.62.4
+    _acp_puts("}}");
     _acp_send();
-    _acp_commands_for(conv_uid_of(ci));                       # 0.62.2
+    _acp_opened(ci);
     return 0;
 }
 
@@ -1310,6 +1700,8 @@ fn _acp_prompt(params) {
     # The id is copied already, and the prompt text is in its own buffer: the turn reads other messages through the turn arena from here on.
     conv_switch(si);
     _acp_sid = conv_uid_of(si);
+    _acp_choices_apply(si);                                   # 0.62.4
+    _acp_options_sync(si);
     _acp_busy = 1;
     _acp_tc_head = 0;
     _acp_tc_n = 0;
@@ -1346,6 +1738,8 @@ fn _acp_prompt(params) {
         }
     }
     _acp_info_update();                                        # 0.62.0: its title and time, for the editor's list
+    var now = conv_find_uid(_acp_sid);                         # 0.62.4: /reload, or the save, may have moved its model or persona
+    if (now >= 0) { _acp_options_sync(now); }
     _acp_busy = 0;
     _acp_sid = 0;
     if (stop == 0) {
@@ -1400,7 +1794,10 @@ fn _acp_handle(v) {
         }
         return 0;
     }
-    if (_acp_busy == 1) { return _acp_refuse(idv, ACP_E_INTERNAL, "a prompt is running; session/cancel it first"); }
+    if (_acp_busy == 1) {
+        if (str_eq_cstr(m, "session/set_config_option") == 1) { return _acp_set_option_busy(idv, params); }   # 0.62.4: a choice may come at any time
+        return _acp_refuse(idv, ACP_E_INTERNAL, "a prompt is running; session/cancel it first");
+    }
     if (_acp_note_id(idv) == 0) {
         _acp_error(ACP_E_REQUEST, "id must be a number or a string");
         return 0;
@@ -1417,6 +1814,7 @@ fn _acp_handle(v) {
     if (str_eq_cstr(m, "session/prompt") == 1) { return _acp_prompt(params); }
     if (str_eq_cstr(m, "session/load") == 1) { return _acp_session_open(params, 1); }        # 0.62.0 (ADR-0029)
     if (str_eq_cstr(m, "session/resume") == 1) { return _acp_session_open(params, 0); }
+    if (str_eq_cstr(m, "session/set_config_option") == 1) { return _acp_set_option(params); }   # 0.62.4
     if (str_eq_cstr(m, "session/list") == 1) {
         if ((params != 0) && (bayan_json_v_tag(params) != JTAG_OBJ) && (bayan_json_v_tag(params) != JTAG_NULL)) { _acp_error(ACP_E_PARAMS, "params must be an object"); return 0; }
         if ((params != 0) && (bayan_json_v_tag(params) == JTAG_NULL)) { params = 0; }
@@ -1743,6 +2141,9 @@ fn acp_test_reset(tap) {
     _acp_want_id = 0;
     _acp_want_kind = ACP_WANT_PERMISSION;
     _acp_elicit = 0;
+    _acp_cat_at = 0;
+    _acp_cat_failed = 0;
+    _acp_gn = 0;
     if (_ask_hook == &_acp_ask) { ask_hook_set(0); }
     _acp_got = 0;
     _acp_rlen = 0;

@@ -5,8 +5,9 @@
 # hoosh fetch). TUI-ONLY by construction: the line-mode REPL never decodes Ctrl-P and one-shot never runs the
 # loop, so the non-TUI floor is byte-identical. Modeled on the feed-search modal (fsearch.cyr + Ctrl-F).
 
-var MPICK_MAX = 256;          # max model ids held in the picker
-var MPICK_STORE = 16384;      # packed NUL-terminated id bytes
+var MPICK_MAX = 2048;         # max model ids held (0.62.4, from 256: an editor offers this list and nothing else, and a gateway with OpenRouter
+#                               behind it has about 780)
+var MPICK_STORE = 98304;      # packed NUL-terminated id bytes
 var MPICK_QCAP = 128;         # filter-query byte cap
 
 var MPICK_OK = 0;             # mpick_load outcomes (mirror hoosh_catalog_last_err + an empty case)
@@ -99,16 +100,17 @@ fn _mp_add(s) {
 
 # mpick_load: fetch hoosh's model catalog and copy the ids into storage; rebuild the (unfiltered) view.
 # Returns MPICK_OK when >= 1 model loaded, else an MPICK_ERR_* kind (transport / http / empty) for honest
-# messaging. Resets all prior picker state first. I/O (hoosh_catalog_fetch); no printing.
+# messaging. Resets all prior picker state once there is a catalog to read; a failed fetch leaves the last one (0.62.4).
+# I/O (hoosh_catalog_fetch); no printing.
 fn mpick_load() {
     mpick_init();
-    _mp_n = 0; _mp_store_off = 0; _mp_fn = 0; _mp_cur = 0; _mp_first = 0; _mp_qlen = 0;
     var data = hoosh_catalog_fetch();
     if (data == 0) {
         if (hoosh_catalog_last_err() == HOOSH_CAT_TRANSPORT) { _mp_err = MPICK_ERR_TRANSPORT; }
         else { _mp_err = MPICK_ERR_HTTP; }
         return _mp_err;
     }
+    _mp_n = 0; _mp_store_off = 0; _mp_fn = 0; _mp_cur = 0; _mp_first = 0; _mp_qlen = 0;
     # 0.47.0: the provider health table, fetched alongside the catalog (hoosh's prober's state, one GET — the
     # picker opens with it). A failed fetch leaves every row UNKNOWN and the hint says so; never a stale table.
     _mp_health_known = hoosh_providers_fetch();
@@ -189,6 +191,16 @@ fn mpick_gw_price_of(id, out) {
         i = i + 1;
     }
     return 0;
+}
+
+# mpick_gw_price_at (0.62.4): the same for the model at FILTERED index fi. PURE.
+fn mpick_gw_price_at(fi, out) {
+    if ((fi < 0) || (fi >= _mp_fn)) { return 0; }
+    var slot = load64(_mp_filt + fi * 8);
+    if (load64(_mp_gin + slot * 8) < 0) { return 0; }
+    store64(out, load64(_mp_gin + slot * 8));
+    store64(out + 8, load64(_mp_gout + slot * 8));
+    return 1;
 }
 
 # mpick_ctx_at (0.52.7): the context window of the model at FILTERED index fi, or -1. PURE.

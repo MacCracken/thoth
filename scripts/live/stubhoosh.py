@@ -31,6 +31,8 @@ with no result, a result with no call, an id used twice, over 256 messages or ov
 over it, at three bytes a token, is refused as Anthropic would, and GET /v1/models says STUB_SAYS_WINDOW, or nothing. STUB_WATCH, a comma-separated list, adds a
 `WATCH word 0|1` line for each word: whether that request carried it. STUB_COUNTS makes the usage in the replies real, four bytes to a token, with what a
 request that asks for the cache has in common with the one before it as cached tokens; without it every reply says 10 and 5.
+STUB_CATALOG names a JSON file, read at each request while it is there: {"data": [...], "providers": [...], "wait": seconds, "status": code}, what
+GET /v1/models/catalog and /v1/health/providers say. Every chat request is also logged as `AS <model> | <the first 200 characters of its system message>`.
 """
 import http.server
 import json
@@ -169,6 +171,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        say = os.environ.get("STUB_CATALOG", "")
+        if say and os.path.exists(say):
+            cat = json.load(open(say))
+            if self.path.startswith("/v1/models"):
+                time.sleep(cat.get("wait", 0))
+                if cat.get("status"):
+                    return self._json(cat["status"], {"error": {"message": "the stub was told to"}})
+                return self._json(200, {"object": "list", "data": cat["data"]})
+            if self.path.startswith("/v1/health/providers"):
+                return self._json(200, {"providers": cat.get("providers", []), "check_interval_secs": 30})
         if self.path.startswith("/v1/models"):
             return self._json(200, {"object": "list", "data": [dict({"id": "stub-model", "object": "model", "owned_by": "stub"},
                                                                         **({"context_window": int(os.environ["STUB_SAYS_WINDOW"])} if os.environ.get("STUB_SAYS_WINDOW") else {}))]})
@@ -189,6 +201,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         kind, reasoning, arg = plan(msgs)
         counts = usage(body)
         print("POST", self.path, "stream", stream, "msgs", len(msgs), "reply", kind, flush=True)
+        system = next((m.get("content") for m in msgs if m.get("role") == "system" and isinstance(m.get("content"), str)), "")
+        print("AS", body.get("model"), "|", system[:200].replace("\n", " "), flush=True)
         for w in filter(None, os.environ.get("STUB_WATCH", "").split(",")):
             print("WATCH", w, 1 if w in json.dumps(body) else 0, flush=True)
         for t in body.get("tools") or []:

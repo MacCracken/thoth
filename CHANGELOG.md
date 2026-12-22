@@ -4,6 +4,47 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.62.4] - 2026-12-21
+
+**Switch the model and the persona from your editor.** Changing the model in the middle of a session is what thoth is for, and `thoth acp` had no way to do it: an editor's session ran on whatever the configuration named. Each session now has a model menu and a persona
+menu.
+
+**What changes for you:**
+
+- **The model menu lists the gateway's models,** grouped by provider, with their rate, context window and any trouble the gateway reports. The persona menu lists every archetype, by tradition.
+- **Each session has its own choice.** It holds from the session's next prompt on, and it is there when you reopen the session. You can choose while a turn runs; that turn finishes as it began.
+- **A session you chose nothing for follows the configuration,** and the menu moves when `/reload` changes the model.
+- **The terminal's model picker (Ctrl-P) holds 2,048 models,** where it held 256.
+
+### Added
+
+- `configOptions` in the answers to `session/new`, `session/load` and `session/resume`, `session/set_config_option`, and `config_option_update` when the list arrives or something other than the editor moves a value
+  ([ADR-0024](docs/adr/0024-acp-is-a-surface-not-a-second-loop.md)'s update).
+- `[session].file` keeps a session's model and persona. 0.62.3 reads such a store and skips them, and drops them when it saves.
+
+### Changed
+
+- **A failed read of the gateway's model list leaves the last one in place** instead of emptying it. The menu says that the list is not fresh.
+
+### Known
+
+- **The terminal and the window do not take up a session's choice.** They have one model and one persona of their own.
+- **The list is read when a session opens,** at most once a minute. A model added to the gateway later shows in the next session.
+- **Each session's answer is about 95 KB,** nearly all of it the 503 archetypes, since the protocol has every message carry the whole list.
+
+### Verified
+
+- 1022 (gui) + 3157 (agent) + 2761 (core) + 1156 (tui) + 190 (render) = 8,286 assertions, 0 failures, on Linux (stdin closed, stdin open, and under a parent that reaps nothing) and under `qemu-aarch64`. A Raspberry Pi passes 8,284 (two core
+  checks do not run under its home directory), and macOS passes natively (8,224). `cyrius test`, run as CI runs it, writes 60 KB and no line over 1,317 bytes.
+- **Live:** `acp-drive.py` against the published ACP v1 schema, 174 steps and 19,479 frames. A session is answered while the gateway's list is held back three seconds; the gateway's own log shows which model and persona each prompt ran as; a choice is made during a turn;
+  the configured model moves; and two processes share one session. The same steps fail fifteen times on 0.62.3.
+- **One store under the terminal, an editor and 0.62.3:** the terminal goes on with an editor's session and keeps its persona without taking it up. With a catalog of 800 models, Ctrl-P picks the last, and an editor is sent all of them.
+- **On AGNOS** (1.58.2): the ring-3 ACP client chooses a persona: 23 steps, 75 frames, none bad. Ring 3, `--turn` and `--hostile` (0 flagged) pass, and so does `--tui` (80 checks). `--tui` failed one check when it shared the
+  machine with three other suites, the one that samples the busy indicator for under a second, and passed whole when run alone.
+- `hostile-wire.py` passes here and on the Mac, and so do `acp-drive.py` (169 steps there, with no daimon) and the line halves of `preview-drive.py` and `turn-drive.py`. Both pass whole here, and so does `cache-front.py` (85 % read from the cache, as before).
+- **The new code was broken on purpose in 32 ways,** and the tests catch all of them. The first pass let one through: nothing checked that a choice made elsewhere is told before the turn that uses it.
+- **Not run:** the real providers, iron, and a real editor.
+
 ## [0.62.3] - 2026-12-21
 
 **The model can ask you something in your editor.** With `[ask].enabled`, the model may stop and ask a question, in the terminal and the window. Under `thoth acp` there was no way to put it to you, so the model was told that nobody could be asked. An editor that

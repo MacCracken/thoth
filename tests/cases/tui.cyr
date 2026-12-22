@@ -2114,11 +2114,11 @@ fn test_mpick_disabled_route_url() {
 
 fn test_mpick_nomatch_unloaded() {
     test_group("'no matches' over a truncated catalog still says ids were not loaded (tui.cyr, 0.52.8, audit B4)");
-    var cap = 16384;
+    var cap = 65536;
     var b = alloc(cap);
     var o = _append_cstr_cap(b, 0, cap, "{\"object\":\"list\",\"data\":[");
     var i = 0;
-    while (i < 300) {
+    while (i < (MPICK_MAX + 44)) {
         if (i > 0) { o = _append_cstr_cap(b, o, cap, ","); }
         o = _append_cstr_cap(b, o, cap, "{\"id\":\"m");
         o = _append_int_cap(b, o, cap, i);
@@ -2131,7 +2131,7 @@ fn test_mpick_nomatch_unloaded() {
     _mp_n = 0; _mp_store_off = 0; _mp_qlen = 0; _mp_cur = 0; _mp_first = 0; _mp_fn = 0;
     _mp_health_known = 0;
     mpick_load_from(data);
-    _mp_push_str("m299");                                  # a model the store could not hold
+    _mp_push_str("m2091");                                 # a model the store could not hold
     var cnt = mpick_count();
     var path = "build/.thoth_t_mp_nomatch.tmp";
     var raw = alloc(4096); var vis = alloc(4096);
@@ -2143,7 +2143,7 @@ fn test_mpick_nomatch_unloaded() {
         _t_pick_read(path, raw, vis, 4096);
     }
     _tui_cols = sc;
-    assert_eq(cnt, 0, "premise: m299 is not among the 256 loaded");
+    assert_eq(cnt, 0, "premise: m2091 is not among the 2048 loaded");
     if (cap_ok == 0) {
         assert_eq(_t_vis(vis, "no matches"), 1, "premise: the hint says no matches");
         assert_eq(_t_vis(vis, "not loaded"), 1, "...and must name the 44 ids it never loaded (the model searched for may be one)");
@@ -2359,11 +2359,11 @@ fn test_tui_epoll_buf_apart() {
 # the hint's i/n covered only what loaded. The count is kept and the hint names it.
 fn test_mpick_unloaded() {
     test_group("the picker names the catalog ids it could not hold (mpick.cyr / tui.cyr, 0.52.6)");
-    var cap = 16384;
+    var cap = 65536;
     var b = alloc(cap);
     var o = _append_cstr_cap(b, 0, cap, "{\"object\":\"list\",\"data\":[");
     var i = 0;
-    while (i < 300) {
+    while (i < (MPICK_MAX + 44)) {
         if (i > 0) { o = _append_cstr_cap(b, o, cap, ","); }
         o = _append_cstr_cap(b, o, cap, "{\"id\":\"m");
         o = _append_int_cap(b, o, cap, i);
@@ -2375,9 +2375,9 @@ fn test_mpick_unloaded() {
     mpick_init();
     _mp_n = 0; _mp_store_off = 0; _mp_qlen = 0; _mp_cur = 0; _mp_first = 0; _mp_fn = 0;
     _mp_health_known = 0;
-    assert_eq(mpick_load_from(data), MPICK_OK, "a 300-id catalog loads");
+    assert_eq(mpick_load_from(data), MPICK_OK, "a catalog of 44 more than the store holds loads");
     assert_eq(mpick_total(), MPICK_MAX, "...the store holds MPICK_MAX of them");
-    assert_eq(mpick_unloaded(), 300 - MPICK_MAX, "...and counts the 44 it could not (they vanished silently, 0.52.5)");
+    assert_eq(mpick_unloaded(), 44, "...and counts the 44 it could not (they vanished silently, 0.52.5)");
     var path = "build/.thoth_pick_unl.tmp";
     var raw = alloc(4096); var vis = alloc(4096);
     var sc = _tui_cols; _tui_cols = 120;
@@ -2385,7 +2385,7 @@ fn test_mpick_unloaded() {
         _tui_draw_pick_hint(); emit_raw("\n");
         _t_fd1_restore();
         _t_pick_read(path, raw, vis, 4096);
-        assert_eq(_t_vis(vis, "1/256 +44 not loaded"), 1, "the hint names them beside the count");
+        assert_eq(_t_vis(vis, "1/2048 +44 not loaded"), 1, "the hint names them beside the count");
         assert_eq(_t_vis(vis, "⌃C close"), 1, "...and the key legend still fits");
     } else { assert(1, "fd 1 not capturable here (stated)"); }
     _tui_cols = sc;
