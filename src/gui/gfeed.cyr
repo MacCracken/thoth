@@ -724,6 +724,33 @@ fn greason_build_msg(cmds, x, cy, avail, i) {
 # pass — so the measured total height is exactly the drawn height (the bottom-anchor relies on this).
 # _gfeed_prompt: the operator's line for the turn in flight or the turn that left no trace in the history, drawn as the
 # history draws a user message. Returns the y below it.
+# _gq_label_text (0.60.0): "2 queued", and whether the last Enter found the queue full. One buffer for the frame: a draw command keeps the
+# pointer until the raster, and the next build writes it again.
+var _gq_full = 0;                 # 1 when the last Enter in a turn found the queue full (gpresent sets it)
+var _gq_label = 0;
+fn _gq_label_text() {
+    if (_gq_label == 0) { _gq_label = alloc(64); }
+    var o = 0;
+    if (steer_count() > 0) { o = fmt_int_buf(steer_count(), _gq_label); o = _append_cstr_cap(_gq_label, o, 64, " queued"); }
+    if (_gq_full == 1) { o = _append_cstr_cap(_gq_label, o, 64, " (queue is full)"); }
+    store8(_gq_label + o, 0);
+    return _gq_label;
+}
+# _gfeed_steer (0.60.0, gap 13): what the operator said to `turn` between its steps (src/steer.cyr keeps the last few), under its cards,
+# as their own words are drawn. A turn the record no longer holds draws nothing here; its words are still in what the model read.
+fn _gfeed_steer(cmds, xbase, cy, avail, turn) {
+    if (turn <= 0) { return cy; }
+    var k = 0;
+    while (k < steer_said_count()) {
+        if (steer_said_turn(k) == turn) {
+            if (cmds != 0) { gd_push_text(cmds, xbase, cy, _ui_rgb(ROLE_ACCENT), "{(o>", 0); }
+            cy = _gfeed_para(cmds, xbase + 40, cy, avail - 40, _gfeed_ink(ROLE_FG), steer_said_text(k));
+            cy = cy + GFEED_GAP;
+        }
+        k = k + 1;
+    }
+    return cy;
+}
 fn _gfeed_prompt(cmds, xbase, cy, avail) {
     if (cmds != 0) { gd_push_text(cmds, xbase, cy, _ui_rgb(ROLE_ACCENT), "{(o>", 0); }   # the owl brand glyph
     cy = _gfeed_para(cmds, xbase + 40, cy, avail - 40, _gfeed_ink(ROLE_FG), gturn_text());
@@ -755,6 +782,7 @@ fn _gfeed_flow(cmds, xbase, cy0, avail, n) {
             # RESUMED reply (turn 0) draws its persisted calls as one card instead (gtool_build_msg picks).
             var tcy = gtool_build_msg(cmds, xbase, cy, avail, i);
             if (tcy > cy) { cy = tcy + GFEED_GAP; }
+            cy = _gfeed_steer(cmds, xbase, cy, avail, session_history_turn(i));   # 0.60.0: what was said to it between its steps
             # memory strip (0.32.5): this turn's recalled sources + grounding verdict, from the session-scoped memlog
             # ring (the line/TUI ui_emit is lost under the GUI turn's OUT_NULL). y unchanged when the turn recalled nothing.
             # 0.49.0: a resumed reply draws its persisted citations as one row (no verdict — not in the store).
@@ -786,6 +814,7 @@ fn _gfeed_flow(cmds, xbase, cy0, avail, n) {
         if (gturn_prompt_landed() == 1) {
             var _tcy = gtool_build(cmds, xbase, cy, avail);
             if (_tcy > cy) { cy = _tcy + GFEED_GAP; }
+            cy = _gfeed_steer(cmds, xbase, cy, avail, session_turns());   # 0.60.0: and what the operator said to it between steps
         }
         # 0.35.0 mid-turn pump: render the LIVE streaming partial reply (the model's output so far, in _hoosh_acc —
         # populated on both SSE paths even under the GUI turn's OUT_NULL) as a provisional agent bubble that grows
@@ -1151,7 +1180,12 @@ fn gframe_build(w, h) {
     gd_push_text(cmds, 38, cty, promptc, ">", 0);                     # owl beak
     var ccx = 54;                                                      # past "{(o> " (5 cols)
     if (gcomp_len() == 0) {
-        gd_push_text(cmds, 54, cty, _ui_rgb(ROLE_FAINT), "type a message  -  Tab: panes  -  Enter: send  -  Esc twice: close", 0);
+        var ph = "type a message  -  Tab: panes  -  Enter: send  -  Esc twice: close";
+        if ((gturn_active() == 1) || (gcmd_running() == 1)) {           # 0.60.0 (gap 13): the composer is live through a turn
+            ph = "type to queue a message for the model  -  Esc or Ctrl+C: stop";
+            if (steer_count() > 0) { ph = "Up: take the queued message back  -  Esc or Ctrl+C: stop"; }
+        }
+        gd_push_text(cmds, 54, cty, _ui_rgb(ROLE_FAINT), ph, 0);
     } else {
         # 0.54.2 (G-9): the tail of a line wider than the window, with a mark for what is off to the left; the caret counts cells, not bytes.
         var ccols = (w - 54 - 8) / GR_GLYPH_W;
@@ -1170,6 +1204,13 @@ fn gframe_build(w, h) {
     }
     # the caret shows ONLY when the composer is focused (0.30.10) — a clear active-pane cue.
     if (gfocus() == GFOCUS_COMPOSER) { gd_push_rect(cmds, ccx, cty, 2, GR_GLYPH_H, _ui_rgb(ROLE_ACCENT)); }
+    if ((steer_count() > 0) || (_gq_full == 1)) {             # 0.60.0: the queue, at the composer's right end
+        var ql = _gq_label_text();
+        var qx = w - 12 - strlen(ql) * GR_GLYPH_W;
+        if (qx < 54) { qx = 54; }
+        gd_push_rect(cmds, qx - 8, cty - 2, w - qx + 8, GR_GLYPH_H + 4, _gframe_bg());
+        gd_push_text(cmds, qx, cty, _ui_rgb(ROLE_ACCENT), ql, 0);
+    }
     if (_gesc_at != 0) {                                      # 0.56.3: the first Esc asks, over a draft too
         var gt = "Esc again closes the window";
         var gx = w - 12 - strlen(gt) * GR_GLYPH_W;

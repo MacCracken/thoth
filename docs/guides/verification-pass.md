@@ -250,6 +250,26 @@ python3 -I scripts/live/cache-front.py --thoth "$PWD/build/thoth" --hoosh ../hoo
 
 Run it when anything is added to what the model is sent, or hoosh moves. V-11's `cache` scenario asks the real providers for their own count.
 
+## V-13 — A running turn within reach
+
+Whether what is typed during a turn reaches the model, whether every surface can stop one, and whether a background job is read, stopped and ended with the session. No key and no cost: the real TUI and line REPL in a pty, against
+`scripts/live/stubhoosh.py`.
+
+```bash
+python3 -I scripts/live/turn-drive.py
+```
+
+On the Mac, which has the line tier only, `--line` runs the REPL's Ctrl-C (kqueue there, a signalfd on Linux) and the jobs:
+
+```bash
+ssh ecb 'cd thoth-verify && python3 -I scripts/live/turn-drive.py --line build/thoth'
+```
+
+The window by hand, with `scripts/gui-live.sh`: `slow: x`, then type and Enter while it streams (the composer's right end counts the queue), then `esc` (the line comes back before the draft). With `[shell].enabled`, a
+`round: [["shell", {"command": "sleep 3"}]]` and a line queued while it runs: the line is drawn under the tool's card and answered in the same turn. On AGNOS, `--tui` types into a silent stream through the console's own keys.
+
+`proc` and `gone` in a step script match any process of that name, and another program's `sleep` passes or blocks them. Wait on a distinct argument (`sleep 4321`), or on what the screen says.
+
 ## The ring-3 smoke
 
 This is not a table row, because every release runs it. `--private` builds the selftest kernel in a throwaway copy of the agnos tree, so the operator's own `build/agnos` is

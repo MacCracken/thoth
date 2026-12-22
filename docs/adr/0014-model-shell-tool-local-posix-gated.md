@@ -3,6 +3,10 @@
 **Status**: Accepted
 **Date**: 2026-07-06
 
+> **Update (0.60.0, [ADR-0027](0027-a-running-turn-is-within-reach.md)):** a call may ask for a longer deadline with `timeout`, up to `[shell].max_timeout_ms`, and `background` starts the command as a job that outlives the call:
+> its output goes to an unlinked file the supervisor bounds at 16 MiB, `shell_job` reads it, waits for it or stops it, and `/jobs` shows the jobs to the operator. A background start meets the same filter and gate as any `shell` call,
+> under the verb "run in the background". Jobs are POSIX only: AGNOS has no shell, and Windows' capture is one blocking wait.
+
 ## Context
 
 Users want thoth's backing model to **run shell commands** during an agentic

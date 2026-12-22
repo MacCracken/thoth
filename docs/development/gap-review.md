@@ -166,19 +166,13 @@ identity lands at 2.6.x, which may be the better moment. Nothing is unsafe in th
 
 ## Found on 2026-12-20
 
-In the order they would change a day's work, apart from 1 to 9. Each keeps its number, so 10 and 11 are not used again. None is scheduled.
+In the order they would change a day's work, apart from 1 to 9. Each keeps its number, so 10, 11 and 13 are not used again. None is scheduled.
 
 ### 12 · Read, search and edit — **partial** (small each)
 
 Nothing moves or deletes a file, except through `shell`. A reply's ceiling is 4,096 tokens unless `[hoosh].max_tokens` says otherwise, about 16 KB, so a longer new file takes a `create_file` and then edits.
 
 Worth having: a move and a delete that `/rewind` undoes, and a ceiling taken from the model's own, which hoosh publishes.
-
-### 13 · A running turn is out of reach — **confirmed-missing** (small, then medium)
-
-Keys typed during a turn are discarded (reproduced), so nothing can be queued or steered. Ctrl-C does nothing in the TUI, and the hint for Esc is nowhere. The line REPL, which is all macOS has, cannot stop a turn without ending thoth.
-
-A command runs to its end before the model sees a byte, and the model cannot ask for more than 30 s or leave one in the background and read it later.
 
 ### 14 · Changes are approved unseen — **partial** (medium)
 
@@ -208,7 +202,7 @@ A `pre_tool` hook can only deny, and the model never reads why. `post_tool` outp
 
 ### 20 · Sessions — **partial** (medium)
 
-Conversations are lost on exit unless `[session].file` is set. Resuming one does not redraw it in the TUI, and one Ctrl-C ends thoth with the draft. One-shot cannot continue a conversation or choose a model, so a script edits the config to change it.
+Conversations are lost on exit unless `[session].file` is set. Resuming one does not redraw it in the TUI. One-shot cannot continue a conversation or choose a model, so a script edits the config to change it.
 
 ### 21 · The window against the TUI — **partial** (large)
 

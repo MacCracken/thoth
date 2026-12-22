@@ -1,0 +1,418 @@
+# tests/cases/steer.cyr — a running turn within reach (0.60.0, gap 13, ADR-0027): the queue, the words a turn takes between rounds, background
+# jobs and the shell's timeout, and Ctrl-C held for the line REPL.
+
+fn test_steer_queue() {
+    test_group("what is typed while a turn runs waits in order (steer.cyr, 0.60.0)");
+    steer_reset();
+    assert_eq(steer_count(), 0, "empty");
+    assert_eq(steer_words_ready(), 0, "nothing for a turn to take");
+    assert_eq(steer_take_words(), 0, "...and nothing to take");
+    assert_eq(steer_take_next(), 0, "nothing to run after it");
+    assert_eq(steer_push("   \n\t", 5, 1), 0, "a blank line is not queued");
+    assert_eq(steer_push("", 0, 1), 0, "nor an empty one");
+    var g0 = steer_gen();
+    assert_eq(steer_push("first", 5, 1), 1, "words are queued");
+    assert(steer_gen() != g0, "a change moves the generation, for a repaint");
+    assert_eq(steer_push("second", 6, 1), 1, "more words");
+    assert_eq(steer_push("/state", 6, 0), 1, "a command");
+    assert_eq(steer_push("third", 5, 1), 1, "words behind a command");
+    assert_eq(steer_count(), 4, "four lines");
+    assert_eq(steer_used(), 5 + 6 + 6 + 5 + 4, "their bytes and a NUL each");
+    assert_eq(steer_words_ready(), 1, "the head is words");
+    var w = steer_take_words();
+    assert(streq(w, "first\n\nsecond"), "the run of words at the head, as one message, a blank line between");
+    assert_eq(steer_count(), 2, "they left the queue");
+    assert_eq(steer_words_ready(), 0, "a command at the head stops a turn from taking more");
+    assert_eq(steer_take_words(), 0, "...even the words behind it");
+    assert(streq(steer_take_next(), "/state"), "the turn's end runs the command alone");
+    assert(streq(steer_take_next(), "third"), "...then the words");
+    assert_eq(steer_count(), 0, "and the queue is empty");
+    # Up takes the last one back; a stop takes them all
+    steer_push("one", 3, 1); steer_push("two", 3, 1); steer_push("/help", 5, 0);
+    assert(streq(steer_take_last(), "/help"), "Up takes the line queued last");
+    assert_eq(steer_count(), 2, "...out of the queue");
+    assert(streq(steer_text(1), "two"), "and the rest stay where they were");
+    assert(streq(steer_take_all(), "one\ntwo"), "a stop gives every line back, a line break between");
+    assert_eq(steer_count(), 0, "...and none is left to run");
+    assert_eq(steer_take_last(), 0, "nothing to take back");
+    steer_push("one", 3, 1); steer_push("/second", 7, 0); steer_push("third!", 6, 1);
+    assert(streq(steer_take_next(), "one"), "the head goes");
+    assert(streq(steer_text(0), "/second"), "...and the next line is read where it now starts");
+    assert(streq(steer_text(1), "third!"), "...and the one after it");
+    assert_eq(steer_used(), 8 + 7, "...in bytes that moved with them");
+    steer_reset();
+    # bounds: eight lines, STEER_CAP bytes
+    var i = 0;
+    var ok = 1;
+    while (i < STEER_MAX) { if (steer_push("x", 1, 1) == 0) { ok = 0; } i = i + 1; }
+    assert_eq(ok, 1, "eight lines fit");
+    assert_eq(steer_push("y", 1, 1), 0, "a ninth does not");
+    steer_reset();
+    var big = alloc(STEER_CAP + 8);
+    memset(big, 97, STEER_CAP + 8);
+    assert_eq(steer_push(big, STEER_CAP, 1), 0, "a line as long as the whole store does not fit beside its NUL");
+    assert_eq(steer_push(big, STEER_CAP - 1, 1), 1, "one byte less does");
+    assert_eq(steer_push("z", 1, 1), 0, "...and then nothing more");
+    assert_eq(steer_take_words() != 0, 1, "it is taken whole");
+    assert_eq(strlen(_steer_out), STEER_CAP - 1, "...every byte of it");
+    # head removal keeps the rest intact across many pushes and takes
+    steer_reset();
+    var k = 0;
+    var bad = 0;
+    while (k < 200) {
+        steer_push("abc", 3, 1); steer_push("/x", 2, 0);
+        var a = steer_take_next();
+        if (streq(a, "abc") == 0) { bad = bad + 1; }
+        var b = steer_take_next();
+        if (streq(b, "/x") == 0) { bad = bad + 1; }
+        k = k + 1;
+    }
+    assert_eq(bad, 0, "two hundred rounds of push and take keep every line whole and in order");
+    assert_eq(steer_used(), 0, "...and leave nothing behind");
+    # what was said, for the window
+    steer_said_reset();
+    assert_eq(steer_said_count(), 0, "nothing said");
+    var j = 0;
+    while (j < STEER_SAID_MAX + 3) { steer_said_add(j + 1, 2, "said", 4); j = j + 1; }
+    assert_eq(steer_said_count(), STEER_SAID_MAX, "the record keeps the last few");
+    assert_eq(steer_said_turn(0), 4, "...the oldest kept first");
+    assert_eq(steer_said_turn(STEER_SAID_MAX - 1), STEER_SAID_MAX + 3, "...the newest last");
+    assert_eq(steer_said_round(0), 2, "with the round it followed");
+    var long = alloc(STEER_SAID_TEXT + 40);
+    memset(long, 97, STEER_SAID_TEXT + 40);
+    store8(long + STEER_SAID_TEXT - 2, 0xC3); store8(long + STEER_SAID_TEXT - 1, 0xA9);   # an é across the cut
+    store8(long + STEER_SAID_TEXT + 39, 0);
+    steer_said_add(99, 1, long, STEER_SAID_TEXT + 39);
+    var lt = steer_said_text(STEER_SAID_MAX - 1);
+    assert(strlen(lt) <= (STEER_SAID_TEXT - 1), "a long one is cut to the record");
+    assert(load8(lt + strlen(lt) - 1) != 0xC3, "...never inside a character");
+    steer_said_reset();
+    steer_reset();
+    return 0;
+}
+
+# The words a turn takes between rounds: a message from the operator after the round's results, as agent.cyr writes work.
+fn test_steer_turn() {
+    test_group("queued words reach the model after the results it waits on (agent.cyr _agent_steer, 0.60.0)");
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    _cx_reset();
+    steer_reset(); steer_said_reset();
+    session_bump_turn();
+    session_history_append("user", "fix the bug", 11);
+    _agent_work_len = _cx_round(_agent_work, 0, 1, 2, 100);
+    assert_eq(_agent_steer(1), 0, "nothing queued: nothing added");
+    var n0 = _agent_work_len;
+    steer_push("/state", 6, 0);
+    assert_eq(_agent_steer(1), 0, "a command at the head waits for the turn's end");
+    assert_eq(_agent_work_len, n0, "...and the work is as it was");
+    steer_reset();
+    steer_push("also check \"b.c\"", 16, 1);
+    steer_push("and the tests", 13, 1);
+    steer_push("/model x", 8, 0);
+    assert_eq(_agent_steer(1), 1, "words at the head go in");
+    store8(_agent_work + _agent_work_len, 0);
+    assert_eq(ctx_work_ok(_agent_work, _agent_work_len), 1, "the work is still work a provider takes");
+    assert_eq(ctx_msgs(_agent_work, _agent_work_len), 4, "...one message more than the round's three: the operator's");
+    var last = _agent_work + n0 + 1;
+    assert_eq(_cw_at(_agent_work, _agent_work_len, n0 + 1, CW_USER), 1, "a user message, after the last result");
+    assert(_t_count_sub(last, _agent_work_len - n0 - 1, "also check \\\"b.c\\\"\\n\\nand the tests", 34) == 1, "both lines, escaped, as one message");
+    assert_eq(steer_count(), 1, "the command stays queued");
+    assert_eq(steer_said_count(), 1, "the window's record has it");
+    assert_eq(steer_said_round(0), 1, "...after round 1");
+    assert_eq(steer_said_turn(0), session_turns(), "...of this turn");
+    steer_reset();
+    steer_push("read @VERSION too", 17, 1);
+    var nm0 = _agent_work_len;
+    assert_eq(_agent_steer(1), 1, "words with an @mention go in");
+    assert(_t_count_sub(_agent_work + nm0, _agent_work_len - nm0, thoth_version(), strlen(thoth_version())) >= 1, "...with the file attached, as a typed line's @mention is");
+    steer_reset();
+    steer_push("/model x", 8, 0);
+    # the request carries it at its end, after the round
+    var req = alloc(AGENT_REQ_CAP);
+    var tools = "[{\"type\":\"function\"}]";
+    var rn = agent_build_request(req, "m", "SYS", "MEM", tools, strlen(tools), 0);
+    var at = _t_find(req, rn, "and the tests");
+    var res = _t_find(req, rn, "\"tool_call_id\":\"c1_1\"");
+    assert((at > 0) && (res > 0) && (at > res), "the request sends it after the results");
+    # a later round's calls after it: still work, and ctx_round finds that round
+    _agent_work_len = _cx_round(_agent_work, _agent_work_len, 2, 1, 50);
+    assert_eq(ctx_work_ok(_agent_work, _agent_work_len), 1, "a round after it is work too");
+    assert_eq(_t_count_sub(_agent_work + ctx_round(_agent_work, _agent_work_len, 1), _agent_work_len - ctx_round(_agent_work, _agent_work_len, 1), "\"id\":\"c2_", 9), 1, "...and the last round is that round");
+    # kept with the reply: the session file reads it back as work
+    session_history_append("assistant", "done", 4);
+    _agent_keep_work();
+    assert(session_history_work_len(session_history_len() - 1) > 0, "the reply keeps the turn's work, the operator's words inside");
+    steer_reset(); steer_said_reset();
+    _cx_reset();
+    out_mode_set(sv_mode);
+    return 0;
+}
+
+# _t_find: where `lit` first is in p[0..n), or -1.
+fn _t_find(p, n, lit) {
+    var ln = strlen(lit);
+    var i = 0;
+    while ((i + ln) <= n) { if (memeq(p + i, lit, ln) == 1) { return i; } i = i + 1; }
+    return 0 - 1;
+}
+
+# Background jobs: a file the supervisor bounds, read as it grows, waited for, stopped, and stopped with the session.
+fn _sj_wait_bytes(j, n, ms) {
+    var t = 0;
+    while ((t < ms) && (job_bytes(j) < n)) { sleep_ms(10); t = t + 10; }
+    return job_bytes(j);
+}
+fn test_jobs() {
+    test_group("a command left running, read later (exec.cyr jobs, 0.60.0)");
+    if (job_supported() == 0) { assert_eq(job_start("true"), 0 - 3, "no jobs on this target, and starting one says so"); return 0; }
+    var sv_poll = _exec_wait_poll;
+    exec_wait_poll_set(0);
+    var buf = alloc(70000);
+    # a job that writes, then ends
+    var id = job_start("echo one; sleep 0.3; echo two; exit 3");
+    assert(id > 0, "a job starts and has an id");
+    var j = job_find(id);
+    assert(j != 0, "...and a record");
+    assert_eq(job_state(j), JOB_RUNNING, "it runs");
+    assert(streq(job_cmd(j), "echo one; sleep 0.3; echo two; exit 3"), "the record names its command");
+    _sj_wait_bytes(j, 4, 2000);
+    var n = job_read(j, buf, 65536, 0);
+    store8(buf + n, 0);
+    assert(streq(buf, "one\n"), "what it wrote so far is read while it runs");
+    assert_eq(job_read(j, buf, 65536, 0), 0, "a second read finds nothing new");
+    assert_eq(job_wait(j, 5000), 0, "a wait sees it end");
+    assert_eq(job_state(j), JOB_EXITED, "it exited");
+    assert_eq(job_code(j), 3, "...with its own status");
+    n = job_read(j, buf, 65536, 0);
+    store8(buf + n, 0);
+    assert(streq(buf, "two\n"), "the rest is read after it ended, and only the rest");
+    assert_eq(job_running(), 0, "nothing runs now");
+    # a read past the cap gives the end and counts what it left out
+    var id2 = job_start("i=0; while [ $i -lt 2000 ]; do echo line-$i; i=$((i+1)); done");
+    var j2 = job_find(id2);
+    job_wait(j2, 10000);
+    var total = job_bytes(j2);
+    assert(total > 10000, "a job's output is all in its file");
+    n = job_read(j2, buf, 1000, 0);
+    assert_eq(n, 1000, "a read is no more than it is asked for");
+    assert_eq(job_skipped(), total - 1000, "...and says how much before it is not shown");
+    store8(buf + n, 0);
+    assert(_t_find(buf, n, "line-1999") >= 0, "it is the end of the output: a build names its error there");
+    assert_eq(job_read(j2, buf, 1000, 0), 0, "then nothing is new");
+    var tn = job_read(j2, buf, 200, 1);
+    assert_eq(tn, 200, "the operator's look at the tail reads it again");
+    assert_eq(job_read(j2, buf, 1000, 0), 0, "...and takes nothing from what the model reads");
+    var idt = job_start("echo 0123456789");
+    var jt = job_find(idt);
+    job_wait(jt, 5000);
+    assert_eq(job_read(jt, buf, 4, 1), 4, "the operator looks at the tail first");
+    assert_eq(job_read(jt, buf, 65536, 0), 11, "...and the model still reads all of it");
+    # stop: the whole group, at once
+    var id3 = job_start("sleep 30 & sleep 30; wait");
+    var j3 = job_find(id3);
+    sleep_ms(100);
+    var pg = load64(j3 + J_PID);
+    assert_eq(sys_kill(0 - pg, 0), 0, "premise: its group lives");
+    assert_eq(job_stop(j3), 1, "it is stopped");
+    assert_eq(job_state(j3), JOB_STOPPED, "...and says so");
+    var t = 0;
+    while ((t < 2000) && (sys_kill(0 - pg, 0) == 0)) { sleep_ms(10); t = t + 10; }
+    assert(sys_kill(0 - pg, 0) != 0, "nothing of its group is left, the sleep behind '&' included");
+    assert_eq(job_stop(j3), 0, "stopping it again does nothing");
+    # a wait the operator stops ends the wait and not the job
+    var id4 = job_start("sleep 30");
+    var j4 = job_find(id4);
+    _tw_arm(2);
+    assert_eq(job_wait(j4, 5000), 2, "a stop ends the wait");
+    exec_wait_poll_set(0);
+    assert_eq(job_state(j4), JOB_RUNNING, "...and the job runs on: the wait did not start it");
+    # eight at once, then no more
+    var k = 1;
+    var started = 1;
+    while (k < JOB_RUN_MAX) { if (job_start("sleep 30") <= 0) { started = 0; } k = k + 1; }
+    assert_eq(started, 1, "eight run at once");
+    assert_eq(job_running(), JOB_RUN_MAX, "...and are counted");
+    assert_eq(job_start("sleep 30"), 0, "a ninth is refused, not queued");
+    # the session's end stops them in order
+    assert_eq(job_stop_all(), JOB_RUN_MAX, "the session's end stops every one");
+    assert_eq(job_running(), 0, "none runs after it");
+    # the slots are reused, the oldest finished first; the ids keep counting
+    var before = job_count();
+    var id5 = job_start("true");
+    assert(id5 > id4, "a new job gets a new id");
+    assert(job_count() <= JOB_SLOTS, "the table keeps no more than its slots");
+    assert(job_count() >= before, "...and holds what it held while there was room");
+    assert_eq(job_nth(0) != 0, 1, "the oldest record is listed first");
+    assert(job_id(job_nth(0)) < job_id(job_nth(job_count() - 1)), "...and the newest last");
+    job_stop_all();
+    exec_wait_poll_set(sv_poll);
+    return 0;
+}
+
+# The supervisor bounds a job's output: a writer that will not stop is stopped, and the record says why.
+fn test_jobs_cap() {
+    test_group("a job that writes without end is stopped at its bound (exec.cyr, 0.60.0)");
+    if (job_supported() == 0) { return 0; }
+    var sv_cap = JOB_OUT_CAP;
+    JOB_OUT_CAP = 65536;
+    var id = job_start("yes job-cap-line");
+    var j = job_find(id);
+    assert_eq(job_wait(j, 10000), 0, "it ends without being asked");
+    assert_eq(job_state(j), JOB_CUT, "it was stopped for its output");
+    assert(job_bytes(j) > 65536, "...past the bound");
+    assert(job_bytes(j) < 65536 * 64, "...and not far past it: the supervisor looks every few milliseconds");
+    assert(streq(job_state_word(j), "stopped: wrote over 16 MB"), "the list says why");
+    JOB_OUT_CAP = sv_cap;
+    return 0;
+}
+
+# The shell tool's new arguments, and shell_job's answers.
+fn test_shell_job_tool() {
+    test_group("shell takes a timeout and a background, and shell_job reads a job (shell.cyr, 0.60.0)");
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    var sv_pol = _gate_tron;
+    var sv_poll = _exec_wait_poll;
+    exec_wait_poll_set(0);
+    _gate_tron = 0;
+    grants_clear();
+    _grant_add("run shell", "sleep 3; echo late");                  # the confirm's session grant: the gated path, no prompt
+    _grant_add("run in the background", "echo started; sleep 30");
+    _grant_add("run in the background", "echo quick; exit 4");
+    _cfg_shell_enabled = 1;
+    # arguments
+    var js = "{\"a\":30,\"b\":\"45\",\"c\":-1,\"d\":\"x1\",\"e\":null,\"f\":true,\"g\":\"true\",\"h\":1}";
+    var v = bayan_json_v_parse_buf(js, strlen(js));
+    assert_eq(_shell_int_arg(v, "a"), 30, "a number of seconds");
+    assert_eq(_shell_int_arg(v, "b"), 45, "...or digits in a string, as models send it");
+    assert_eq(_shell_int_arg(v, "c"), 0 - 1, "a negative is refused");
+    assert_eq(_shell_int_arg(v, "d"), 0 - 1, "...and a word");
+    assert_eq(_shell_int_arg(v, "e"), 0 - 2, "null is absent");
+    assert_eq(_shell_int_arg(v, "zz"), 0 - 2, "...as is a missing key");
+    assert_eq(_shell_true_arg(v, "f"), 1, "true is true");
+    assert_eq(_shell_true_arg(v, "g"), 1, "...and so is \"true\"");
+    assert_eq(_shell_true_arg(v, "h"), 0, "a 1 is not");
+    # the deadline asked for
+    var sv_max = _cfg_shell_max_timeout_ms;
+    _cfg_shell_max_timeout_ms = 0 - 1;
+    assert_eq(config_shell_max_timeout_ms(), SHELL_TIMEOUT_MAX_MS, "unset: ten minutes at most");
+    assert_eq(shell_timeout_for(90), 90000, "ninety seconds asked, ninety given");
+    assert_eq(shell_timeout_for(0), 1000, "less than a second is a second");
+    assert_eq(shell_timeout_for(100000000), SHELL_TIMEOUT_MAX_MS, "more than the most is the most, with no overflow on the way");
+    _cfg_shell_max_timeout_ms = 120000;
+    assert_eq(shell_timeout_for(600), 120000, "[shell].max_timeout_ms caps it");
+    _cfg_shell_max_timeout_ms = 1000;
+    assert_eq(config_shell_max_timeout_ms(), config_shell_timeout_ms(), "a max under the default deadline is the default deadline");
+    _cfg_shell_max_timeout_ms = sv_max;
+    # a foreground call that asks for less than the default is stopped at what it asked
+    var r = shell_run_tool("{\"command\":\"sleep 3; echo late\",\"timeout\":1}");
+    assert(_t_find(r, strlen(r), "timed out after 1000 ms") >= 0, "timeout 1 stops it at a second");
+    assert_eq(shell_last_ok(), 0, "...and it is not a success");
+    r = shell_run_tool("{\"command\":\"echo hi\",\"timeout\":\"x\"}");
+    assert(_t_find(r, strlen(r), "'timeout' must be a whole number") >= 0, "a timeout that is no number is refused before anything runs");
+    # background
+    if (job_supported() == 1) {
+        r = shell_run_tool("{\"command\":\"echo started; sleep 30\",\"background\":true}");
+        assert(_t_find(r, strlen(r), "started") == 0, "a job's first look has what it printed");
+        assert(_t_find(r, strlen(r), ": running for 2 s") > 0, "...and says it runs, after its first two seconds");
+        assert(_t_find(r, strlen(r), "shell_job with {\"id\": ") > 0, "...and how to reach it");
+        assert_eq(shell_last_ok(), 1, "starting it is a success");
+        var id = job_id(job_nth(job_count() - 1));
+        var a = alloc(128);
+        var o = _append_cstr_cap(a, 0, 128, "{\"id\":"); o = _append_int(a, o, id); o = _append_cstr_cap(a, o, 128, "}"); store8(a + o, 0);
+        r = shell_job_tool(a);
+        assert(_t_find(r, strlen(r), "(no new output)") == 0, "a read with nothing new says so");
+        assert_eq(shell_job_last_ok(), 1, "...and is a success");
+        o = _append_cstr_cap(a, 0, 128, "{\"id\":"); o = _append_int(a, o, id); o = _append_cstr_cap(a, o, 128, ",\"stop\":true}"); store8(a + o, 0);
+        r = shell_job_tool(a);
+        assert(_t_find(r, strlen(r), ": stopped after") > 0, "stop ends it and says so");
+        r = shell_run_tool("{\"command\":\"echo quick; exit 4\",\"background\":true}");
+        assert(_t_find(r, strlen(r), ": exit 4 after") > 0, "a job that ends within its first look says how");
+        assert(_t_find(r, strlen(r), "it runs on in the background") < 0, "...and does not say it runs on");
+        r = shell_job_tool("{\"id\":999999}");
+        assert(_t_find(r, strlen(r), "no such job") >= 0, "an unknown id is said to be one");
+        r = shell_job_tool("{\"id\":\"nine\"}");
+        assert(_t_find(r, strlen(r), "'id' must be") >= 0, "an id that is no number is refused");
+        r = shell_job_tool("{\"id\":1,\"wait\":\"soon\"}");
+        assert(_t_find(r, strlen(r), "'wait' must be") >= 0, "...and a wait that is no number");
+        job_stop_all();
+    } else {
+        r = shell_run_tool("{\"command\":\"true\",\"background\":true}");
+        assert(_t_find(r, strlen(r), "not supported on this platform") >= 0, "where no job can run, background says so");
+    }
+    _cfg_shell_enabled = 0;
+    grants_clear();
+    _gate_tron = sv_pol;
+    exec_wait_poll_set(sv_poll);
+    out_mode_set(sv_mode);
+    return 0;
+}
+
+# [shell].max_timeout_ms: a project's config may lower it, never raise it.
+fn test_shell_max_timeout_config() {
+    test_group("[shell].max_timeout_ms is lowered by a project, never raised (config.cyr, 0.60.0)");
+    var sl = _cfg_section_pairs(bayan_toml_parse(str_from("[shell]\nmax_timeout_ms = 900000\n")), "shell");
+    var sg = _cfg_section_pairs(bayan_toml_parse(str_from("[shell]\nmax_timeout_ms = 300000\n")), "shell");
+    assert_eq(_cfg2_int_capped(sl, sg, "max_timeout_ms", SHELL_TIMEOUT_MAX_MS, "t"), 300000, "a local raise past the global is refused");
+    var l2 = _cfg_section_pairs(bayan_toml_parse(str_from("[shell]\nmax_timeout_ms = 60000\n")), "shell");
+    assert_eq(_cfg2_int_capped(l2, sg, "max_timeout_ms", SHELL_TIMEOUT_MAX_MS, "t"), 60000, "a local lower stands");
+    var e = _cfg_section_pairs(bayan_toml_parse(str_from("[shell]\nenabled = true\n")), "shell");
+    assert_eq(_cfg2_int_capped(sl, e, "max_timeout_ms", SHELL_TIMEOUT_MAX_MS, "t"), 0 - 1, "no global: a local past the default is refused");
+    assert_eq(_cfg_known_key("shell", "max_timeout_ms"), 1, "the key is known");
+    assert_eq(_cfg_shell_max_timeout_load(sl, sg), 300000, "the config's own load refuses the raise");
+    assert_eq(_cfg_shell_max_timeout_load(l2, sg), 60000, "...and keeps the lower");
+    return 0;
+}
+
+# The line REPL's Ctrl-C: SIGINT held, seen, and not the end of thoth.
+fn test_sigint_hold() {
+    test_group("Ctrl-C held for the line REPL (term.cyr, 0.60.0)");
+    var held = term_sigint_hold();
+    #ifdef CYRIUS_TARGET_LINUX
+    assert_eq(held, 1, "Linux holds SIGINT");
+    #endif
+    if (held == 0) { return 0; }
+    assert_eq(term_sigint_take(), 0, "nothing came yet");
+    sys_kill(sys_getpid(), 2);
+    sleep_ms(20);
+    assert_eq(term_sigint_take(), 1, "a SIGINT sent to thoth is seen, and thoth is still here");
+    assert_eq(term_sigint_take(), 0, "...once");
+    sys_kill(sys_getpid(), 2); sys_kill(sys_getpid(), 2);
+    sleep_ms(20);
+    assert_eq(term_sigint_drain(), 1, "a drain takes what came");
+    assert_eq(term_sigint_take(), 0, "...all of it");
+    # a command run while it is held gets the default back, and the mask clear
+    var sv_poll = _exec_wait_poll;
+    exec_wait_poll_set(0);
+    var cb = alloc(4096);
+    var st[16];
+    var n = exec_shell_capture("grep -E '^(SigBlk|SigIgn)' /proc/self/status", cb, 4095, 5000, &st);
+    store8(cb + n, 0);
+    #ifdef CYRIUS_TARGET_LINUX
+    assert(_t_find(cb, n, "SigBlk:\t0000000000000000") >= 0, "a command's mask is clear while the REPL holds SIGINT");
+    #endif
+    exec_wait_poll_set(sv_poll);
+    #ifdef CYRIUS_TARGET_LINUX
+    # the line REPL's /run shares the terminal: its child must take Ctrl-C, so the hold's block must not reach it
+    var sv_done = _exec_child_done;
+    _exec_child_done = 0;
+    assert_eq(run_shell("grep -q '^SigBlk:[[:space:]]*0000000000000000$' /proc/self/status"), 0, "a /run child's mask is clear while the REPL holds SIGINT");
+    _exec_child_done = sv_done;
+    #endif
+    sys_kill(sys_getpid(), 2);
+    sleep_ms(20);
+    term_sigint_release();
+    assert_eq(term_sigint_held(), 0, "released");
+    assert_eq(term_sigint_take(), 0, "a release takes what was pending: nothing is delivered after it");
+    return 0;
+}
+
+fn test_steer() {
+    test_steer_queue();
+    test_steer_turn();
+    test_jobs();
+    test_jobs_cap();
+    test_shell_job_tool();
+    test_shell_max_timeout_config();
+    test_sigint_hold();
+    return 0;
+}

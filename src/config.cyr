@@ -99,6 +99,7 @@ var _cfg_edit_enabled = 0;   # 1 = advertise the model-invokable `edit` tool (0.
 var HOOSH_MAX_ITERS_DEFAULT = 8;    # unchanged from the old hardcoded AGENT_MAX_ITERS — raising it is opt-in
 var HOOSH_MAX_ITERS_CEILING = 200;  # each round is a full model call; a runaway loop spends the user's money
 var _cfg_shell_timeout_ms = 0 - 1;  # per-command wall-clock timeout (ms); -1 = unset -> default (clamped in the getter)
+var _cfg_shell_max_timeout_ms = 0 - 1;   # 0.60.0: the most one call may ask for (ms); -1 = unset -> SHELL_TIMEOUT_MAX_MS
 var _cfg_shell_output_cap = 0 - 1;  # captured-output byte cap; -1 = unset -> default (clamped in the getter)
 var _cfg_persona = 0;        # [persona].name — startup default archetype (0.22.0); 0 = unset -> egyptian_thoth
 var _cfg_vidya = 0;          # [project].vidya — path to the vidya knowledge base, a first-class `/allow vidya` root (0.23.1); 0 = unset
@@ -1602,6 +1603,7 @@ fn _cfg_known_key(sec, key) {
         if (streq(key, "enabled") == 1) { return 1; }
         if (streq(key, "timeout_ms") == 1) { return 1; }
         if (streq(key, "max_output") == 1) { return 1; }
+        if (streq(key, "max_timeout_ms") == 1) { return 1; }   # 0.60.0
         if (streq(key, "deny") == 1) { return 1; }
         if (streq(key, "env") == 1) { return 1; }           # 0.56.2
         return streq(key, "allow");
@@ -2009,6 +2011,7 @@ fn config_load() {
     var sh_l = _cfg_section_pairs(lo, "shell");       var sh_g = _cfg_section_pairs(gl, "shell");
     _cfg_shell_enabled = _cfg2_bool(sh_l, sh_g, "enabled", 0);    # opt-in; default off (0.16.0 shell tool)
     _cfg_shell_timeout_ms = _cfg2_int(sh_l, sh_g, "timeout_ms");  # -1 when absent -> default in the getter
+    _cfg_shell_max_timeout_ms = _cfg_shell_max_timeout_load(sh_l, sh_g);   # 0.60.0
     _cfg_shell_output_cap = _cfg2_int_capped(sh_l, sh_g, "max_output", SHELL_OUT_DEFAULT, "shell.max_output (a local value may only lower it)");  # -1 when absent -> default in the getter
     _shell_globs_load2(sh_l, lo, sh_g, gl);                       # deny UNIONS · a local allow only narrows (0.52.6)
     _cfg_shell_env_load(sh_l, sh_g);                              # AUTHORITY: which of the operator's variables a command may read (0.56.2)
@@ -2406,6 +2409,19 @@ fn config_shell_timeout_ms() {
     var t = _cfg_shell_timeout_ms;
     if (t <= 0) { return SHELL_TIMEOUT_DEFAULT_MS; }
     if (t > SHELL_TIMEOUT_MAX_MS) { return SHELL_TIMEOUT_MAX_MS; }
+    return t;
+}
+
+# _cfg_shell_max_timeout_load (0.60.0): [shell].max_timeout_ms from both layers; a local value may only lower it.
+fn _cfg_shell_max_timeout_load(sh_l, sh_g) {
+    return _cfg2_int_capped(sh_l, sh_g, "max_timeout_ms", SHELL_TIMEOUT_MAX_MS, "shell.max_timeout_ms (a local value may only lower it)");
+}
+# config_shell_max_timeout_ms (0.60.0): the most a `shell` call may ask for with `timeout`, and a `shell_job` wait. Absent -> SHELL_TIMEOUT_MAX_MS;
+# never less than the default deadline, never more than SHELL_TIMEOUT_MAX_MS.
+fn config_shell_max_timeout_ms() {
+    var t = _cfg_shell_max_timeout_ms;
+    if ((t <= 0) || (t > SHELL_TIMEOUT_MAX_MS)) { t = SHELL_TIMEOUT_MAX_MS; }
+    if (t < config_shell_timeout_ms()) { t = config_shell_timeout_ms(); }
     return t;
 }
 

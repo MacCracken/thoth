@@ -331,6 +331,43 @@ fn _agent_add_assistant(raw_tcs) {
     _agent_work_puts("}");
     return 1;
 }
+# _agent_add_user (0.60.0, gap 13): a message from the operator in the turn's work, after the results of the round that just ran. 1 when it was
+# written; 0 when there was no room, which leaves the work as it was.
+fn _agent_add_user(text) {
+    if (text == 0) { return 0; }
+    if (_agent_work_make(_json_esc_len(text, strlen(text)) + 64, 1) == 0) { _agent_work_full = 1; return 0; }
+    _agent_work_sep();
+    _agent_work_puts(CW_USER);
+    _agent_work_puts_esc(text);
+    _agent_work_puts("\"}");
+    return 1;
+}
+
+# _agent_steer (0.60.0, gap 13, ADR-0027): what the operator typed while the round ran (src/steer.cyr), given to the model before the next request.
+# Words only; a command waits for the turn's end. Its @mentions are read as a typed line's are. Shown where it lands, as a typed line is shown, so
+# the transcript reads in the order the model read it. Returns 1 when a message went in.
+fn _agent_steer(round_no) {
+    if (steer_words_ready() == 0) { return 0; }
+    var text = steer_take_words();
+    if (text == 0) { return 0; }
+    var n = strlen(text);
+    var prompt = mention_expand(text);
+    if (_agent_add_user(prompt) == 0) {
+        ui_emit(ROLE_RED, "  your message could not be added: this turn's working set is full"); oprintln("");
+        steer_push(text, n, 1);                    # back in the queue: the turn's end runs it
+        return 0;
+    }
+    ui_emit(ROLE_ACCENT, "{(o> "); emit_clean_text(text); oprintln("");
+    if (mention_count() > 0) {
+        ui_emit(ROLE_FAINT, "  (+"); emit(ui_sgr(ROLE_FAINT)); ofmt_int(mention_count());
+        emit(ui_reset()); ui_emit(ROLE_FAINT, " file(s) attached as context)"); oprintln("");
+    }
+    steer_said_add(session_turns(), round_no, text, n);
+    log_begin("steer"); log_kv_int("turn", session_turns()); log_kv_int("after_round", round_no); log_kv_int("bytes", n); log_commit(SK_INFO);
+    log_text("steer", "text", text, n);
+    return 1;
+}
+
 # _agent_verify_append: run the configured verification and fold its summary onto a write tool's result
 # (0.41.0, T2-5). Returns the ORIGINAL result unchanged when verification is not configured.
 #
@@ -612,7 +649,7 @@ fn agent_tools_shadowed() { return _agent_tools_shadowed; }
 fn _agent_tool_is_local(nm) {
     if (nm == 0) { return 0; }
     if ((streq(nm, "read_file") == 1) || (streq(nm, "list_dir") == 1) || (streq(nm, "search") == 1)) { return 1; }
-    if ((streq(nm, "shell") == 1) || (streq(nm, "edit") == 1) || (streq(nm, "create_file") == 1)) { return 1; }
+    if ((streq(nm, "shell") == 1) || (streq(nm, "shell_job") == 1) || (streq(nm, "edit") == 1) || (streq(nm, "create_file") == 1)) { return 1; }
     if ((streq(nm, "memory_write") == 1) || (streq(nm, "delegate") == 1) || (streq(nm, "ask_user") == 1)) { return 1; }
     return 0;
 }
@@ -687,7 +724,23 @@ fn agent_tools_add_shell(dst, tl) {
     var off = tl;
     if (tl == 0) { off = _append_cstr_cap(dst, off, cap, "["); }
     else { off = tl - 1; off = _append_cstr_cap(dst, off, cap, ","); }   # back over the trailing "]"
-    off = _append_cstr_cap(dst, off, cap, "{\"type\":\"function\",\"function\":{\"name\":\"shell\",\"description\":\"Run a shell command on the local machine (/bin/sh -c) and return its combined stdout+stderr and exit code. Use for build/test/git/file inspection in THIS project. One command per call; it runs with a wall-clock timeout and bounded output, cannot read stdin, and may be refused by policy. A background job is killed at the next write to stdout if it keeps that open, and when thoth exits: start one that must outlive this with setsid and its output redirected to a file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"the shell command line to execute\"}},\"required\":[\"command\"]}}}");
+    # 0.60.0 (gap 13): `timeout` and `background`, and the `shell_job` tool beside it where a job can run. The numbers are this session's.
+    off = _append_cstr_cap(dst, off, cap, "{\"type\":\"function\",\"function\":{\"name\":\"shell\",\"description\":\"Run a shell command on the local machine (/bin/sh -c) and return its combined stdout+stderr and exit code. Use for build/test/git/file inspection in THIS project. One command per call; it cannot read stdin, its output is bounded, and it may be refused by policy. It is stopped after 'timeout' seconds: ");
+    off = _append_int(dst, off, config_shell_timeout_ms() / 1000);
+    off = _append_cstr_cap(dst, off, cap, " unless you ask for more, ");
+    off = _append_int(dst, off, config_shell_max_timeout_ms() / 1000);
+    off = _append_cstr_cap(dst, off, cap, " at most.");
+    if (job_supported() == 1) {
+        off = _append_cstr_cap(dst, off, cap, " A command that takes longer, or must keep running (a server, a watcher, a long build or test run), goes in the background: 'background': true returns after its first 2 seconds with what it printed and a job id, and shell_job reads what it prints next, waits for it, or stops it. Jobs end when thoth exits.");
+    }
+    off = _append_cstr_cap(dst, off, cap, " A process the command leaves behind with '&' is killed when thoth exits.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"the shell command line to execute\"},\"timeout\":{\"type\":\"integer\",\"description\":\"seconds before the command is stopped\"}");
+    if (job_supported() == 1) {
+        off = _append_cstr_cap(dst, off, cap, ",\"background\":{\"type\":\"boolean\",\"description\":\"start it as a background job and return at once\"}");
+    }
+    off = _append_cstr_cap(dst, off, cap, "},\"required\":[\"command\"]}}}");
+    if (job_supported() == 1) {
+        off = _append_cstr_cap(dst, off, cap, ",{\"type\":\"function\",\"function\":{\"name\":\"shell_job\",\"description\":\"A background job started by shell: what it printed since you last read it, and whether it still runs. 'wait' waits up to that many seconds for it to end first; 'stop': true ends it.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"description\":\"the job id shell returned\"},\"wait\":{\"type\":\"integer\",\"description\":\"seconds to wait for the job to end before reading\"},\"stop\":{\"type\":\"boolean\",\"description\":\"end the job\"}},\"required\":[\"id\"]}}}");
+    }
     off = _append_cstr_cap(dst, off, cap, "]");
     store8(dst + off, 0);
     return off;
@@ -1815,6 +1868,7 @@ fn _agent_round_has_local(tcs, nc) {
             # when disabled, where that elif returns an honest not-enabled string rather than letting
             # a hallucinated/un-advertised "shell" fall through to daimon_invoke. 0.16.0.
             if (streq(nm, "shell") == 1) { return 1; }
+            if (streq(nm, "shell_job") == 1) { return 1; }    # 0.60.0: local, and it may wait on a job
             if (streq(nm, "edit") == 1) { return 1; }         # 0.31.0 local edit tool -> serial dispatch (same rationale as shell)
             if (streq(nm, "create_file") == 1) { return 1; }  # 0.31.3 local create tool -> serial dispatch
             # 0.43.0 (T2-1): `delegate` MUST be here. The parallel executor fires no pre_tool hook and no
@@ -1995,6 +2049,18 @@ fn _agent_run_calls_serial(tcs, nc) {
             if (shell_last_allowed() == 1) { rl_kind = RL_ALLOWED; }
             rl_ok = shell_last_ok();
             res = _agent_redact_shown(res); ui_emit(ROLE_FAINT, "  result: "); emit_clean_text(res); oprintln("");
+        }
+        elif ((streq(nm, "shell_job") == 1) && (config_shell_enabled() == 1) && (shell_supported() == 1)) {
+            # 0.60.0 (gap 13): a background job `shell` started — read, waited for, or stopped. Ungated: it reaches only what the gated call
+            # started (ADR-0027); the pre_tool hook above has already seen it.
+            rl_kind = RL_ALLOWED;
+            res = shell_job_tool(gp);
+            rl_ok = shell_job_last_ok();
+            res = _agent_redact_shown(res); ui_emit(ROLE_FAINT, "  result: "); emit_clean_text(res); oprintln("");
+        }
+        elif (streq(nm, "shell_job") == 1) {
+            res = "(shell tool is not enabled in this session)";
+            ui_emit(ROLE_FAINT, "  result: "); emit_clean_text(res); oprintln("");
         }
         elif (streq(nm, "shell") == 1) {
             # "shell" emitted while the tool is disabled / unsupported (it was never advertised):
@@ -2759,6 +2825,7 @@ fn agent_turn(prompt) {
                 intr_disarm();
                 if (intr_pending() == 1) { _agent_finish_interrupted(iter); done = 1; }
                 elif (_agent_work_full == 1) { _agent_finish_workfull(iter); done = 1; }   # 0.44.2: results were dropped — stop before the next round asks for more
+                elif ((iter + 1) < max_iters) { _agent_steer(round_no); }   # 0.60.0 (gap 13): words the operator queued, read before the next request
             }
         } else {
             if (_hoosh_acc_len > 0) {

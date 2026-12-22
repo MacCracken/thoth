@@ -1,0 +1,102 @@
+# src/jobs.cyr — the background jobs' table (0.60.0, gap 13, ADR-0027). Memory only: src/exec.cyr starts, watches and stops them, per
+# target, and the status bar reads how many run from here, where a surface that has no exec.cyr can include it.
+#
+# `shell` with `background` starts the command under the same supervisor a capture has, and returns while it runs; `shell_job` reads what it
+# wrote since the last read, waits for it, or stops it, and `/jobs` shows them to the operator. The output goes to a FILE and not to a pipe:
+# thoth may sit at a prompt for an hour, and a pipe nobody reads holds the writer at 64 KiB, which for a dev server is a server that stops
+# answering. The file is made with O_EXCL in the temp directory, opened again for reading, and unlinked before the command starts: there is
+# no name left to swap (the FIFO that hung 0.53.2's capture) and nothing to clean up. The supervisor measures it every slice and stops the
+# job past JOB_OUT_CAP, so the disk holds no more than that for one. A job ends with thoth, whatever ends thoth: its supervisor watches the
+# death pipe as a capture's does. What a job leaves running when it ends goes to the watcher (_exec_bg_note).
+# The table is shared by every target. Only POSIX starts a job: AGNOS has no shell, and Windows' capture is one blocking wait.
+var JOB_SLOTS = 16;              # records kept, finished ones included, until a new job needs the room
+var JOB_RUN_MAX = 8;             # running at once
+var JOB_OUT_CAP = 16777216;      # 16 MiB of output, then the job is stopped
+var JOB_FIRST_MS = 2000;         # how long `background` waits for a first look: what fails at once says so in the same call
+var JOB_CMD_CAP = 160;           # the command as /jobs lists it
+var JOB_RUNNING = 0;
+var JOB_EXITED = 1;
+var JOB_STOPPED = 2;             # stopped by thoth: shell_job's stop, /jobs stop, or the session's end
+var JOB_CUT = 3;                 # stopped for writing more than JOB_OUT_CAP
+var J_ID = 0;                    # 0 for a free slot
+var J_PID = 8;                   # the supervisor, the group's leader
+var J_RFD = 16;                  # thoth's own read of the output file
+var J_DWR = 24;                  # the death pipe's write end
+var J_STATE = 32;
+var J_CODE = 40;
+var J_T0 = 48;
+var J_T1 = 56;
+var J_OFF = 64;                  # what the model has read
+var J_CMD = 72;
+var JOB_SZ = 232;                # 72 + JOB_CMD_CAP
+var _jobs = 0;
+var _job_next = 1;
+var _job_skipped = 0;            # bytes the last job_read left out between what was read before and what it returned
+var _exec_sv_cap = 0;            # the supervisor's bound on its fd 1, in bytes: 0 for a capture (thoth reads its pipe), JOB_OUT_CAP for a job
+fn _job_alloc() {
+    if (_jobs == 0) { _jobs = alloc(JOB_SLOTS * JOB_SZ); if (_jobs != 0) { memset(_jobs, 0, JOB_SLOTS * JOB_SZ); } }
+    return _jobs;
+}
+fn _job_slot(i) { return _jobs + i * JOB_SZ; }
+fn job_slots() { return JOB_SLOTS; }
+# job_find: the record of job `id`, or 0.
+fn job_find(id) {
+    if ((_job_alloc() == 0) || (id <= 0)) { return 0; }
+    var i = 0;
+    while (i < JOB_SLOTS) { var j = _job_slot(i); if (load64(j + J_ID) == id) { return j; } i = i + 1; }
+    return 0;
+}
+fn job_id(j) { return load64(j + J_ID); }
+fn job_state(j) { return load64(j + J_STATE); }
+fn job_code(j) { return load64(j + J_CODE); }
+fn job_cmd(j) { return j + J_CMD; }
+fn job_age_ms(j) {
+    var end = load64(j + J_T1);
+    if (load64(j + J_STATE) == JOB_RUNNING) { end = clock_now_ms(); }
+    return end - load64(j + J_T0);
+}
+fn job_state_word(j) {
+    var st = load64(j + J_STATE);
+    if (st == JOB_RUNNING) { return "running"; }
+    if (st == JOB_STOPPED) { return "stopped"; }
+    if (st == JOB_CUT) { return "stopped: wrote over 16 MB"; }
+    return "exit";
+}
+# job_running: how many run, as of the last look.
+fn job_running() {
+    if (_job_alloc() == 0) { return 0; }
+    var n = 0;
+    var i = 0;
+    while (i < JOB_SLOTS) { var j = _job_slot(i); if ((load64(j + J_ID) != 0) && (load64(j + J_STATE) == JOB_RUNNING)) { n = n + 1; } i = i + 1; }
+    return n;
+}
+# job_count: records held, running or not.
+fn job_count() {
+    if (_job_alloc() == 0) { return 0; }
+    var n = 0;
+    var i = 0;
+    while (i < JOB_SLOTS) { if (load64(_job_slot(i) + J_ID) != 0) { n = n + 1; } i = i + 1; }
+    return n;
+}
+# job_nth: the k-th record held, oldest first, or 0.
+fn job_nth(k) {
+    if (_job_alloc() == 0) { return 0; }
+    var best = 0;
+    var seen = 0;
+    var floor = 0;
+    while (seen <= k) {
+        best = 0;
+        var i = 0;
+        while (i < JOB_SLOTS) {
+            var j = _job_slot(i);
+            var id = load64(j + J_ID);
+            if ((id > floor) && ((best == 0) || (id < load64(best + J_ID)))) { best = j; }
+            i = i + 1;
+        }
+        if (best == 0) { return 0; }
+        floor = load64(best + J_ID);
+        seen = seen + 1;
+    }
+    return best;
+}
+fn job_skipped() { return _job_skipped; }

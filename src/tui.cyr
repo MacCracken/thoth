@@ -60,6 +60,7 @@ var KEY_REPROBE = 30;         # Ctrl-R — re-probe hoosh reachability (0.19.3)
 var KEY_PICK = 31;            # Ctrl-P — open the model-picker palette (0.24.0)
 var KEY_DEL = 32;             # Delete — the character at the cursor (0.56.3)
 var KEY_UTF8 = 33;            # one typed character outside ASCII: its bytes are in _tui_key_utf (0.56.3)
+var KEY_CTRLX = 34;           # Ctrl-X — leave thoth at once (0.60.0: Ctrl-C asks twice, and stops a turn)
 
 # Focus targets (which surface the nav keys drive when the tree is shown).
 var FOCUS_COMPOSER = 0;
@@ -80,6 +81,17 @@ var HL_CAP = 24576;           # the per-line highlighted-render scratch (fsearch
 # painter's SRC, so it is bounded by a slot + injected match escapes — NOT
 # by PAINT_CAP, which sizes the painter's own dst. The two moved apart at 0.38.1.)
 var _hl_buf = 0;              # alloc(HL_CAP), lazy
+
+# --- the input through a turn (0.60.0, gap 13, ADR-0027): state; the code is after tui_run_line ---
+var _tui_turn_live = 0;          # 1 while tui_run_line's dispatch runs
+var _tui_turn_stopped = 0;       # 1 once a key asked this line to stop
+var _tui_turn_cooked = 0;        # 1 while a question's bracket holds the terminal cooked
+var _tui_turn_in = 0;            # 1 inside the poll: it must never run inside itself
+var _tui_turn_h = 0;             # the input's height at the last paint, to tell a reflow from a redraw
+var _tui_queue_full = 0;         # 1 when the last Enter found the queue full: the rule says so until the next change
+var _tui_ctrlc_at = 0;           # when Ctrl-C at the prompt asked to be pressed again, or 0
+var TUI_CTRLC_MS = 2000;         # how long that question stands
+var _tui_runbuf = 0;             # alloc(STEER_CAP + 64): a queued line, copied out of the queue before it runs
 
 # Editor outcomes.
 var ACT_NONE = 0;
@@ -415,7 +427,7 @@ fn led_feed(key, ch) {
     if (key == KEY_DELWORD) { _led_delword(); return ACT_NONE; }                    # Ctrl-W
     if (key == KEY_KILL_EOL) { _led_kill_eol(); return ACT_NONE; }                  # Ctrl-K
     if (key == KEY_KILL) { _comp_len = 0; _comp_cur = 0; store8(_composer, 0); return ACT_NONE; }
-    if (key == KEY_CTRLC) { return ACT_EOF; }   # Ctrl-C exits unconditionally (interrupt), with teardown
+    if (key == KEY_CTRLX) { return ACT_EOF; }   # Ctrl-X exits at once, with teardown. 0.60.0: Ctrl-C is the loop's (_tui_ctrlc): it stops a turn, so a second press must not end thoth
     if (key == KEY_ENTER) { return ACT_SUBMIT; }
     if (key == KEY_EOF) { return ACT_EOF; }   # stdin closed -> end the session
     return ACT_NONE;
@@ -595,7 +607,7 @@ fn _tui_kitty_u(cp, modk) {
         return KEY_ENTER;                       # bare CSI 13 u (defensive; plain Enter stays legacy)
     }
     if (modk == 5) {                         # Ctrl (1 + 0b100)
-        if (cp == 120) { return KEY_CTRLC; }        # Ctrl-X (exit)
+        if (cp == 120) { return KEY_CTRLX; }        # Ctrl-X (exit)
         if (cp == 99) { return KEY_CTRLC; }         # Ctrl-C
         if (cp == 117) { return KEY_KILL; }         # Ctrl-U (kill line)
         if (cp == 97) { return KEY_HOME; }          # Ctrl-A
@@ -865,8 +877,8 @@ fn tui_read_key() {
     if (b == 10) { return KEY_ENTER; }
     if (b == 127) { return KEY_BACKSPACE; }
     if (b == 8) { return KEY_BACKSPACE; }
-    if (b == 24) { return KEY_CTRLC; }   # Ctrl-X — clean unconditional close (no signal semantics)
-    if (b == 3) { return KEY_CTRLC; }    # Ctrl-C — fallback close
+    if (b == 24) { return KEY_CTRLX; }   # Ctrl-X — clean unconditional close (no signal semantics)
+    if (b == 3) { return KEY_CTRLC; }    # Ctrl-C — stops a turn; at the prompt it clears a draft, and a second press leaves (0.60.0)
     if (b == 21) { return KEY_KILL; }
     if (b == 1) { return KEY_HOME; }
     if (b == 5) { return KEY_END; }
@@ -1136,6 +1148,10 @@ fn tui_status_emit() {
         ui_emit(ROLE_FAINT, "  grants ");
         emit(ui_sgr(ROLE_ACCENT)); ofmt_int(status_ival(SF_GRANTS)); emit(ui_reset());
     }
+    if (status_present(SF_JOBS) == 1) {                          # 0.60.0: background jobs running
+        ui_emit(ROLE_FAINT, "  jobs ");
+        emit(ui_sgr(ROLE_ACCENT)); ofmt_int(status_ival(SF_JOBS)); emit(ui_reset());
+    }
     ui_emit(ROLE_FAINT, "  surface ");
     ui_emit(ROLE_GREEN, status_sval(SF_SURFACE));
     ui_emit(ROLE_FAINT, "  theme ");
@@ -1153,7 +1169,7 @@ fn tui_status_emit() {
 # COMPILE-TIME list and structurally cannot offer a runtime-sized set, so the server-published prompt
 # commands (0.43.0, T2-7) are deliberately absent: they are discoverable through /prompts instead. Adding
 # a built-in command means adding it here AND bumping SLASH_N.
-var SLASH_N = 47;
+var SLASH_N = 48;
 # 0.51.2: every canonical command of classify_input (aliases — /?, /exit, /branch, /convos, /regenerate, /ping — are
 # not listed twice); the TUI suite proves the two stay in step by classifying every entry AND counting the command
 # ids the palette reaches against the enum.
@@ -1178,33 +1194,34 @@ fn _slash_name(i) {
     if (i == 17) { return "/prompts"; }
     if (i == 18) { return "/audit"; }
     if (i == 19) { return "/grants"; }
-    if (i == 20) { return "/allow"; }
-    if (i == 21) { return "/compact"; }
-    if (i == 22) { return "/context"; }
-    if (i == 23) { return "/rewind"; }
-    if (i == 24) { return "/fork"; }
-    if (i == 25) { return "/reset"; }
-    if (i == 26) { return "/clear"; }
-    if (i == 27) { return "/theme"; }
-    if (i == 28) { return "/dry"; }
-    if (i == 29) { return "/remember"; }
-    if (i == 30) { return "/notes"; }
-    if (i == 31) { return "/bookmark"; }
-    if (i == 32) { return "/thumbs"; }
-    if (i == 33) { return "/conversations"; }
-    if (i == 34) { return "/new"; }
-    if (i == 35) { return "/switch"; }
-    if (i == 36) { return "/rename"; }
-    if (i == 37) { return "/delete"; }
-    if (i == 38) { return "/search"; }
-    if (i == 39) { return "/save"; }
-    if (i == 40) { return "/git"; }
-    if (i == 41) { return "/copy"; }
-    if (i == 42) { return "/find"; }
-    if (i == 43) { return "/history"; }
-    if (i == 44) { return "/reprobe"; }
-    if (i == 45) { return "/reload"; }
-    if (i == 46) { return "/quit"; }
+    if (i == 20) { return "/jobs"; }
+    if (i == 21) { return "/allow"; }
+    if (i == 22) { return "/compact"; }
+    if (i == 23) { return "/context"; }
+    if (i == 24) { return "/rewind"; }
+    if (i == 25) { return "/fork"; }
+    if (i == 26) { return "/reset"; }
+    if (i == 27) { return "/clear"; }
+    if (i == 28) { return "/theme"; }
+    if (i == 29) { return "/dry"; }
+    if (i == 30) { return "/remember"; }
+    if (i == 31) { return "/notes"; }
+    if (i == 32) { return "/bookmark"; }
+    if (i == 33) { return "/thumbs"; }
+    if (i == 34) { return "/conversations"; }
+    if (i == 35) { return "/new"; }
+    if (i == 36) { return "/switch"; }
+    if (i == 37) { return "/rename"; }
+    if (i == 38) { return "/delete"; }
+    if (i == 39) { return "/search"; }
+    if (i == 40) { return "/save"; }
+    if (i == 41) { return "/git"; }
+    if (i == 42) { return "/copy"; }
+    if (i == 43) { return "/find"; }
+    if (i == 44) { return "/history"; }
+    if (i == 45) { return "/reprobe"; }
+    if (i == 46) { return "/reload"; }
+    if (i == 47) { return "/quit"; }
     return "";
 }
 # _buf_has_space: 1 if buf[0..n) holds a space OR a newline — either terminates the
@@ -1306,6 +1323,15 @@ fn _tui_tree_cue_on() {
 fn tui_composer_placeholder_emit() {
     if (_mpick_active == 1) { _tui_draw_pick_hint(); return 0; }       # 0.24.0: the picker's prompt owns the input
     if (_fsearch_active == 1) { _tui_draw_search_hint(); return 0; }   # 0.18.4: the search prompt owns the input
+    if (_tui_turn_live == 1) {                                          # 0.60.0 (gap 13): a turn runs, and the input is live
+        if (steer_count() > 0) { ui_emit(ROLE_FAINT, "↑ takes the queued message back · Esc or Ctrl-C stops"); }
+        else { ui_emit(ROLE_FAINT, "type to queue a message for the model · Esc or Ctrl-C stops"); }
+        return 0;
+    }
+    if (_tui_ctrlc_asked(clock_now_ms()) == 1) {                        # 0.60.0: Ctrl-C asks twice
+        ui_emit(ROLE_ACCENT, "press Ctrl-C again to exit"); ui_emit(ROLE_FAINT, " · Ctrl-X exits at once");
+        return 0;
+    }
     if ((_tui_show_tree == 1) && (_tui_focus == FOCUS_TREE)) {
         _tui_tree_hint_emit();
     } elif (_tui_show_tree == 1) {
@@ -1434,7 +1460,7 @@ fn _tui_search_key(key) {
         return 0;
     }
     if (key == KEY_EOF) { _tui_search_exit(); _tui_running = 0; return 0; }
-    if ((key == KEY_CTRLC) || (key == KEY_ESC)) { _tui_search_exit(); return 0; }
+    if ((key == KEY_CTRLC) || (key == KEY_CTRLX) || (key == KEY_ESC)) { _tui_search_exit(); return 0; }
     if (_fsearch_edit == 1) {
         if (key == KEY_CHAR) { fsearch_query_push(_tui_key_ch); _tui_search_after_query(); }
         elif (key == KEY_BACKSPACE) { fsearch_query_pop(); _tui_search_after_query(); }
@@ -1757,7 +1783,7 @@ fn _tui_pick_exit() {
 # filters. A char/backspace edits the query (mpick refilters + resets the selection to the top match).
 fn _tui_pick_key(key) {
     if (key == KEY_EOF) { _tui_pick_exit(); _tui_running = 0; return 0; }
-    if ((key == KEY_CTRLC) || (key == KEY_ESC)) { _tui_pick_exit(); return 0; }
+    if ((key == KEY_CTRLC) || (key == KEY_CTRLX) || (key == KEY_ESC)) { _tui_pick_exit(); return 0; }
     if (key == KEY_ENTER) {
         var id = mpick_selected_id();
         if (id != 0) { _tui_pick_apply(id); }
@@ -1947,24 +1973,71 @@ fn spin_label_set(name) {
 }
 fn spin_label_clear() { _spin_label = 0; spin_paint(); return 0; }
 
-# spin_paint: draw the working indicator inside the input, after its prompt and one blank column — the cursor parks
-# on that column, so it never covers the glyph (chrome — emit_raw, never captured). The input is empty for the whole
-# dispatch window: the line was cleared on submit and keys wait in the tty until the turn ends (0.45.0 — the
-# indicator had a hint row of its own). No-op when inactive; the post-dispatch relayout puts the placeholder back.
-# ⚠ 0.45.2: not on every path. The tree's Enter dispatches /read with any draft still in the input, and this erased
-# the draft's first row until the relayout. With a draft present the indicator stays off (spin_anim_arm too).
+# spin_paint: draw the working indicator on the rule above the input, at its right end: the glyph, what runs, how many lines wait
+# in the queue (chrome — emit_raw, never captured). 0.60.0 (gap 13): it lived in the input, which was blank for the whole dispatch
+# window; the input is typed into now, so the indicator moved to the one row a turn leaves free. The animator redraws the glyph
+# alone, where this put it (_spin_pos). No-op when inactive; the post-dispatch relayout repaints the rule plain.
+var _spin_pos = 0;               # alloc(8), atomic: the glyph's row * 65536 + column, 0 for none
+fn _spin_pos_set(row, col) {
+    if (_spin_pos == 0) { _spin_pos = alloc(8); if (_spin_pos == 0) { return 0; } }
+    atomic_store(_spin_pos, row * 65536 + col);
+    return 0;
+}
+# _spin_clip_cols: the bytes of s that fit in `max` columns, whole characters only (one column each).
+fn _spin_clip_cols(s, max) {
+    var i = 0;
+    var cols = 0;
+    while ((load8(s + i) != 0) && (cols < max)) {
+        var n = 1;
+        var b = load8(s + i) & 255;
+        if (b >= 240) { n = 4; } elif (b >= 224) { n = 3; } elif (b >= 192) { n = 2; }
+        var k = 1;
+        while ((k < n) && (load8(s + i + k) != 0)) { k = k + 1; }
+        i = i + k;
+        cols = cols + 1;
+    }
+    return i;
+}
 fn spin_paint() {
     if (_spin_active == 0) { return 0; }
-    if (_comp_len > 0) { return 0; }
-    frame_move(tui_composer_top(_tui_rows, _comp_total_rows(), _tui_show_status), 6);
-    frame_clear_eol();
+    var top = tui_composer_top(_tui_rows, _comp_total_rows(), _tui_show_status);
+    if (top <= 1) { _spin_pos_set(0, 0); tui_park_cursor(); return 0; }   # no rule above the input
+    var row = top - 1;
+    var nq = steer_count();
+    # what it says, and how many columns that takes: " ⠋ working… · 2 queued "
+    var what = " working…";
+    var wcols = 9;
+    var name_b = 0;
+    if (_tui_turn_stopped == 1) { what = " stopping…"; wcols = 10; }
+    elif (_spin_label == 1) { what = 0; name_b = strlen(_spin_label_buf); wcols = 10 + feed_visible_cols(_spin_label_buf, name_b); }
+    var xcols = 0;
+    if (nq > 0) { xcols = 10 + _tui_digits(nq); }
+    if (_tui_queue_full == 1) { xcols = xcols + 15; }
+    var room = _tui_cols - 6;
+    if ((3 + wcols + xcols) > room) { xcols = 0; }                   # the queue's count goes first
+    if ((what == 0) && ((3 + wcols) > room)) {                        # then the tool's name is cut
+        var keep = room - 3 - 10;
+        if (keep < 4) { what = " working…"; wcols = 9; }
+        else { name_b = _spin_clip_cols(_spin_label_buf, keep); wcols = 10 + keep; }
+    }
+    var total = 3 + wcols + xcols;
+    var col = _tui_cols - 1 - total;
+    if (col < 2) { _spin_pos_set(0, 0); tui_park_cursor(); return 0; }   # a screen too narrow for it
+    tui_draw_rule(row, _tui_cols);
+    frame_move(row, col);
     emit_raw(" ");
     emit_raw(ui_sgr(ROLE_ACCENT)); emit_raw(spin_glyph(_spin_frame)); emit_raw(ui_reset());
     emit_raw(ui_sgr(ROLE_FAINT));
-    if (_spin_label == 1) { emit_raw(" running "); emit_raw(_spin_label_buf); emit_raw("…"); }
-    else { emit_raw(" working…"); }
+    if (what != 0) { emit_raw(what); }
+    else { emit_raw(" running "); emit_raw_n(_spin_label_buf, name_b); emit_raw("…"); }
+    if (xcols > 0) {
+        if (nq > 0) { emit_raw(" · "); var nb[24]; var nl = fmt_int_buf(nq, &nb); emit_raw_n(&nb, nl); emit_raw(" queued"); }
+        if (_tui_queue_full == 1) { emit_raw(" · queue is full"); }
+    }
+    emit_raw(" ");
     emit_raw(ui_reset());
-    tui_park_cursor();          # back to the input's edit column (the blank one before the glyph)
+    _spin_pos_set(row, col + 1);
+    tui_park_cursor();          # back to the input's edit position
     return 0;
 }
 fn spin_begin() { _spin_frame = 0; _spin_active = 1; _spin_label = 0; _stream_last_paint_ms = 0; spin_paint(); return 0; }   # start each turn at frame 0, unlabeled; _stream_last=0 so the first streamed chunk paints instantly
@@ -2031,12 +2104,17 @@ fn _spin_anim_ap(off, s) {
     return off;
 }
 
-# _spin_anim_frame: compose the whole frame — save cursor, move to the input row's column 6 (just past the prompt,
-# 0.45.0), clear to the end of the row, draw spin_paint's blank + glyph + label, restore cursor — and return its
-# byte length. Uses DECSC/DECRC (ESC 7 / ESC 8) rather
-# than recomputing the composer position: the worker must not read the layout globals the main thread
+# _spin_anim_frame: compose the whole frame — save cursor, move to the glyph's cell, draw the glyph, restore cursor — and return
+# its byte length. 0.60.0: the glyph alone, where spin_paint last put it (_spin_pos, an atomic the main thread writes); the words
+# beside it are spin_paint's, and they change only when it runs. 0 when there is no cell (no rule above the input). Uses DECSC /
+# DECRC (ESC 7 / ESC 8) rather than recomputing the composer position: the worker must not read the layout globals the main thread
 # owns, and "put it back exactly where it was" is the only cursor contract it needs.
-fn _spin_anim_frame(row) {
+fn _spin_anim_frame() {
+    if (_spin_pos == 0) { return 0; }
+    var pos = atomic_load(_spin_pos);
+    if (pos == 0) { return 0; }
+    var row = pos / 65536;
+    var col = pos - row * 65536;
     var off = 0;
     off = _spin_anim_apc(off, 27); off = _spin_anim_apc(off, 55);          # ESC 7  — save cursor
     off = _spin_anim_apc(off, 27); off = _spin_anim_apc(off, 91);          # CSI
@@ -2044,15 +2122,14 @@ fn _spin_anim_frame(row) {
     var rn = fmt_int_buf(row, &rb);
     var ri = 0;
     while (ri < rn) { off = _spin_anim_apc(off, load8(&rb + ri)); ri = ri + 1; }
-    off = _spin_anim_ap(off, ";6H");
-    off = _spin_anim_apc(off, 27); off = _spin_anim_apc(off, 91); off = _spin_anim_apc(off, 75);   # CSI K
-    off = _spin_anim_apc(off, 32);                                        # the blank column the cursor parks on
+    off = _spin_anim_apc(off, 59);                                        # ;
+    var cb[24];
+    var cn = fmt_int_buf(col, &cb);
+    var ci = 0;
+    while (ci < cn) { off = _spin_anim_apc(off, load8(&cb + ci)); ci = ci + 1; }
+    off = _spin_anim_apc(off, 72);                                        # H
     off = _spin_anim_ap(off, ui_sgr(ROLE_ACCENT));
     off = _spin_anim_ap(off, spin_glyph(_spin_frame));
-    off = _spin_anim_ap(off, ui_reset());
-    off = _spin_anim_ap(off, ui_sgr(ROLE_FAINT));
-    if (_spin_label == 1) { off = _spin_anim_ap(off, " running "); off = _spin_anim_ap(off, _spin_label_buf); off = _spin_anim_ap(off, "…"); }
-    else { off = _spin_anim_ap(off, " working…"); }
     off = _spin_anim_ap(off, ui_reset());
     off = _spin_anim_apc(off, 27); off = _spin_anim_apc(off, 56);          # ESC 8  — restore cursor
     return off;
@@ -2061,7 +2138,6 @@ fn _spin_anim_frame(row) {
 # _spin_anim_worker: the thread body. One frame per SPIN_ANIM_MS, polled in short steps so a disarm is
 # noticed promptly. Writes ONLY while it holds the PAINTING state.
 fn _spin_anim_worker(arg) {
-    var row = arg;
     while (atomic_load(_spin_anim_run) == 1) {
         var waited = 0;
         while ((waited < SPIN_ANIM_MS) && (atomic_load(_spin_anim_run) == 1)) {
@@ -2071,7 +2147,7 @@ fn _spin_anim_worker(arg) {
         if (atomic_load(_spin_anim_run) == 1) {
             if (atomic_cas(_spin_anim_state, SPIN_ANIM_ARMED, SPIN_ANIM_PAINTING) == 1) {
                 spin_advance();
-                var n = _spin_anim_frame(row);
+                var n = _spin_anim_frame();
                 if (n > 0) { fd1_write(_spin_anim_buf, n); }
                 atomic_store(_spin_anim_state, SPIN_ANIM_ARMED);
             }
@@ -2086,13 +2162,12 @@ fn _spin_anim_worker(arg) {
 fn spin_anim_arm() {
     if (THREADS_CONCURRENT == 0) { return 0; }         # 0.55.2: on AGNOS thread_create runs the body inline, and this one loops
     if (_spin_active == 0) { return 0; }
-    if (_comp_len > 0) { return 0; }                   # 0.45.2: a draft owns the row (see spin_paint)
     if (out_mode() != OUT_RING) { return 0; }
     if (_spin_anim_thread != 0) { return 0; }          # already armed (nested call) — one worker only
     if (_spin_anim_alloc() == 0) { return 0; }
     atomic_store(_spin_anim_run, 1);
     atomic_store(_spin_anim_state, SPIN_ANIM_ARMED);
-    var t = thread_create(&_spin_anim_worker, tui_composer_top(_tui_rows, _comp_total_rows(), _tui_show_status));   # the input row (empty mid-turn)
+    var t = thread_create(&_spin_anim_worker, 0);       # 0.60.0: the cell is _spin_pos, which spin_paint keeps current
     if (t == 0) {                                       # no threads on this target -> the 0.9.2 behaviour
         atomic_store(_spin_anim_run, 0);
         atomic_store(_spin_anim_state, SPIN_ANIM_IDLE);
@@ -2195,9 +2270,12 @@ fn _tui_term_seen() {
 
 # _tui_read_wait (read_line_prompt's hook): before a cooked read, until a line can be read. 1 when a signal asked the session to end
 # first: a cooked read would otherwise sit past it, with the signal blocked, for as long as nobody answered.
+# 0.60.0 (gap 13): and when Ctrl-C was pressed at it. A cooked line turns Ctrl-C into SIGINT, which the session blocks; it waited in
+# the signalfd while the prompt waited for a line. Now it is no answer, which refuses, and the line is stopped.
 fn _tui_read_wait() {
-    if (_sigterm_fd < 0) { return 0; }
+    if ((_sigterm_fd < 0) && (_sigint_fd < 0)) { return 0; }
     while (_tui_term_seen() == 0) {
+        if (_tui_sigint_seen() == 1) { if (_tui_turn_live == 1) { _tui_stop(); } return 1; }
         if (fd_wait_ready(0, 0, 100) != 0) { return 0; }
     }
     return 1;
@@ -2438,6 +2516,13 @@ fn tui_confirm_begin() {
     tui_mouse_disable();                                # 0.53.3 (S-8): a cooked read takes the bytes these modes send: a wheel notch or a bracketed paste
     tui_bpaste_disable();                               # went into an ask_user answer as raw escapes (a confirm then denied, safely, on them)
     intr_suspend();                                     # 0.34.1: leave Esc-poll mode so the cooked y/n read_line works (agentic tool-phase arming)
+    if ((_tui_turn_live == 1) && (_tui_turn_cooked == 0)) {
+        # 0.60.0 (gap 13): a line runs raw now, and the question reads a cooked line. What was typed before it goes to the input
+        # first, as anything typed in a turn does: read_line_prompt drops whatever is left in the terminal, so it cannot answer.
+        _tui_turn_poll();
+        _tui_turn_cooked = 1;
+        term_cooked();
+    }
     var lr = _tui_rows;
     var lc = _tui_cols;
     _tui_cfm_rows = 0; _tui_cfm_cols = 0;
@@ -2488,6 +2573,7 @@ fn tui_confirm_end() {
     _spin_active = _spin_suspended;     # resume the spinner if a turn is still in flight
     spin_paint();
     intr_resume();                      # 0.34.1: re-enter Esc-poll mode for the rest of the tool phase (if suspend armed it)
+    if (_tui_turn_cooked == 1) { _tui_turn_cooked = 0; term_raw(0); }   # 0.60.0: back to the line's raw keys
     tui_bpaste_enable();
     tui_mouse_enable();
     return 0;
@@ -2697,7 +2783,7 @@ fn _tui_tree_enter() {
     off = _ftree_append_cstr(_tui_cmdbuf, off, 4160, "/read ");
     off = _ftree_append_cstr(_tui_cmdbuf, off, 4160, _tui_pathbuf);
     store8(_tui_cmdbuf + off, 0);
-    var keep = tui_run_line(_tui_cmdbuf);   # capture + dispatch + repaint feed; focus stays on the tree
+    var keep = _tui_submit(_tui_cmdbuf);   # capture + dispatch + repaint feed; focus stays on the tree (0.60.0: and what was queued meanwhile)
     if (keep == 0) { _tui_running = 0; } else { tui_relayout(); tui_git_refresh(); }
     return 0;
 }
@@ -2711,7 +2797,7 @@ fn _tui_tree_key(key) {
     elif (key == KEY_RIGHT) { ftree_expand(); tui_relayout(); }
     elif (key == KEY_LEFT) { ftree_collapse(); tui_relayout(); }
     elif (key == KEY_ENTER) { _tui_tree_enter(); }
-    elif (key == KEY_CTRLC) { _tui_running = 0; }
+    elif (key == KEY_CTRLX) { _tui_running = 0; }
     elif (key == KEY_EOF) { _tui_running = 0; }
     elif ((key == KEY_CHAR) || (key == KEY_UTF8)) {
         _tui_focus = FOCUS_COMPOSER;
@@ -2805,16 +2891,263 @@ fn tui_run_line(line) {
     ui_emit(ROLE_ACCENT, "{(o> "); emit_clean_text(line);   # echo the submitted command (captured); 0.53.3 (S-6): cleaned, as cmd_task's echo is: the tree's Enter builds this line from a raw $PWD
     feed_flush_pending();                        # seal the echo as its own feed line
     feed_repaint();                              # show the echo IMMEDIATELY (before a slow turn)
+    # 0.60.0 (gap 13): the terminal stays RAW, and the input stays live: every wait reads keys through _tui_turn_poll. It dropped to
+    # cooked here for the gate's y/n, which its bracket now does for itself (tui_confirm_begin), and in cooked mode a typed key was
+    # echoed over the frame and then thrown away, and Ctrl-C was a signal nothing read.
+    _tui_turn_live = 1;
+    _tui_turn_stopped = 0;
+    _tui_queue_full = 0;
+    _tui_turn_h = tui_cur_composer_height();
+    intr_reset();                                # a stop belongs to the line it was asked for
+    intr_check_hook_set(&_tui_turn_poll);
     spin_begin();                                # show the working indicator for the dispatch window
-    term_cooked();                               # canonical mode for read_line-based confirms
+    _tui_turn_paint(0);                          # and the input's own words for a turn: it was painted for the prompt just before
     var keep = dispatch(line);
     spin_end();                                  # stop the indicator (the caller's relayout repaints the input)
+    intr_check_hook_set(0);
+    _tui_turn_live = 0;
     out_mode_set(OUT_FD1);                        # stop capturing before any chrome paints
     _tui_git_due = 1;                            # the turn may have changed the worktree (/run, agentic edit); 0.53.3 (M-3): probed once the prompt is back (tui_git_refresh) — refresh git for the status bar (the following tui_relayout repaints it)
     if (term_raw(0) < 0) { return 0; }           # couldn't re-enter raw -> end the session cleanly
     feed_flush_pending();                        # seal a trailing un-newlined dispatch line
     feed_repaint();                              # paint the captured output
     return keep;
+}
+
+# --- the input through a turn (0.60.0, gap 13, ADR-0027) --------------------------------------------------------------
+# Through 0.59 a turn ran with the input blank, and the Esc poll read every key and kept only an Esc: what was typed was lost,
+# Ctrl-C was a signal blocked for the alternate screen's sake and read by nothing, and nothing on screen said that Esc stops.
+# Now every wait of a line reads keys through tui_read_key, as the prompt does: this hook is the interrupt seam's for the length
+# of a line, and the seam is polled at each stream frame, between tool calls, and on every tick of a command's or a request's
+# wait. Typing edits the input. Enter queues it (src/steer.cyr): words reach the model before its next step, and a command runs
+# when the turn is over. Up on an empty input takes the last queued line back. The wheel, Shift-Up/Down and PgUp/PgDn scroll the
+# feed. Esc, Ctrl-C and Ctrl-X stop. Everything else a modal or a pane would take waits for the prompt.
+var TUI_TURN_KEYS = 256;         # keys one look takes: a paste is one key
+
+fn tui_turn_live() { return _tui_turn_live; }
+fn tui_turn_stopped() { return _tui_turn_stopped; }
+
+# _tui_key_ready: 1 when tui_read_key would not wait for the first byte.
+fn _tui_key_ready() {
+    if (_tui_pushback >= 0) { return 1; }
+    if (term_key_src() != 0) {
+        if (term_key_fill() != 0) { return 1; }   # bytes, or -1 for a source that has gone, which reads as the end
+        return 0;
+    }
+    #ifdef CYRIUS_TARGET_LINUX
+    if (fd_wait_ready(0, 0, 0) == 1) { return 1; }
+    #endif
+    return 0;
+}
+
+# _tui_sigint_seen: a SIGINT queued on the session's signalfd since the last look. In raw mode Ctrl-C is a byte; this is the
+# Ctrl-C pressed at a question's cooked prompt, or a `kill -INT`. Either way the operator's word to stop.
+fn _tui_sigint_seen() {
+    #ifdef CYRIUS_TARGET_LINUX
+    if (_sigint_fd < 0) { return 0; }
+    if (fd_wait_ready(_sigint_fd, 0, 0) != 1) { return 0; }
+    var info[128];
+    sys_read(_sigint_fd, &info, 128);
+    return 1;
+    #endif
+    return 0;
+}
+
+# _tui_stop: the line was asked to stop. The turn sees it at its next look, and a running command is stopped by its wait.
+fn _tui_stop() {
+    if (_tui_turn_stopped == 0) { _tui_turn_stopped = 1; intr_signal(); }
+    return 0;
+}
+
+# _tui_queue_draft: Enter during a turn. The input goes to the queue as dispatch would read it, words or a command. A queue
+# past what the input can take back (a stop returns it there), or past its eight lines, leaves the line in the input and the
+# rule says so. Returns what to paint (_tui_turn_key).
+fn _tui_queue_draft() {
+    if (_comp_len == 0) { return 0; }
+    # Straight from the input, never through _tui_copy_line: its buffer may hold the line that is running, and a turn reads its prompt again
+    # after the stream when it asks again (hoosh_send's retries).
+    var line = led_buf();
+    store8(line + _comp_len, 0);
+    var task = 0;
+    if (classify_input(line) == CMD_TASK) { task = 1; }
+    var ok = 0;
+    if ((steer_used() + _comp_len + 1) <= COMPOSER_CAP) { ok = steer_push(line, _comp_len, task); }
+    if (ok == 0) { _tui_queue_full = 1; return 1; }
+    _tui_queue_full = 0;
+    var stored = inhist_push(line, _comp_len);
+    if (stored == 1) { inhist_persist_save(); }
+    inhist_nav_reset();
+    led_reset();
+    return 1;
+}
+
+# _tui_unqueue_last: Up on an empty input during a turn: the line queued last comes back to be edited.
+fn _tui_unqueue_last() {
+    var t = steer_take_last();
+    if (t == 0) { return 0; }
+    led_reset();
+    led_paste(t, strlen(t));
+    _tui_queue_full = 0;
+    return 1;
+}
+
+# _tui_turn_key: one key read during a line. 0 nothing to paint, 1 the input, 2 the whole body.
+fn _tui_turn_key(key) {
+    if ((key == KEY_ESC) || (key == KEY_CTRLC) || (key == KEY_CTRLX)) { _tui_stop(); return 1; }
+    if (key == KEY_EOF) { _tui_running = 0; _tui_stop(); return 0; }
+    if (key == KEY_ENTER) { return _tui_queue_draft(); }
+    if (key == KEY_UP) {
+        if ((_comp_len == 0) && (steer_count() > 0)) { return _tui_unqueue_last(); }
+        led_up();
+        return 1;
+    }
+    if (key == KEY_DOWN) { led_down(); return 1; }
+    var d = 0;
+    if (key == KEY_SCROLL_UP) { d = 3; }
+    elif (key == KEY_SCROLL_DOWN) { d = 0 - 3; }
+    elif (key == KEY_PGUP) { d = _tui_feed_rows() - 1; }
+    elif (key == KEY_PGDN) { d = 0 - (_tui_feed_rows() - 1); }
+    if (d != 0) {
+        var m = _tui_feed_maxscroll();
+        var sc = feed_scroll() + d;
+        if (sc < 0) { sc = 0; }
+        if (sc > m) { sc = m; }
+        feed_scroll_set(sc);
+        return 2;
+    }
+    if (key == KEY_PASTE) { led_paste(_paste_buf, _paste_len); return 1; }
+    if (key == KEY_UTF8) { led_utf8(); return 1; }
+    if (key == KEY_TAB) { _tui_at_complete(); return 1; }
+    if ((key == KEY_NONE) || (key == KEY_MOUSE) || (key == KEY_FIND) || (key == KEY_PICK) || (key == KEY_REPROBE)) { return 0; }
+    if ((key == KEY_TOGGLE_STATUS) || (key == KEY_TOGGLE_TREE) || (key == KEY_TOGGLE_THEME)) { return 0; }
+    led_feed(key, _tui_key_ch);                  # a character, Backspace, Delete, the arrows, the word keys, the kills
+    return 1;
+}
+
+# _tui_turn_paint: the input, or the whole body when its height or the feed's scroll moved, on the screen in the middle of a
+# line. Under OUT_FD1 for the paint (the input's prompt and draft go through emit, which the turn's capture would send to the
+# feed), and with the animator held off, so its glyph and this paint never interleave.
+fn _tui_turn_paint(full) {
+    spin_anim_claim();
+    var om = out_mode();
+    out_mode_set(OUT_FD1);
+    frame_begin();
+    if ((full == 1) || (tui_cur_composer_height() != _tui_turn_h)) { tui_repaint_body(); }
+    else { tui_draw_composer(); }
+    spin_paint();
+    frame_end();
+    out_mode_set(om);
+    _tui_turn_h = tui_cur_composer_height();
+    spin_anim_release();
+    return 0;
+}
+
+# _tui_turn_poll: the interrupt seam's hook while a line runs. Reads what was typed, paints what changed, and answers the stop
+# flag. Never while a question holds the terminal cooked: its line is the question's.
+fn _tui_turn_poll() {
+    if ((_tui_turn_live == 0) || (_tui_turn_cooked == 1) || (_tui_turn_in == 1)) { return intr_pending(); }
+    _tui_turn_in = 1;
+    var paint = 0;
+    var n = 0;
+    while ((n < TUI_TURN_KEYS) && (_tui_running == 1) && (_tui_key_ready() == 1)) {
+        var p = _tui_turn_key(tui_read_key());
+        if (p > paint) { paint = p; }
+        n = n + 1;
+    }
+    if (_tui_sigint_seen() == 1) { _tui_stop(); if (paint == 0) { paint = 1; } }
+    if (paint > 0) { _tui_turn_paint(paint - 1); }
+    _tui_turn_in = 0;
+    return intr_pending();
+}
+
+# _tui_queue_to_input: after a stop, what was queued goes back to the input, before what is there, unsent.
+fn _tui_queue_to_input() {
+    if (steer_count() == 0) { return 0; }
+    var keep_n = _comp_len;
+    var keep = 0;
+    if (keep_n > 0) { keep = alloc(keep_n + 1); memcpy(keep, _composer, keep_n); store8(keep + keep_n, 0); }
+    var t = steer_take_all();
+    led_reset();
+    led_paste(t, strlen(t));
+    var cut = _led_paste_cut;
+    if (keep_n > 0) { led_feed(KEY_NEWLINE, 0); led_paste(keep, keep_n); if (_led_paste_cut == 1) { cut = 1; } }
+    if (cut == 1) {
+        out_mode_set(OUT_RING);
+        ui_emit(ROLE_RED, "  the input holds 4 KB"); ui_emit(ROLE_FAINT, " — part of what was queued and typed did not fit back into it");
+        feed_flush_pending();
+        out_mode_set(OUT_FD1);
+    }
+    return 1;
+}
+
+# _tui_submit: run a line, then what was queued while it ran, as if each were typed when the last one ended. A line that was
+# stopped hands the queue back to the input instead. Returns dispatch's keep-going flag.
+fn _tui_submit(line) {
+    var keep = tui_run_line(line);
+    _tui_after_line(keep);
+    while ((keep == 1) && (_tui_running == 1) && (_tui_turn_stopped == 0) && (steer_count() > 0)) {
+        var next = steer_take_next();
+        if (next != 0) {
+            if (_tui_runbuf == 0) { _tui_runbuf = alloc(STEER_CAP + 64); }
+            var nn = strlen(next);
+            memcpy(_tui_runbuf, next, nn);
+            store8(_tui_runbuf + nn, 0);
+            tui_relayout();
+            keep = tui_run_line(_tui_runbuf);
+            _tui_after_line(keep);
+        }
+    }
+    if (_tui_turn_stopped == 1) { _tui_queue_to_input(); }
+    return keep;
+}
+
+# _tui_after_line: the notes a line can leave, once each (they were the prompt loop's own until 0.60.0).
+fn _tui_after_line(keep) {
+    if (inhist_persist_broke() == 1) {   # 0.11.2: a save failed mid-session -> announce ONCE
+        inhist_persist_broke_ack();
+        out_mode_set(OUT_RING);
+        ui_emit(ROLE_FAINT, "input history: write failed — persistence disabled for this session");
+        feed_flush_pending();
+        out_mode_set(OUT_FD1);
+    }
+    if (toolpin_store_broke() == 1) {    # 0.51.0 (F6): a pin-store write failed mid-session -> announce ONCE
+        toolpin_store_broke_ack();
+        out_mode_set(OUT_RING);
+        ui_emit(ROLE_RED, "tool pins: store write failed — pins are session-scoped from here");
+        feed_flush_pending();
+        out_mode_set(OUT_FD1);
+    }
+    if (sess_persist_broke() == 1) {     # 0.24.2: a conversation-file save failed mid-session -> announce ONCE
+        sess_persist_broke_ack();
+        out_mode_set(OUT_RING);
+        ui_emit(ROLE_FAINT, "session file: write failed — resume disabled for this session");
+        feed_flush_pending();
+        out_mode_set(OUT_FD1);
+    }
+    return 0;
+}
+
+# _tui_ctrlc (0.60.0): Ctrl-C at the prompt. Ctrl-C now stops a turn, and a second press there used to reach this prompt and end
+# thoth with the draft. So here it clears a draft (into the recall ring: Up brings it back), and on an empty input it asks to
+# be pressed again within TUI_CTRLC_MS. Ctrl-X still leaves at once. Returns 1 when the session should end.
+fn _tui_ctrlc(now) {
+    if (_comp_len > 0) {
+        inhist_push(led_buf(), led_len());
+        inhist_nav_reset();
+        led_reset();
+        _tui_ctrlc_at = 0;
+        return 0;
+    }
+    if ((_tui_ctrlc_at != 0) && ((now - _tui_ctrlc_at) < TUI_CTRLC_MS) && (now >= _tui_ctrlc_at)) { return 1; }
+    _tui_ctrlc_at = now;
+    if (_tui_ctrlc_at == 0) { _tui_ctrlc_at = 1; }
+    return 0;
+}
+# _tui_ctrlc_asked: 1 while the prompt is waiting for the second press.
+fn _tui_ctrlc_asked(now) {
+    if (_tui_ctrlc_at == 0) { return 0; }
+    if ((now < _tui_ctrlc_at) || ((now - _tui_ctrlc_at) >= TUI_CTRLC_MS)) { return 0; }
+    return 1;
 }
 
 # --- SIGWINCH multiplex (0.9.2): instant resize ---------------------------
@@ -2907,6 +3240,7 @@ fn tui_wait_event() {
     #ifdef CYRIUS_TARGET_LINUX
     var tmo = 0 - 1;                                    # block until ready, unless a probe is out (0.54.0)
     if ((hoosh_health_pending() == 1) || (git_probe_pending() == 1)) { tmo = NET_TICK_MS; }
+    if ((_tui_ctrlc_at != 0) && (tmo < 0)) { tmo = 250; }        # 0.60.0: Ctrl-C's question lapses on its own
     var n = sys_epoll_wait(_epfd, _tui_epoll_buf, 3, tmo);
     if ((n == 0) && (tmo >= 0)) { return EV_TICK; }
     if (n <= 0) { return EV_KEY; }                      # EINTR/spurious -> attempt a read
@@ -3162,12 +3496,14 @@ fn tui_loop() {
             tui_relayout();
             if (_mpick_active == 1) { _tui_pick_paint(); }         # 0.24.0: the picker owns the feed band while open
         } elif (ev == EV_TICK) {
+            if ((_tui_ctrlc_at != 0) && (_tui_ctrlc_asked(clock_now_ms()) == 0)) { _tui_ctrlc_at = 0; tui_draw_composer(); }   # 0.60.0: the question lapsed
             _tui_probe_land();
             if (git_probe_land() == 1) { tui_relayout(); }
         } elif (ev == EV_TERM) {
             _tui_term_seen();
         } else {
             var key = tui_read_key();
+            if ((key != KEY_CTRLC) && (_tui_ctrlc_at != 0)) { _tui_ctrlc_at = 0; if ((_mpick_active == 0) && (_fsearch_active == 0)) { tui_draw_composer(); } }   # 0.60.0: any other key withdraws the question
             if (_mpick_active == 1) { _tui_pick_key(key); }         # 0.24.0: the model picker owns every key while active
             elif (_fsearch_active == 1) { _tui_search_key(key); }   # 0.18.4: the search modal owns every key while active
             elif (key == KEY_FIND) { _tui_search_enter(); }        # Ctrl-F -> open feed search
@@ -3217,6 +3553,8 @@ fn tui_loop() {
             } elif (key == KEY_PGUP) { _tui_feed_scroll_by(_tui_feed_rows() - 1);
             } elif (key == KEY_PGDN) { _tui_feed_scroll_by(0 - (_tui_feed_rows() - 1));
             } elif (key == KEY_MOUSE) { _tui_mouse_click();   # 0.17.2: left-click -> focus composer/tree (before FOCUS_TREE so it works in any focus)
+            } elif (key == KEY_CTRLC) {                       # 0.60.0: clears a draft; on an empty input, the second press leaves
+                if (_tui_ctrlc(clock_now_ms()) == 1) { _tui_running = 0; } else { tui_after_edit(tui_cur_composer_height()); }
             } elif (_tui_focus == FOCUS_TREE) {
                 _tui_tree_key(key);    # tree navigation (↑↓→← Enter; a char hands focus back)
             } elif ((key == KEY_UP) || (key == KEY_DOWN)) {
@@ -3258,28 +3596,7 @@ fn tui_loop() {
                     var line = _tui_copy_line();   # snapshot the line before clearing
                     led_reset();
                     tui_repaint_body();            # composer empties IMMEDIATELY (+ feed reflows if it was multi-line)
-                    var keep = tui_run_line(line);
-                    if (inhist_persist_broke() == 1) {   # 0.11.2: a save failed mid-session -> announce ONCE
-                        inhist_persist_broke_ack();
-                        out_mode_set(OUT_RING);
-                        ui_emit(ROLE_FAINT, "input history: write failed — persistence disabled for this session");
-                        feed_flush_pending();
-                        out_mode_set(OUT_FD1);
-                    }
-                    if (toolpin_store_broke() == 1) {    # 0.51.0 (F6): a pin-store write failed mid-session -> announce ONCE
-                        toolpin_store_broke_ack();
-                        out_mode_set(OUT_RING);
-                        ui_emit(ROLE_RED, "tool pins: store write failed — pins are session-scoped from here");
-                        feed_flush_pending();
-                        out_mode_set(OUT_FD1);
-                    }
-                    if (sess_persist_broke() == 1) {     # 0.24.2: a conversation-file save failed mid-session -> announce ONCE
-                        sess_persist_broke_ack();
-                        out_mode_set(OUT_RING);
-                        ui_emit(ROLE_FAINT, "session file: write failed — resume disabled for this session");
-                        feed_flush_pending();
-                        out_mode_set(OUT_FD1);
-                    }
+                    var keep = _tui_submit(line);  # 0.60.0: and what was queued while it ran; the notes it may leave are _tui_after_line's
                     if (keep == 0) { _tui_running = 0; }
                     else { tui_relayout(); tui_git_refresh(); }
                 } elif (act == ACT_EOF) {

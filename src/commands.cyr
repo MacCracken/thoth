@@ -55,6 +55,7 @@ enum Cmd {
     CMD_RESOURCES = 47;   # 0.43.0 (T2-7): list MCP resources published by daimon's hosts
     CMD_RESOURCE = 48;    # 0.43.0 (T2-7): read one MCP resource by URI
     CMD_PROMPTS = 49;     # 0.43.0 (T2-7): list MCP prompts (each is also a slash command)
+    CMD_JOBS = 50;        # 0.60.0 (gap 13): the background jobs the model started
 }
 
 # token_is: 1 if line's first whitespace-delimited token equals word exactly.
@@ -188,6 +189,7 @@ fn classify_input(line) {
     if (token_is(line, "/resources") == 1) { return CMD_RESOURCES; }   # 0.43.0 (T2-7)
     if (token_is(line, "/resource") == 1) { return CMD_RESOURCE; }     # longer name first — /resource is a prefix of /resources
     if (token_is(line, "/prompts") == 1) { return CMD_PROMPTS; }
+    if (token_is(line, "/jobs") == 1) { return CMD_JOBS; }
     if (token_is(line, "/audit") == 1) { return CMD_AUDIT; }
     if (token_is(line, "/grants") == 1) { return CMD_GRANTS; }
     if (token_is(line, "/compact") == 1) { return CMD_COMPACT; }
@@ -251,6 +253,7 @@ fn cmd_help() {
     _help_line("  /resource <uri>", "    read one MCP resource into the conversation");
     _help_line("  /prompts", "           list MCP prompts (each is usable as /<name> …)");
     _help_line("  /grants [clear]", "   session authorization grants (answers of 'a' at a confirm)");
+    _help_line("  /jobs [id|stop <id|all>]", " background jobs the model started: list, one's output, or stop");
     _help_line("  /context", "           what is filling the context window right now");
     _help_line("  /compact [keep]", "    summarize older turns now and stop sending them (default keep 6)");
     _help_line("  /rewind [n|last]", "   undo the model's file writes (bare: list them)");
@@ -640,7 +643,8 @@ fn cmd_state() {
             ui_emit(ROLE_MUTED, " (needs POSIX /bin/sh -c; not advertised here)"); oprintln("");
         } else {
             ui_emit(ROLE_GREEN, "enabled");
-            emit(" — timeout "); ofmt_int(config_shell_timeout_ms()); emit("ms, cap "); ofmt_int(config_shell_output_cap()); emit("B, thoth_shell-gated");
+            emit(" — timeout "); ofmt_int(config_shell_timeout_ms()); emit("ms (up to "); ofmt_int(config_shell_max_timeout_ms()); emit("ms asked), cap "); ofmt_int(config_shell_output_cap()); emit("B, thoth_shell-gated");
+            if (job_supported() == 1) { job_poll_all(); emit(", jobs "); ofmt_int(job_running()); emit(" running"); }   # 0.60.0 (gap 13)
             if (config_shell_deny_count() > 0) { emit(", "); ofmt_int(config_shell_deny_count()); emit(" deny"); }
             if (config_shell_allow_count() > 0) { emit(", "); ofmt_int(config_shell_allow_count()); emit(" allow"); }
             if (config_shell_allow_local_count() > 0) { emit(", "); ofmt_int(config_shell_allow_local_count()); emit(" project allow"); }   # 0.52.6: a second filter
@@ -2482,6 +2486,67 @@ fn cmd_grants(line) {
     return 0;
 }
 
+# cmd_jobs (0.60.0, gap 13, ADR-0027): the background jobs the model started with `shell` — the list, one job's last output, or a stop. A job's
+# output is the command's, so it is drawn through the text sanitiser; reading it here takes nothing from what the model has yet to read.
+var CMD_JOB_TAIL = 4096;
+var _cmd_job_buf = 0;
+fn _cmd_job_head(j) {
+    emit("  "); emit(ui_sgr(ROLE_ACCENT)); ofmt_int(job_id(j)); emit(ui_reset());
+    emit("  "); emit(job_state_word(j));
+    if (job_state(j) == JOB_EXITED) { emit(" "); ofmt_int(job_code(j)); }
+    emit("  "); ofmt_int(job_age_ms(j) / 1000); emit(" s  ");
+    ofmt_int(job_bytes(j)); emit(" B  ");
+    emit_clean_line(job_cmd(j));
+    oprintln("");
+    return 0;
+}
+fn cmd_jobs(line) {
+    if (job_supported() == 0) { oprintln("background jobs are not supported on this platform."); return 0; }
+    job_poll_all();
+    var arg = arg_after(line);
+    if ((arg != 0) && (token_is(arg, "stop") == 1)) {
+        var a2 = arg_after(arg);
+        if (a2 == 0) { oprintln("usage: /jobs stop <id|all>"); return 0; }
+        if (streq(a2, "all") == 1) {
+            var n = job_stop_all();
+            emit("stopped "); ofmt_int(n); oprintln(" job(s).");
+            return 0;
+        }
+        var sj = job_find(atoi(a2));
+        if (sj == 0) { oprintln("no such job. /jobs lists them."); return 0; }
+        if (job_stop(sj) == 1) { emit("stopped job "); ofmt_int(job_id(sj)); oprintln("."); }
+        else { emit("job "); ofmt_int(job_id(sj)); oprintln(" had already ended."); }
+        return 0;
+    }
+    if (arg != 0) {
+        var j = job_find(atoi(arg));
+        if (j == 0) { oprintln("no such job. /jobs lists them."); return 0; }
+        _cmd_job_head(j);
+        if (_cmd_job_buf == 0) { _cmd_job_buf = alloc(CMD_JOB_TAIL + 1); }
+        var got = job_read(j, _cmd_job_buf, CMD_JOB_TAIL, 1);
+        store8(_cmd_job_buf + got, 0);
+        if (got == 0) { ui_emit(ROLE_FAINT, "  (no output)"); oprintln(""); return 0; }
+        if (job_skipped() > 0) { ui_emit(ROLE_FAINT, "  (the last 4 KB)"); oprintln(""); }
+        emit_clean_text(_cmd_job_buf);
+        if (load8(_cmd_job_buf + got - 1) != 10) { oprintln(""); }
+        return 0;
+    }
+    if (job_count() == 0) {
+        ui_emit(ROLE_MUTED, "no background jobs."); oprintln("");
+        ui_emit(ROLE_FAINT, "  the model starts one with shell and \"background\": true."); oprintln("");
+        return 0;
+    }
+    ui_emit(ROLE_ACCENT, "background jobs ("); ofmt_int(job_running()); ui_emit(ROLE_ACCENT, " running):"); oprintln("");
+    var k = 0;
+    while (k < job_count()) {
+        var jj = job_nth(k);
+        if (jj != 0) { _cmd_job_head(jj); }
+        k = k + 1;
+    }
+    ui_emit(ROLE_FAINT, "  /jobs <id> shows one's last output · /jobs stop <id|all> ends them · they end with thoth"); oprintln("");
+    return 0;
+}
+
 fn cmd_reset() {
     var n = session_history_len();
     session_history_clear();
@@ -3443,6 +3508,7 @@ fn _dispatch_d(line, depth) {
     if (c == CMD_RESOURCES) { cmd_resources(); return 1; }
     if (c == CMD_RESOURCE) { cmd_resource(line); return 1; }
     if (c == CMD_PROMPTS) { cmd_prompts(); return 1; }
+    if (c == CMD_JOBS) { cmd_jobs(line); return 1; }
     if (c == CMD_UNKNOWN_SLASH) {
         # Guard FIRST: refuse at the depth bound BEFORE writing a slot, so a cycle can never
         # write past the last per-depth buffer (the deepest write is slot ALIAS_MAX_DEPTH-1).

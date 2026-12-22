@@ -35,8 +35,10 @@ include "src/session.cyr"
 include "src/budget.cyr"
 include "src/roundlog.cyr"
 include "src/editlog.cyr"
+include "src/jobs.cyr"    # the background jobs' table (0.60.0, gap 13); memory only, before exec.cyr, which starts and stops them
 include "src/exec.cyr"
 include "src/intr.cyr"
+include "src/steer.cyr"   # what the operator types while a turn runs (0.60.0, gap 13, ADR-0027); pure; before agent, which takes the words between rounds
 include "src/netwait.cyr"
 include "src/hoosh.cyr"
 include "src/context.cyr"   # what a request carries of the conversation, and what it leaves out (0.58.0, ADR-0025); after hoosh, whose escaper and catalog it uses
@@ -263,6 +265,37 @@ fn bench_acp() {
     return 0;
 }
 
+# bench_steer: the queue a turn reads between rounds, and what one look at the keys costs mid-turn when nothing was typed — it runs at every
+# stream frame, every tool call and every tick of a wait (0.60.0, gap 13).
+fn bench_steer() {
+    var b = bench_new("steer_push_take");
+    bench_batch_start(b);
+    var i = 0;
+    while (i < 200000) {
+        steer_push("also check the tests", 20, 1); steer_push("/state", 6, 0); steer_push("and the docs", 12, 1);
+        steer_take_words(); steer_take_next(); steer_take_next();
+        i = i + 1;
+    }
+    _bn_report(b, 200000);
+    var pp[16];                                       # an empty pipe on fd 0: nothing typed, and no end of input either
+    store64(&pp, 0);
+    sys_pipe(&pp);
+    var dn = load32(&pp);
+    var pw = load32(&pp + 4);
+    var sv0 = sys_dup(0);
+    sys_dup2(dn, 0);
+    _tui_turn_live = 1; _tui_running = 1; _tui_turn_cooked = 0;
+    b = bench_new("tui_turn_poll_idle");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 200000) { _tui_turn_poll(); i = i + 1; }
+    _bn_report(b, 200000);
+    _tui_turn_live = 0;
+    sys_dup2(sv0, 0);
+    sys_close(sv0); sys_close(dn); sys_close(pw);
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     _bn_lines = _bn_fill_lines(60000);
@@ -276,6 +309,7 @@ fn main(): i64 {
     bench_session();
     bench_term();
     bench_acp();
+    bench_steer();
     return 0;
 }
 

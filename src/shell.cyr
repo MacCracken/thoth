@@ -220,6 +220,175 @@ fn _shell_build_result(cap_total, code, timed, timeout_ms, truncated) {
     return _shell_res_buf;
 }
 
+# --- how long, and in the background (0.60.0, gap 13, ADR-0027) --------------------------------------------------------------
+# A command ran for [shell].timeout_ms and no longer, and the model saw nothing of it until it ended: a 40 s build was a timeout, and a dev
+# server was a timeout with half its banner. `timeout` asks for more time, up to [shell].max_timeout_ms. `background` starts the command as a
+# job (exec.cyr) and returns after its first JOB_FIRST_MS with what it wrote so far and an id; `shell_job` reads on, waits, or stops it.
+
+# _shell_int_arg: a whole number of `key` from the arguments: -2 when absent or null, -1 when it is not one. A string of digits counts:
+# models send "30" as often as 30.
+fn _shell_int_arg(v, key) {
+    var a = bayan_json_v_obj_get_by_cstr(v, key);
+    if (a == 0) { return 0 - 2; }
+    var t = bayan_json_v_tag(a);
+    if (t == JTAG_NULL) { return 0 - 2; }
+    if (t == JTAG_INT) { var n = bayan_json_v_int(a); if (n < 0) { return 0 - 1; } return n; }
+    if (t == JTAG_STR) {
+        var s = bayan_json_v_str(a);
+        var l = str_len(s);
+        if ((l == 0) || (l > 9)) { return 0 - 1; }
+        var m = 0;
+        var i = 0;
+        while (i < l) {
+            var c = load8(str_data(s) + i);
+            if ((c < 48) || (c > 57)) { return 0 - 1; }
+            m = m * 10 + (c - 48);
+            i = i + 1;
+        }
+        return m;
+    }
+    return 0 - 1;
+}
+# _shell_true_arg: 1 for a JSON true, or the string "true"; 0 for anything else.
+fn _shell_true_arg(v, key) {
+    var a = bayan_json_v_obj_get_by_cstr(v, key);
+    if (a == 0) { return 0; }
+    if (bayan_json_v_bool(a) == 1) { return 1; }
+    if (bayan_json_v_tag(a) == JTAG_STR) { if (streq(str_cstr(bayan_json_v_str(a)), "true") == 1) { return 1; } }
+    return 0;
+}
+# shell_timeout_for: the deadline a call that asked for `sec` seconds gets: at least a second, at most config_shell_max_timeout_ms().
+fn shell_timeout_for(sec) {
+    var most = config_shell_max_timeout_ms();
+    if (sec > (most / 1000 + 1)) { return most; }
+    var ms = sec * 1000;
+    if (ms < 1000) { ms = 1000; }
+    if (ms > most) { ms = most; }
+    return ms;
+}
+
+# _shell_out_into: `n` bytes of a job's output from _shell_cap_buf into _shell_res_buf at `off`, NULs as spaces, ending on a line. Returns
+# the new offset.
+fn _shell_out_into(off, n) {
+    var i = 0;
+    while (i < n) {
+        var c = load8(_shell_cap_buf + i);
+        if (c == 0) { c = 32; }
+        store8(_shell_res_buf + off, c);
+        off = off + 1;
+        i = i + 1;
+    }
+    if ((n > 0) && (load8(_shell_res_buf + off - 1) != 10)) { store8(_shell_res_buf + off, 10); off = off + 1; }
+    return off;
+}
+# _shell_job_footer: where job `j` stands, for the model. `wait_stopped` 1 when the operator stopped the wait (the job runs on).
+fn _shell_job_footer(off, j, wait_stopped) {
+    var cap = _shell_buf_cap + 256;
+    var id = job_id(j);
+    var st = job_state(j);
+    var secs = job_age_ms(j) / 1000;
+    off = _append_cstr_cap(_shell_res_buf, off, cap, "(job ");
+    off = _append_int(_shell_res_buf, off, id);
+    if (st == JOB_RUNNING) {
+        off = _append_cstr_cap(_shell_res_buf, off, cap, ": running for ");
+        off = _append_int(_shell_res_buf, off, secs);
+        off = _append_cstr_cap(_shell_res_buf, off, cap, " s, ");
+        off = _append_int(_shell_res_buf, off, job_bytes(j));
+        off = _append_cstr_cap(_shell_res_buf, off, cap, " bytes written in all");
+        if (wait_stopped == 1) { off = _append_cstr_cap(_shell_res_buf, off, cap, "; the operator stopped the wait, not the job"); }
+    } elif (st == JOB_EXITED) {
+        off = _append_cstr_cap(_shell_res_buf, off, cap, ": exit ");
+        off = _append_int(_shell_res_buf, off, job_code(j));
+        off = _append_cstr_cap(_shell_res_buf, off, cap, " after ");
+        off = _append_int(_shell_res_buf, off, secs);
+        off = _append_cstr_cap(_shell_res_buf, off, cap, " s");
+    } elif (st == JOB_CUT) {
+        off = _append_cstr_cap(_shell_res_buf, off, cap, ": stopped after ");
+        off = _append_int(_shell_res_buf, off, secs);
+        off = _append_cstr_cap(_shell_res_buf, off, cap, " s, for writing more than 16 MB: redirect a chatty command's output to a file of its own");
+    } else {
+        off = _append_cstr_cap(_shell_res_buf, off, cap, ": stopped after ");
+        off = _append_int(_shell_res_buf, off, secs);
+        off = _append_cstr_cap(_shell_res_buf, off, cap, " s");
+    }
+    if (job_skipped() > 0) {
+        off = _append_cstr_cap(_shell_res_buf, off, cap, "; ");
+        off = _append_int(_shell_res_buf, off, job_skipped());
+        off = _append_cstr_cap(_shell_res_buf, off, cap, " bytes before what is above are not shown");
+    }
+    off = _append_cstr_cap(_shell_res_buf, off, cap, ")");
+    store8(_shell_res_buf + off, 0);
+    return off;
+}
+# _shell_job_log: one line in the session log for a job's start or a look at it.
+fn _shell_job_log(what, j) {
+    log_begin("shell_job");
+    log_kv_str("action", what);
+    log_kv_int("id", job_id(j));
+    log_kv_str("state", job_state_word(j));
+    log_kv_int("bytes", job_bytes(j));
+    log_commit(SK_INFO);
+    return 0;
+}
+
+# _shell_bg: start `cmd` as a job, already gated, and the first look at it.
+fn _shell_bg(cmd) {
+    var id = job_start(cmd);
+    if (id == 0) { _shell_audit_run(cmd, "job-refused", 0, 0, SK_WARN); return "(shell: 8 background jobs are running already; stop one with shell_job and \"stop\": true first)"; }
+    if (id < 0) { _shell_audit_run(cmd, "spawn-fail", id, 0, SK_WARN); return "(shell: could not start the job: making its output file, a pipe or the fork failed)"; }
+    var j = job_find(id);
+    var w = job_wait(j, JOB_FIRST_MS);
+    var cap = _shell_bufs_ensure();
+    var n = job_read(j, _shell_cap_buf, cap, 0);
+    var off = _shell_out_into(0, n);
+    if (n == 0) { off = _append_cstr_cap(_shell_res_buf, off, cap + 256, "(no output yet)\n"); }
+    var ws = 0;
+    if (w == 2) { ws = 1; }
+    off = _shell_job_footer(off, j, ws);
+    if (job_state(j) == JOB_RUNNING) {
+        off = _append_cstr_cap(_shell_res_buf, off, cap + 256, "\n(it runs on in the background: shell_job with {\"id\": ");
+        off = _append_int(_shell_res_buf, off, id);
+        off = _append_cstr_cap(_shell_res_buf, off, cap + 256, "} reads what it writes next, \"wait\" waits for it to end, \"stop\": true ends it)");
+        store8(_shell_res_buf + off, 0);
+    }
+    _shell_audit_run(cmd, "job", id, n, SK_INFO);
+    _shell_job_log("start", j);
+    _shell_last_ok = 1;
+    return _shell_res_buf;
+}
+
+# shell_job_tool (0.60.0): {"id", "wait"?, "stop"?}: what job `id` wrote since the last read, after waiting up to `wait` seconds for it to end,
+# or after stopping it. No gate: it reads and ends only what the gated `shell` call started, and the operator's pre_tool hook still sees it.
+var _shell_job_last_ok = 0;
+fn shell_job_last_ok() { return _shell_job_last_ok; }
+fn shell_job_tool(args_cstr) {
+    _shell_job_last_ok = 0;
+    if (job_supported() == 0) { return "(shell_job: background jobs are not supported on this platform)"; }
+    if (args_cstr == 0) { return "(shell_job: missing arguments)"; }
+    var v = bayan_json_v_parse_buf(args_cstr, strlen(args_cstr));
+    if (v == 0) { return "(shell_job: arguments are not valid JSON)"; }
+    var id = _shell_int_arg(v, "id");
+    if (id <= 0) { return "(shell_job: 'id' must be the number shell gave the job)"; }
+    var j = job_find(id);
+    if (j == 0) { return "(shell_job: there is no such job in this session)"; }
+    var ws = 0;
+    if (_shell_true_arg(v, "stop") == 1) { job_stop(j); _shell_job_log("stop", j); }
+    else {
+        var wsec = _shell_int_arg(v, "wait");
+        if (wsec == (0 - 1)) { return "(shell_job: 'wait' must be a whole number of seconds)"; }
+        if (wsec > 0) { if (job_wait(j, shell_timeout_for(wsec)) == 2) { ws = 1; } }
+        else { job_poll(j); }
+        _shell_job_log("read", j);
+    }
+    var cap = _shell_bufs_ensure();
+    var n = job_read(j, _shell_cap_buf, cap, 0);
+    var off = _shell_out_into(0, n);
+    if (n == 0) { off = _append_cstr_cap(_shell_res_buf, off, cap + 256, "(no new output)\n"); }
+    _shell_job_footer(off, j, ws);
+    _shell_job_last_ok = 1;
+    return _shell_res_buf;
+}
+
 # shell_run_tool: the agentic-loop tool (0.16.0). Extracts "command" from the MCP call arguments
 # ({"command":"..."}), runs it through the LOCAL glob filter then the t-ron thoth_shell gate, and on
 # a pass runs it via exec.cyr's timed capture, returning a plain result STRING for the model. Sets
@@ -237,6 +406,10 @@ fn shell_run_tool(args_cstr) {
     if (cs == 0) { return "(shell: 'command' must be a string)"; }
     var cmd = str_cstr(cs);
     if (_shell_is_blank(cmd) == 1) { return "(shell: 'command' is empty)"; }
+    var tsec = _shell_int_arg(v, "timeout");                  # 0.60.0 (gap 13)
+    if (tsec == (0 - 1)) { return "(shell: 'timeout' must be a whole number of seconds)"; }
+    var bg = _shell_true_arg(v, "background");
+    if ((bg == 1) && (job_supported() == 0)) { return "(shell: background jobs are not supported on this platform)"; }
 
     # 1) LOCAL glob filter (BEFORE t-ron so the deny-list holds with no policy loaded).
     var gv = _shell_glob_verdict(cmd);
@@ -245,11 +418,16 @@ fn shell_run_tool(args_cstr) {
 
     # 2) t-ron authorization (the authority). The command is the scanned payload. gate_authorize
     #    audits its own verdict and prints it; in one-shot the fail-closed confirm DENIES.
-    if (gate_authorize("thoth_shell", _params_one("command", cmd), "run shell", cmd) == 0) {
+    var verb = "run shell";
+    if (bg == 1) { verb = "run in the background"; }          # 0.60.0: the operator approves a command that outlives the turn as one
+    if (gate_authorize("thoth_shell", _params_one("command", cmd), verb, cmd) == 0) {
         _shell_audit_deny(cmd, "tron-deny");
         return "denied by authorization policy";
     }
     _shell_last_allowed = 1;
+    if (bg == 1) { return _shell_bg(cmd); }
+    var tmo = config_shell_timeout_ms();
+    if (tsec > 0) { tmo = shell_timeout_for(tsec); }
 
     # 3) run it (timed, captured).
     var cap = _shell_bufs_ensure();   # 0.37.0: _shell_cap_buf is now guaranteed sized to THIS cap (cap+1) — a
@@ -258,7 +436,7 @@ fn shell_run_tool(args_cstr) {
     # Read up to cap+1 bytes into the cap+1 buffer: total > cap is the TRUE-overflow signal (output
     # exceeded the cap), so an output of exactly `cap` bytes is reported COMPLETE, not "truncated".
     # 0.56.3: the LAST bytes of a long output, as `[verify]` keeps: a failed build names its error at the end, and the model was given the head.
-    var total = exec_shell_capture_tail(cmd, _shell_cap_buf, cap + 1, config_shell_timeout_ms(), &status);
+    var total = exec_shell_capture_tail(cmd, _shell_cap_buf, cap + 1, tmo, &status);
     var code = load64(&status);
     var timed = load64(&status + 8);
     if (code == (0 - 1)) { _shell_audit_run(cmd, "spawn-fail", code, 0, SK_WARN); return "(shell: could not run the command — setting up the capture, forking or waiting failed)"; }
@@ -290,5 +468,5 @@ fn shell_run_tool(args_cstr) {
     # so it stays ok:true; a TIMEOUT is thoth killing the command with the answer unknown, so it does not.
     # 0.52.0: an operator's STOP is the same unknown answer — the command never finished.
     if ((timed == 1) || (stopped == 1)) { _shell_last_ok = 0; }
-    return _shell_build_result(total, code, timed, config_shell_timeout_ms(), truncated);
+    return _shell_build_result(total, code, timed, tmo, truncated);
 }

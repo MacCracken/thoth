@@ -287,6 +287,16 @@ try:
         sc = scr()
         return sc.text(bottom_row - 2)
 
+    def rule():                          # 0.60.0: the working indicator stands on the rule above the input
+        return scr().text(bottom_row - 3)
+
+    def until_row(row_fn, text, timeout):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if text in row_fn(): return True
+            time.sleep(0.05)
+        return False
+
     def comp_is(text, timeout=6):
         t0 = time.time()
         while time.time() - t0 < timeout:
@@ -410,9 +420,15 @@ try:
     time.sleep(2)                    # past the first word: what turns the indicator now is the silence's own tick
     faces = set()
     for _ in range(12):
-        faces.add(composer())
+        faces.add(rule())
         time.sleep(0.07)
-    step("the indicator turns in the silence", len(faces) >= 3, faces)
+    step("the indicator turns in the silence, on the rule above the input", len(faces) >= 3, faces)
+    step("the input says typing queues, and what stops", "type to queue a message" in composer() and "Esc" in composer(), composer())
+    g.typ("next words")              # 0.60.0 (gap 13): keys typed in a turn are the input's, through the console's own key path
+    step("typing during a turn shows in the input", comp_is("{(o> next words", 4), composer())
+    g.typ("\n")
+    step("Enter queues it, and the rule counts it", until_row(rule, "1 queued", 4) and until_row(composer, "takes the queued message back", 3), (rule(), composer()))
+    keep("09-queued")
     t0 = time.time()
     g.key("esc")
     time.sleep(0.2)
@@ -422,6 +438,8 @@ try:
     step("...as a stop, not a stall", len(rows_with(scr(), "interrupted")) >= 2 and not rows_with(scr(), "has stalled"), scr().dump()[-400:])
     say(f"  Esc in the silence, to the composer back: {took:.1f} s")
     keep("09-silent-stopped")
+    step("the stop gives the queued line back to the input, unsent", comp_is("{(o> next words", 4), composer())
+    g.key("ctrl-u")
     t0 = time.time()
     g.typ("hello\n")
     step("the turn after that is answered", until("turns 7", 40), scr().dump()[-300:])
@@ -430,6 +448,8 @@ try:
     say("## a confirm, answered from the keyboard")
     g.typ("slowcall: libro_verify\n")
     g.typ("y\n")                    # typed ahead, into the turn: it is not an answer to a question nobody has seen (S-3)
+    step("a y typed ahead is a queued line (0.60.0), not an answer", until_row(rule, "1 queued", 6), rule())
+    g.key("up"); g.key("ctrl-u")     # taken back, so the turn goes on as it did
     asked = until("authorize", 25)
     time.sleep(1.5)
     keep("10-confirm")

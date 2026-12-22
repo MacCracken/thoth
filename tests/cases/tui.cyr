@@ -78,7 +78,8 @@ fn test_tui() {
     assert_eq(led_len(), 0, "Ctrl-U clears the line");
     assert_eq(led_feed(KEY_EOF, 0), ACT_EOF, "real stdin EOF -> exit");
     led_feed(KEY_CHAR, 122);                                    # 'z' (non-empty line)
-    assert_eq(led_feed(KEY_CTRLC, 0), ACT_EOF, "Ctrl-C exits even with text in the line");
+    assert_eq(led_feed(KEY_CTRLX, 0), ACT_EOF, "Ctrl-X exits even with text in the line");
+    assert_eq(led_feed(KEY_CTRLC, 0), ACT_NONE, "Ctrl-C is the loop's (0.60.0): the editor does nothing with it");
     # geometry (0.11.9: faint rules + dynamic multi-line composer; pure (rows,lines,show)).
     # 0.45.1: feed · rule · input · rule · status (last row) — the input FRAMED by two rules. No hint row: the hints
     # are the input's placeholder.
@@ -156,7 +157,7 @@ fn test_tui() {
     assert_eq(_pbad, 0, "every palette entry classifies to a real command (no stale name)");
     var _pcov = 0; _pk = 0;
     while (_pk < 64) { if (load8(&_pmask + _pk) == 1) { _pcov = _pcov + 1; } _pk = _pk + 1; }
-    assert_eq(_pcov, CMD_PROMPTS - 2, "the palette reaches every command id of the enum (all but EMPTY / UNKNOWN_SLASH / TASK) — add a command, add it here");
+    assert_eq(_pcov, CMD_JOBS - 2, "the palette reaches every command id of the enum (all but EMPTY / UNKNOWN_SLASH / TASK) — add a command, add it here");
     assert_eq(tui_palette_count("/zz"), 0, "no command matches '/zz'");
     led_reset();
     led_feed(KEY_CHAR, 47); led_feed(KEY_CHAR, 115);            # "/s"
@@ -245,7 +246,7 @@ fn test_tui() {
     assert_eq(_tui_csi_final(117, 13, 2), KEY_NEWLINE, "CSI 13;2u (Shift+Enter) -> newline");
     assert_eq(_tui_csi_final(117, 13, 0 - 1), KEY_ENTER, "CSI 13u (bare Enter) -> submit");
     assert_eq(_tui_kitty_u(13, 3), KEY_NEWLINE, "kitty Alt+Enter (13;3) -> newline");
-    assert_eq(_tui_kitty_u(120, 5), KEY_CTRLC, "kitty Ctrl-X (120;5) -> exit");
+    assert_eq(_tui_kitty_u(120, 5), KEY_CTRLX, "kitty Ctrl-X (120;5) -> exit");
     assert_eq(_tui_kitty_u(99, 5), KEY_CTRLC, "kitty Ctrl-C (99;5) -> exit");
     assert_eq(_tui_kitty_u(117, 5), KEY_KILL, "kitty Ctrl-U (117;5) -> kill line");
     assert_eq(_tui_kitty_u(103, 5), KEY_TOGGLE_STATUS, "kitty Ctrl-G (103;5) -> toggle status");

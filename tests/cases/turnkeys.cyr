@@ -1,0 +1,222 @@
+# tests/cases/turnkeys.cyr — the TUI's input through a turn (0.60.0, gap 13, ADR-0027): keys routed mid-turn, the queue given back on a stop,
+# Ctrl-C at the prompt, the placeholder, and the working indicator on the rule above the input.
+
+# _tk_reset: a turn in flight with an empty input and queue.
+fn _tk_reset() {
+    led_reset(); steer_reset(); intr_reset(); inhist_init();
+    _tui_turn_live = 1; _tui_turn_stopped = 0; _tui_queue_full = 0; _tui_running = 1;
+    return 0;
+}
+fn _tk_type(s) { var i = 0; while (load8(s + i) != 0) { _tui_turn_key_ch(load8(s + i)); i = i + 1; } return 0; }
+fn _tui_turn_key_ch(c) { _tui_key_ch = c; return _tui_turn_key(KEY_CHAR); }
+
+fn test_turn_keys() {
+    test_group("keys during a turn go to the input, and Enter queues it (tui.cyr, 0.60.0)");
+    _tk_reset();
+    assert_eq(_tui_turn_key_ch(104), 1, "a character is the input's, and asks for a paint");
+    _tk_type("i there");
+    assert(streq(led_buf(), "hi there"), "typing during a turn is kept, not drained away");
+    assert_eq(_tui_turn_key(KEY_BACKSPACE), 1, "Backspace edits");
+    assert(streq(led_buf(), "hi ther"), "...as at the prompt");
+    assert_eq(_tui_turn_key(KEY_ENTER), 1, "Enter with a draft");
+    assert_eq(steer_count(), 1, "...queues it");
+    assert(streq(steer_text(0), "hi ther"), "...as typed");
+    assert_eq(steer_is_task(0), 1, "...as words for the model");
+    assert_eq(led_len(), 0, "and empties the input");
+    assert_eq(inhist_count(), 1, "Up at the prompt will find it again");
+    var running = _tui_copy_line();                 # the line a turn runs lives here (tui_loop)
+    _tk_type("next");
+    _tui_turn_key(KEY_ENTER);
+    assert(streq(running, ""), "premise: the running line's buffer held the empty input it was copied from");
+    _tui_copy_line();
+    store8(_tui_line, 0);
+    memcpy(_tui_line, "the running task", 17);
+    _tk_type("another");
+    _tui_turn_key(KEY_ENTER);
+    assert(streq(_tui_line, "the running task"), "queueing leaves the running line's buffer alone: a turn reads its prompt again on a retry");
+    steer_take_last(); steer_take_last();
+    assert_eq(_tui_turn_key(KEY_ENTER), 0, "Enter on an empty input does nothing");
+    assert_eq(steer_count(), 1, "...and queues nothing");
+    _tk_type("/state");
+    _tui_turn_key(KEY_ENTER);
+    assert_eq(steer_count(), 2, "a command is queued too");
+    assert_eq(steer_is_task(1), 0, "...as a command, for the turn's end");
+    # Up takes the last one back; with a draft it moves in the draft
+    assert_eq(_tui_turn_key(KEY_UP), 1, "Up on an empty input");
+    assert(streq(led_buf(), "/state"), "...takes the last queued line back to edit");
+    assert_eq(steer_count(), 1, "...out of the queue");
+    _tui_turn_key(KEY_UP);
+    assert_eq(steer_count(), 1, "Up with a draft moves in the draft, and leaves the queue alone");
+    # what a turn's keys never reach
+    var before = _tui_show_status;
+    assert_eq(_tui_turn_key(KEY_TOGGLE_STATUS), 0, "a pane toggle waits for the prompt");
+    assert_eq(_tui_show_status, before, "...and changes nothing");
+    assert_eq(_tui_turn_key(KEY_PICK), 0, "so does the picker");
+    assert_eq(_mpick_active, 0, "...which stays closed");
+    assert_eq(_tui_turn_key(KEY_FIND), 0, "and the search");
+    assert_eq(_fsearch_active, 0, "...which stays closed");
+    # stops
+    assert_eq(_tui_turn_stopped, 0, "premise: nothing stopped");
+    _tui_turn_key(KEY_ESC);
+    assert_eq(_tui_turn_stopped, 1, "Esc stops the line");
+    assert_eq(intr_pending(), 1, "...through the interrupt seam the turn reads");
+    var seq = intr_seq();
+    _tui_turn_key(KEY_CTRLC);
+    assert_eq(intr_seq(), seq, "a second stop key raises nothing more");
+    _tk_reset();
+    _tui_turn_key(KEY_CTRLC);
+    assert_eq(_tui_turn_stopped, 1, "Ctrl-C stops a turn too: a byte in raw mode, where it was a SIGINT nothing read");
+    _tk_reset();
+    _tui_turn_key(KEY_CTRLX);
+    assert_eq(_tui_turn_stopped, 1, "and Ctrl-X");
+    assert_eq(_tui_running, 1, "...without ending the session in the middle of a turn");
+    _tk_reset();
+    _tui_turn_key(KEY_EOF);
+    assert_eq(_tui_running, 0, "a terminal that went away ends the session");
+    assert_eq(_tui_turn_stopped, 1, "...after the turn is stopped");
+    # a full queue leaves the line where it is
+    _tk_reset();
+    var k = 0;
+    while (k < STEER_MAX) { _tk_type("q"); _tui_turn_key(KEY_ENTER); k = k + 1; }
+    assert_eq(steer_count(), STEER_MAX, "eight lines queue");
+    _tk_type("ninth");
+    _tui_turn_key(KEY_ENTER);
+    assert_eq(steer_count(), STEER_MAX, "a ninth does not");
+    assert(streq(led_buf(), "ninth"), "...and stays in the input");
+    assert_eq(_tui_queue_full, 1, "...and the rule says the queue is full");
+    # no more queued than the input can take back after a stop
+    _tk_reset();
+    var big = alloc(COMPOSER_CAP);
+    memset(big, 97, COMPOSER_CAP - 100);
+    store8(big + COMPOSER_CAP - 100, 0);
+    led_paste(big, COMPOSER_CAP - 100);
+    _tui_turn_key(KEY_ENTER);
+    assert_eq(steer_count(), 1, "a long line queues");
+    led_paste(big, 200);
+    _tui_turn_key(KEY_ENTER);
+    assert_eq(steer_count(), 1, "one that would not fit back into the input with it does not");
+    assert_eq(_tui_queue_full, 1, "...and says so");
+    _tui_turn_live = 0; _tui_turn_stopped = 0; intr_reset(); steer_reset(); led_reset();
+    return 0;
+}
+
+fn test_turn_queue_back() {
+    test_group("a stop gives the queue back to the input, unsent (tui.cyr, 0.60.0)");
+    _tk_reset();
+    var sv = out_mode(); out_mode_set(OUT_NULL);
+    steer_push("first", 5, 1); steer_push("/help", 5, 0);
+    _tk_type("draft");
+    assert_eq(_tui_queue_to_input(), 1, "the queue goes back");
+    assert(streq(led_buf(), "first\n/help\ndraft"), "...before what is in the input, a line each");
+    assert_eq(steer_count(), 0, "...and nothing is left to run");
+    led_reset();
+    assert_eq(_tui_queue_to_input(), 0, "an empty queue gives nothing");
+    out_mode_set(sv);
+    _tui_turn_live = 0; intr_reset(); led_reset();
+    return 0;
+}
+
+fn test_tui_ctrlc_prompt() {
+    test_group("Ctrl-C at the prompt clears a draft, and leaves only when pressed twice (tui.cyr, 0.60.0)");
+    led_reset(); inhist_init(); _tui_ctrlc_at = 0;
+    led_paste("half a thought", 14);
+    assert_eq(_tui_ctrlc(10000), 0, "with a draft it does not leave");
+    assert_eq(led_len(), 0, "...it clears the draft");
+    assert_eq(inhist_count(), 1, "...into the recall ring, where Up finds it");
+    assert_eq(_tui_ctrlc_at, 0, "...and asks nothing");
+    assert_eq(_tui_ctrlc(20000), 0, "on an empty input the first press asks");
+    assert_eq(_tui_ctrlc_asked(20500), 1, "...and the question stands");
+    assert_eq(_tui_ctrlc(21000), 1, "a second press within two seconds leaves");
+    _tui_ctrlc_at = 0;
+    _tui_ctrlc(30000);
+    assert_eq(_tui_ctrlc_asked(32500), 0, "the question lapses after two seconds");
+    assert_eq(_tui_ctrlc(32500), 0, "...and a press then asks again");
+    assert_eq(_tui_ctrlc(32600), 1, "...which the next one answers");
+    _tui_ctrlc_at = 0;
+    _tui_ctrlc(1000);
+    assert_eq(_tui_ctrlc(500), 0, "a clock that steps back is a question, never an exit");
+    _tui_ctrlc_at = 0;
+    assert_eq(led_feed(KEY_CTRLX, 0), ACT_EOF, "Ctrl-X still leaves at once");
+    led_reset();
+    return 0;
+}
+
+fn test_turn_placeholder() {
+    test_group("the input says what it does during a turn (tui.cyr, 0.60.0)");
+    feed_init();
+    var sv = out_mode();
+    _tk_reset();
+    feed_clear(); out_mode_set(OUT_RING);
+    tui_composer_placeholder_emit(); feed_flush_pending();
+    out_mode_set(sv);
+    assert(_t_count_sub(feed_line_ptr(0), feed_line_len(0), "type to queue a message for the model", 37) == 1, "an empty input during a turn says typing queues");
+    assert(_t_count_sub(feed_line_ptr(0), feed_line_len(0), "Esc or Ctrl-C stops", 19) == 1, "...and what stops it: the hint that was nowhere");
+    steer_push("x", 1, 1);
+    feed_clear(); out_mode_set(OUT_RING);
+    tui_composer_placeholder_emit(); feed_flush_pending();
+    out_mode_set(sv);
+    assert(_t_count_sub(feed_line_ptr(0), feed_line_len(0), "takes the queued message back", 29) == 1, "with a queue it says how to take one back");
+    _tui_turn_live = 0; steer_reset();
+    _tui_ctrlc_at = clock_now_ms();
+    feed_clear(); out_mode_set(OUT_RING);
+    tui_composer_placeholder_emit(); feed_flush_pending();
+    out_mode_set(sv);
+    assert(_t_count_sub(feed_line_ptr(0), feed_line_len(0), "press Ctrl-C again to exit", 26) == 1, "after one Ctrl-C the prompt asks for the second");
+    _tui_ctrlc_at = 0;
+    feed_clear();
+    return 0;
+}
+
+# _tk_frame: what one paint wrote, out of the frame buffer, never to the terminal.
+fn _tk_frame_begin() { frame_begin(); _frame_len = 0; return 0; }
+fn _tk_frame_take() { var n = _frame_len; _frame_len = 0; _frame_depth = 0; return n; }
+fn test_turn_indicator() {
+    test_group("the working indicator stands on the rule above the input (tui.cyr spin_paint, 0.60.0)");
+    var sr = _tui_rows; var sc = _tui_cols; var ss = _tui_show_status;
+    _tui_rows = 30; _tui_cols = 100; _tui_show_status = 1;
+    _tk_reset();
+    _spin_active = 1; _spin_label = 0; _spin_frame = 0;
+    var top = tui_composer_top(_tui_rows, _comp_total_rows(), _tui_show_status);
+    _tk_frame_begin(); spin_paint(); var n = _tk_frame_take();
+    assert(_t_count_sub(_frame_buf, n, " working…", 11) == 1, "it says it works");
+    var pos = atomic_load(_spin_pos);
+    assert_eq(pos / 65536, top - 1, "on the rule above the input, which the input no longer leaves to it");
+    assert((pos - (pos / 65536) * 65536) > (_tui_cols / 2), "...at its right end");
+    steer_push("x", 1, 1); steer_push("y", 1, 1);
+    _tk_frame_begin(); spin_paint(); n = _tk_frame_take();
+    assert(_t_count_sub(_frame_buf, n, "2 queued", 8) == 1, "it counts the queue");
+    _tui_turn_stopped = 1;
+    _tk_frame_begin(); spin_paint(); n = _tk_frame_take();
+    assert(_t_count_sub(_frame_buf, n, " stopping…", 12) == 1, "after a stop it says so until the turn has ended");
+    _tui_turn_stopped = 0;
+    spin_label_set("a_tool_with_a_long_name_that_will_not_fit_anywhere_near_a_narrow_screen");
+    _tui_cols = 40;
+    _tk_frame_begin(); spin_paint(); n = _tk_frame_take();
+    assert(_t_count_sub(_frame_buf, n, "queued", 6) == 0, "on a narrow screen the count goes first");
+    assert(_t_count_sub(_frame_buf, n, " running a_tool", 15) == 1, "...then the name is cut, its start kept");
+    _tui_cols = 10;
+    _tk_frame_begin(); spin_paint(); n = _tk_frame_take();
+    assert_eq(atomic_load(_spin_pos), 0, "a screen too narrow for it draws no glyph cell");
+    _tui_cols = 100; _spin_label = 0;
+    _tk_frame_begin(); spin_paint(); _tk_frame_take();
+    _spin_anim_alloc();
+    var fn2 = _spin_anim_frame();
+    assert(fn2 > 0, "the animator has a cell to draw");
+    assert(_t_count_sub(_spin_anim_buf, fn2, "working", 7) == 0, "it draws the glyph alone, the words are spin_paint's");
+    assert_eq(load8(_spin_anim_buf), 27, "...saving the cursor first");
+    assert_eq(load8(_spin_anim_buf + fn2 - 1), 56, "...and restoring it last");
+    atomic_store(_spin_pos, 0);
+    assert_eq(_spin_anim_frame(), 0, "no cell, no frame");
+    _spin_active = 0; steer_reset(); _tui_turn_live = 0;
+    _tui_rows = sr; _tui_cols = sc; _tui_show_status = ss;
+    return 0;
+}
+
+fn test_turnkeys() {
+    test_turn_keys();
+    test_turn_queue_back();
+    test_tui_ctrlc_prompt();
+    test_turn_placeholder();
+    test_turn_indicator();
+    return 0;
+}

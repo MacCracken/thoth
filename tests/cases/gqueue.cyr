@@ -1,0 +1,63 @@
+# tests/cases/gqueue.cyr — the window's composer through a turn (0.60.0, gap 13, ADR-0027): what it says while a turn runs, the queue's count at
+# its right end, and the words the operator gave a turn between its steps, drawn under that turn's cards.
+
+# _gq_texts: how many text commands in `cmds` hold `s`.
+fn _gq_texts(cmds, s) {
+    var c = 0;
+    var i = 0;
+    while (i < vec_len(cmds)) {
+        var k = vec_get(cmds, i);
+        if ((gd_kind(k) == GD_TEXT) && (gd_text(k) != 0)) {
+            var t = gd_text(k);
+            if (_t_count_sub(t, strlen(t), s, strlen(s)) > 0) { c = c + 1; }
+        }
+        i = i + 1;
+    }
+    return c;
+}
+
+fn test_gui_queue() {
+    test_group("the window's composer through a turn (gfeed.cyr, 0.60.0)");
+    roundlog_reset(); session_reset(); session_history_clear();
+    steer_reset(); steer_said_reset(); gcomp_reset(); _gq_full = 0;
+    var cmds = gframe_build(960, 600);
+    assert_eq(_gq_texts(cmds, "Esc twice: close"), 1, "at the prompt the composer says what it says at the prompt");
+    assert_eq(_gq_texts(cmds, "queued"), 0, "...and counts no queue");
+    gturn_begin("fix it");
+    cmds = gframe_build(960, 600);
+    assert_eq(_gq_texts(cmds, "type to queue a message for the model"), 1, "while a turn runs it says typing queues");
+    assert_eq(_gq_texts(cmds, "Esc or Ctrl+C: stop"), 1, "...and what stops it");
+    steer_push("and the tests", 13, 1);
+    cmds = gframe_build(960, 600);
+    assert_eq(_gq_texts(cmds, "Up: take the queued message back"), 1, "with a queue it says how to take one back");
+    assert_eq(_gq_texts(cmds, "1 queued"), 1, "...and counts it at the composer's right end");
+    _gq_full = 1;
+    cmds = gframe_build(960, 600);
+    assert_eq(_gq_texts(cmds, "1 queued (queue is full)"), 1, "a full queue says so");
+    _gq_full = 0;
+    gcomp_set("draft", 5);
+    cmds = gframe_build(960, 600);
+    assert_eq(_gq_texts(cmds, "draft"), 1, "a draft typed during a turn shows");
+    assert_eq(_gq_texts(cmds, "1 queued"), 1, "...beside the count");
+    gturn_end(); gcomp_reset(); steer_reset();
+    # the words given between steps, under the turn's cards, while it runs and once it has landed
+    var t1 = session_bump_turn();
+    session_history_append("user", "q1", 2);
+    roundlog_open(t1, 1);
+    roundlog_add_call("shell", RL_ALLOWED, 1, 10, 20, "{\"command\":\"ls\"}");
+    steer_said_add(t1, 1, "use the other branch", 20);
+    steer_said_add(t1 + 7, 1, "a later turn's words", 20);
+    var with = gd_list_new();
+    _gfeed_flow(with, 14, 0, 560, session_history_len());
+    session_history_append("assistant", "a1", 2);
+    var landed = gd_list_new();
+    _gfeed_flow(landed, 14, 0, 560, session_history_len());
+    assert_eq(_gq_texts(landed, "use the other branch"), 1, "a landed turn draws what was said to it between its steps");
+    assert_eq(_gq_texts(landed, "a later turn's words"), 0, "...and only what was said to it");
+    var y0 = _gfeed_steer(0, 14, 100, 560, t1);
+    assert(y0 > 100, "it takes rows");
+    assert_eq(_gfeed_steer(0, 14, 100, 560, t1 + 1), 100, "a turn nothing was said to draws nothing");
+    assert_eq(_gfeed_steer(0, 14, 100, 560, 0), 100, "...and neither does a resumed one");
+    steer_said_reset(); roundlog_reset(); session_reset(); session_history_clear();
+    return 0;
+}

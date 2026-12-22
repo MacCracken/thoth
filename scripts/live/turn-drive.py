@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""turn-drive — a running turn within reach (0.60.0, gap 13): the real TUI and line REPL, in a pty, against scripts/live/stubhoosh.py.
+
+  turn-drive.py [--line] [THOTH]   THOTH defaults to build/thoth; nothing here needs a key or a gateway. --line runs only what the line tier
+                                   has (repl, jobs): macOS's lane
+
+What it checks, each through the screen and the requests the stub received:
+  queue     a line typed and entered while a tool runs is queued, and reaches the model after the tool's result, in the same turn
+  stop      Esc during a stream stops it and gives the queue back to the input, unsent
+  after     what is queued behind a turn that calls no tool runs when it ends, in order, a command among it
+  ctrlc     Ctrl-C stops a turn in the TUI, and at the prompt asks before it leaves
+  repl      in the line REPL: Ctrl-C stops a stream and a command, refuses at an approval prompt, and twice at the prompt leaves
+  jobs      a command started in the background is read later, waited for, stopped, and stopped with the session; a timeout asked for holds
+A lab is made under /var/tmp/thoth-turn-drive (its own HOME and project), and removed when every check passed. Exit 1 when one failed.
+"""
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+ARGS = [a for a in sys.argv[1:] if a != "--line"]
+LINE = "--line" in sys.argv[1:]
+THOTH = os.path.abspath(ARGS[0]) if ARGS else os.path.join(REPO, "build", "thoth")
+LAB = "/var/tmp/thoth-turn-drive"
+ANSI = re.compile(r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]")
+failed = []
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def check(name, ok, why=""):
+    print(("PASS " if ok else "FAIL ") + name + ("" if ok else ("  -- " + why if why else "")))
+    if not ok:
+        failed.append(name)
+
+
+def drive(name, steps, tier=None, size="120x32"):
+    """Run thoth under ptydrive with `steps`; returns (plain text of the screen stream, the steps' JSON lines)."""
+    sp = os.path.join(LAB, name + ".steps")
+    lp = os.path.join(LAB, name + ".log")
+    marked = []
+    for st in steps:                    # every wait after a line reads only what that line printed
+        if st.startswith("send "):
+            marked.append("mark")
+        marked.append(st)
+    with open(sp, "w") as f:
+        f.write("\n".join(marked) + "\n")
+    cmd = [sys.executable, "-I", os.path.join(HERE, "ptydrive.py"), "--home", os.path.join(LAB, "home"), "--cwd", os.path.join(LAB, "proj"),
+           "--size", size, "--log", lp, "--script", sp, "--", THOTH] + (["--tier", tier] if tier else [])
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    raw = open(lp, "rb").read().decode("utf-8", "replace")
+    return ANSI.sub("", raw).replace("\r", ""), r.stdout
+
+
+def requests(since):
+    """The stub's request lines after byte `since` of its log."""
+    with open(os.path.join(LAB, "stub.log")) as f:
+        f.seek(since)
+        return f.read()
+
+
+def stub_mark():
+    return os.path.getsize(os.path.join(LAB, "stub.log"))
+
+
+def sleeps(arg):
+    """Processes running exactly `sleep ARG`: a test's own, never another program's."""
+    if not os.path.isdir("/proc"):                     # macOS
+        out = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True).stdout
+        return sum(1 for l in out.splitlines() if l.strip() == "sleep " + arg)
+    n = 0
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            try:
+                if open("/proc/%s/cmdline" % pid, "rb").read() == b"sleep\0" + arg.encode() + b"\0":
+                    n += 1
+            except OSError:
+                pass
+    return n
+
+
+def main():
+    if not os.access(THOTH, os.X_OK):
+        print("turn-drive: no thoth at " + THOTH)
+        return 2
+    shutil.rmtree(LAB, ignore_errors=True)
+    os.makedirs(os.path.join(LAB, "home", ".thoth"))
+    os.makedirs(os.path.join(LAB, "proj"))
+    subprocess.run(["git", "init", "-q"], cwd=os.path.join(LAB, "proj"))
+    port = free_port()
+    with open(os.path.join(LAB, "home", ".thoth", "config.cyml"), "w") as f:
+        f.write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "stub-model"\n\n[shell]\nenabled = true\n' % port)
+    stub = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "stubhoosh.py"), str(port)],
+                            stdout=open(os.path.join(LAB, "stub.log"), "w"), stderr=subprocess.STDOUT)
+    try:
+        for _ in range(50):
+            try:
+                socket.create_connection(("127.0.0.1", port), 0.2).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        run_all()
+    finally:
+        stub.terminate()
+        stub.wait()
+    print("turn-drive: %d failed" % len(failed))
+    if not failed:
+        shutil.rmtree(LAB, ignore_errors=True)
+    else:
+        print("turn-drive: the lab is kept at " + LAB)
+    return 1 if failed else 0
+
+
+def run_all():
+    if not LINE:
+        run_tui()
+    run_line()
+
+
+def run_tui():
+    # queue: typed during a tool call, entered, and read by the model after the result
+    m = stub_mark()
+    text, _ = drive("queue", ["wait Enter send 10", "send run: sleep 3", "wait authorize 10", "keys y\\r", "sleep 1",
+                              "keys use the other branch", "keys \\r", "wait 1 queued 3", "mark", "wait hello from stub 15", "sleep 0.5", "keys \\x18"])
+    req = requests(m)
+    check("queue: the rule counts a queued line", "1 queued" in text)
+    sent = re.findall(r"msgs (\d+) reply (\w+)", req)
+    check("queue: the turn made two requests", len(sent) == 2, str(sent))
+    check("queue: the second carries the result and then the operator's words (3 + call + result + words)",
+          len(sent) == 2 and int(sent[1][0]) == int(sent[0][0]) + 3, str(sent))
+    check("queue: the model answered the words, in the same turn", len(sent) == 2 and sent[1][1] == "text", str(sent))
+    check("queue: nothing a provider refuses", "REFUSE" not in req)
+    i = text.rfind("use the other branch")
+    check("queue: the words stand in the feed after the tool's result", i > text.rfind("result: (no output; exit 0)") > 0)
+
+    # stop: Esc during a stream, with a line queued and a draft in the input
+    text, _ = drive("stop", ["wait Enter send 10", "send slow: x", "wait working 5", "wait type to queue 3", "keys first queued\\r", "keys draft", "sleep 0.3",
+                             "keys \\x1b", "wait interrupted 5", "sleep 0.5", "keys \\x18"])
+    check("stop: as the turn begins the input says typing queues, before any key", "type to queue a message for the model" in text)
+    check("stop: Esc stops the stream", "interrupted" in text)
+    check("stop: the queue comes back to the input, before the draft", "first queued" in text and text.rfind("draft") > text.rfind("first queued"))
+
+    # after: what waits behind a turn that calls no tool runs when it ends, in order
+    m = stub_mark()
+    text, _ = drive("after", ["wait Enter send 10", "send stall: 2", "wait working 5", "keys after words\\r", "keys /state\\r", "keys last words\\r",
+                              "wait 3 queued 3", "wait build   : 20", "wait hello from stub 15", "mark", "wait hello from stub 15", "sleep 0.5", "keys \\x18"])
+    req = requests(m)
+    check("after: the queued words ran as turns", req.count("reply text") >= 2, req[-300:])
+    a, b, c = text.find("{(o> after words"), text.find("{(o> /state"), text.find("{(o> last words")
+    check("after: in the order they were typed, the command among them", 0 < a < b < c, "%d %d %d" % (a, b, c))
+
+    # ctrlc: Ctrl-C stops a turn in the TUI; at the prompt it asks first
+    text, _ = drive("ctrlc", ["wait Enter send 10", "send slow: y", "wait working 5", "keys \\x03", "wait interrupted 5", "sleep 0.3",
+                              "keys \\x03", "wait again to exit 3", "sleep 0.3", "keys \\x03", "sleep 1"])
+    check("ctrlc: Ctrl-C stops a turn in the TUI", "interrupted" in text)
+    check("ctrlc: at the prompt it asks before it leaves", "press Ctrl-C again to exit" in text)
+
+
+def run_line():
+
+    # repl: the line tier, all macOS has
+    text, _ = drive("repl", ["wait {(o> 10", "send slow: z", "sleep 2", "keys \\x03", "wait interrupted 5",
+                             "send run: sleep 7", "wait authorize 10", "keys y\\r", "sleep 1", "keys \\x03", "wait interrupted 5",
+                             "send /run sleep 7", "wait authorize 5", "keys \\x03", "wait denied 3", "sleep 0.3",
+                             "keys \\x03", "wait again to exit 3", "sleep 0.2", "keys \\x03", "wait scribe out 3"], tier="simple")
+    check("repl: Ctrl-C stops a stream and thoth stays", text.count("interrupted") >= 2 and "scribe out" in text)
+    check("repl: Ctrl-C stops a running command", "interrupted by the operator - killed" in text)
+    check("repl: Ctrl-C at an approval prompt refuses", "denied. nothing ran." in text)
+    check("repl: Ctrl-C twice at the prompt leaves", "press Ctrl-C again to exit" in text and "scribe out" in text)
+    check("repl: no sleep 7 is left", sleeps("7") == 0)
+
+    # jobs
+    bg = 'round: [["shell", {"command": "for i in 1 2 3 4; do echo tick $i; sleep 1; done", "background": true}]]'
+    text, _ = drive("jobs", ["wait {(o> 10", "send " + bg, "wait authorize 10", "keys y\\r", "wait done 15",
+                             "send /jobs", "wait background jobs 5",
+                             'send round: [["shell_job", {"id": 1, "wait": 6}]]', "wait exit 0 after 15",
+                             'send round: [["shell", {"command": "sleep 4321", "background": true}]]', "wait authorize 10", "keys y\\r", "wait done 10",
+                             "send /jobs stop 2", "wait stopped job 2 5",
+                             'send round: [["shell", {"command": "sleep 3; echo slept", "timeout": 1}]]', "wait authorize 10", "keys y\\r", "wait done 10",
+                             'send round: [["shell", {"command": "sleep 4321", "background": true}]]', "wait authorize 10", "keys y\\r", "wait done 10",
+                             "keys \\x04", "wait scribe out 5"], tier="simple")
+    check("jobs: a background job's first look has its first output", "tick 1" in text and "(job 1: running for 2 s" in text)
+    check("jobs: /jobs lists it", re.search(r"\n  1  running  \d+ s", text) is not None)
+    check("jobs: a wait reads the rest and its end", "tick 4" in text and "(job 1: exit 0 after" in text)
+    check("jobs: /jobs stop ends one", "stopped job 2." in text)
+    check("jobs: a timeout asked for holds", "timed out after 1000 ms" in text)
+    check("jobs: the session's end stops what runs, and says so", "stopped 1 background job(s) with the session" in text)
+    time.sleep(0.3)
+    check("jobs: no sleep 4321 is left", sleeps("4321") == 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

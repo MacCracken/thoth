@@ -1,0 +1,195 @@
+# src/steer.cyr — what the operator types while a turn runs (0.60.0, gap 13, ADR-0027).
+#
+# Keys typed during a turn used to be read for an Esc and thrown away, so nothing could be said to a model until it had finished. The front
+# ends now keep the input live through a turn, and Enter puts the line here. A line waits until the turn can take it:
+#
+#   between two rounds   words for the model go to it after the results it is waiting on, as a message from the operator, before the next
+#                        request (agent.cyr, _agent_steer). The model reads them before it decides its next step: this is steering.
+#   at the turn's end    a slash command waits for the end, and so does everything queued behind one, so the order stays as it was typed.
+#                        What is left then is dispatched as if it had been typed at that moment.
+#
+# A stop gives the lines back to the input, unsent: whoever stopped the turn decides again.
+#
+# Pure: no I/O and no front end. The front ends push and take back, the agent loop takes the run of words at the head, and the front end runs
+# what is left once the turn is over.
+
+var STEER_MAX = 8;            # lines held at once
+var STEER_CAP = 16384;        # their bytes together
+var _steer_buf = 0;           # alloc(STEER_CAP): the lines in order, each with its NUL
+var _steer_out = 0;           # alloc(STEER_CAP + STEER_MAX * 2): what a take hands back
+var _steer_off[8];            # where each line starts (module scope: 8 i64 slots)
+var _steer_len[8];
+var _steer_task[8];           # 1 when the line is words for the model, 0 for a command
+var _steer_n = 0;
+var _steer_used = 0;
+var _steer_gen = 0;           # moves on every change, so a front end can tell when to repaint
+
+fn _steer_alloc() {
+    if (_steer_buf == 0) { _steer_buf = alloc(STEER_CAP); }
+    if (_steer_out == 0) { _steer_out = alloc(STEER_CAP + STEER_MAX * 2); }
+    if ((_steer_buf == 0) || (_steer_out == 0)) { return 0; }
+    return 1;
+}
+
+fn steer_reset() { _steer_n = 0; _steer_used = 0; _steer_gen = _steer_gen + 1; return 0; }
+fn steer_count() { return _steer_n; }
+fn steer_gen() { return _steer_gen; }
+fn steer_used() { return _steer_used; }  # the lines' bytes, a NUL each: joined by a line break they take one byte less
+fn steer_text(i) { if ((i < 0) || (i >= _steer_n)) { return 0; } return _steer_buf + load64(&_steer_off + i * 8); }
+fn steer_len(i) { if ((i < 0) || (i >= _steer_n)) { return 0; } return load64(&_steer_len + i * 8); }
+fn steer_is_task(i) { if ((i < 0) || (i >= _steer_n)) { return 0; } return load64(&_steer_task + i * 8); }
+
+# _steer_blank: 1 when p[0..n) holds nothing but spaces, tabs and line ends.
+fn _steer_blank(p, n) {
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        if ((c != 32) && (c != 9) && (c != 10) && (c != 13)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# steer_push: queue p[0..n), `task` 1 for words and 0 for a command. 1 when it was taken; 0 for a blank line or a full queue, which the
+# front end says, and leaves the line in the input.
+fn steer_push(p, n, task) {
+    if ((p == 0) || (n <= 0)) { return 0; }
+    if (_steer_blank(p, n) == 1) { return 0; }
+    if (_steer_alloc() == 0) { return 0; }
+    if (_steer_n >= STEER_MAX) { return 0; }
+    if ((_steer_used + n + 1) > STEER_CAP) { return 0; }
+    memcpy(_steer_buf + _steer_used, p, n);
+    store8(_steer_buf + _steer_used + n, 0);
+    store64(&_steer_off + _steer_n * 8, _steer_used);
+    store64(&_steer_len + _steer_n * 8, n);
+    var t = 0;
+    if (task == 1) { t = 1; }
+    store64(&_steer_task + _steer_n * 8, t);
+    _steer_used = _steer_used + n + 1;
+    _steer_n = _steer_n + 1;
+    _steer_gen = _steer_gen + 1;
+    return 1;
+}
+
+# _steer_drop_head: the first k lines go, and the rest move to the front.
+fn _steer_drop_head(k) {
+    if (k <= 0) { return 0; }
+    if (k >= _steer_n) { steer_reset(); return 0; }
+    var from = load64(&_steer_off + k * 8);
+    var left = _steer_used - from;
+    var i = 0;
+    while (i < left) { store8(_steer_buf + i, load8(_steer_buf + from + i)); i = i + 1; }
+    var j = 0;
+    while ((j + k) < _steer_n) {
+        store64(&_steer_off + j * 8, load64(&_steer_off + (j + k) * 8) - from);
+        store64(&_steer_len + j * 8, load64(&_steer_len + (j + k) * 8));
+        store64(&_steer_task + j * 8, load64(&_steer_task + (j + k) * 8));
+        j = j + 1;
+    }
+    _steer_n = _steer_n - k;
+    _steer_used = left;
+    _steer_gen = _steer_gen + 1;
+    return 0;
+}
+
+# _steer_join: lines [0, k) into _steer_out, `sep` between them. Returns the bytes, NUL-terminated.
+fn _steer_join(k, sep) {
+    var o = 0;
+    var i = 0;
+    while (i < k) {
+        if (i > 0) { var s = 0; while (load8(sep + s) != 0) { store8(_steer_out + o, load8(sep + s)); o = o + 1; s = s + 1; } }
+        var n = load64(&_steer_len + i * 8);
+        memcpy(_steer_out + o, _steer_buf + load64(&_steer_off + i * 8), n);
+        o = o + n;
+        i = i + 1;
+    }
+    store8(_steer_out + o, 0);
+    return o;
+}
+
+# _steer_words_run: how many lines at the head are words, one after another.
+fn _steer_words_run() {
+    var k = 0;
+    while ((k < _steer_n) && (load64(&_steer_task + k * 8) == 1)) { k = k + 1; }
+    return k;
+}
+
+# steer_words_ready: 1 when the head of the queue is words the running turn can take.
+fn steer_words_ready() { if (_steer_words_run() > 0) { return 1; } return 0; }
+
+# steer_take_words: the words at the head, joined by a blank line, as one message; they leave the queue. 0 when the head is a command or
+# nothing is queued. The text stays valid until the next take.
+fn steer_take_words() {
+    var k = _steer_words_run();
+    if (k == 0) { return 0; }
+    _steer_join(k, "\n\n");
+    _steer_drop_head(k);
+    return _steer_out;
+}
+
+# steer_take_next: what the front end runs once the turn is over: the words at the head as one line, or the command at the head alone.
+# 0 when nothing is queued.
+fn steer_take_next() {
+    if (_steer_n == 0) { return 0; }
+    if (load64(&_steer_task) == 1) { return steer_take_words(); }
+    _steer_join(1, "");
+    _steer_drop_head(1);
+    return _steer_out;
+}
+
+# steer_take_last: the line queued last, out of the queue, for the input to edit (Up on an empty input). 0 when nothing is queued.
+fn steer_take_last() {
+    if (_steer_n == 0) { return 0; }
+    var last = _steer_n - 1;
+    var n = load64(&_steer_len + last * 8);
+    memcpy(_steer_out, _steer_buf + load64(&_steer_off + last * 8), n);
+    store8(_steer_out + n, 0);
+    _steer_used = load64(&_steer_off + last * 8);
+    _steer_n = last;
+    _steer_gen = _steer_gen + 1;
+    return _steer_out;
+}
+
+# steer_take_all: every line, joined by a line break, out of the queue: a stop gives them back to the input. 0 when nothing is queued.
+fn steer_take_all() {
+    if (_steer_n == 0) { return 0; }
+    _steer_join(_steer_n, "\n");
+    steer_reset();
+    return _steer_out;
+}
+
+# --- what was said, for a front end that draws a turn from records (the window) ---
+# The TUI's feed holds the line where it landed. The window draws a turn from the history and the round log, and a message given between two
+# rounds is in neither as a row of its own: it is inside the reply's work. So the last few are kept here, with the turn and the round they
+# followed, cut for display.
+var STEER_SAID_MAX = 16;
+var STEER_SAID_TEXT = 512;
+var STEER_SAID_SZ = 528;      # turn 8 + round 8 + STEER_SAID_TEXT
+var _steer_said = 0;
+var _steer_said_n = 0;        # recorded this session; the ring keeps the last STEER_SAID_MAX
+fn steer_said_reset() { _steer_said_n = 0; return 0; }
+fn steer_said_add(turn, round, p, n) {
+    if (_steer_said == 0) { _steer_said = alloc(STEER_SAID_MAX * STEER_SAID_SZ); }
+    if (_steer_said == 0) { return 0; }
+    var s = _steer_said + (_steer_said_n % STEER_SAID_MAX) * STEER_SAID_SZ;
+    store64(s, turn);
+    store64(s + 8, round);
+    var k = n;
+    if (k > (STEER_SAID_TEXT - 1)) {
+        k = STEER_SAID_TEXT - 1;
+        while ((k > 0) && ((load8(p + k) & 192) == 128)) { k = k - 1; }   # never part of a character
+    }
+    memcpy(s + 16, p, k);
+    store8(s + 16 + k, 0);
+    _steer_said_n = _steer_said_n + 1;
+    return 0;
+}
+fn steer_said_count() { if (_steer_said_n > STEER_SAID_MAX) { return STEER_SAID_MAX; } return _steer_said_n; }
+fn _steer_said_slot(i) {
+    var first = 0;
+    if (_steer_said_n > STEER_SAID_MAX) { first = _steer_said_n - STEER_SAID_MAX; }
+    return _steer_said + ((first + i) % STEER_SAID_MAX) * STEER_SAID_SZ;
+}
+fn steer_said_turn(i) { return load64(_steer_said_slot(i)); }
+fn steer_said_round(i) { return load64(_steer_said_slot(i) + 8); }
+fn steer_said_text(i) { return _steer_said_slot(i) + 16; }

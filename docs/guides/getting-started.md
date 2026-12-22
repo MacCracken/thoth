@@ -80,12 +80,13 @@ removed). Both drive the same dispatch loop. The prompt below is shown as `{(o> 
 {(o> /rewind [n|last]    undo the model's file writes, one or a turn at a time; a file changed since is left alone
 {(o> /fork               branch the current conversation into a new one from this point
 {(o> /grants [clear]     the session's authorization grants (an 'a' at a confirm prompt); clear revokes them — read roots are listed by a bare /allow
+{(o> /jobs [id|stop <id|all>]  the background jobs the model started: the list, one's last output, or a stop
 {(o> /resources          list the MCP resources daimon's hosts expose
 {(o> /resource <uri>     read one resource into the conversation (wrapped as untrusted data)
 {(o> /prompts            list the MCP prompts daimon's hosts expose (run one as /<name>)
 {(o> @file.cyr           mention a file in a message → its contents are appended as context
 {(o> write me a quicksort   free text → a coding task → the model, in a loop with its tools
-{(o> /quit               exit (also /exit; Ctrl-X in the TUI, Ctrl-D at the line REPL)
+{(o> /quit               exit (also /exit; Ctrl-X in the TUI, Ctrl-D at the line REPL; Ctrl-C twice at an empty prompt)
 {(o> /help               everything else — /context /compact /fork /history /bookmark /thumbs /retry /edit /find /copy /reprobe; /save --json|--plain; /tools [trust]; /audit [export F]
 ```
 
@@ -109,6 +110,16 @@ markdown transcript of a session that ended normally. `[hoosh].timeout_ms` (defa
 the stall deadline: before 0.44.2 a gateway that accepted a connection and then went silent hung
 thoth with no way out but `kill`. On a stream it counts frames from the model, so a gateway keeping
 a stalled stream open with comments no longer holds a turn past it.
+
+**While a turn runs** (0.60.0), keep typing. Enter queues what you typed: words reach the model before its next step, after the
+results it is waiting on, and a `/command` runs when the turn is over. The rule above the input counts the queue, and Up on an
+empty input takes the last line back. Esc or Ctrl-C stops the turn, in the TUI, the window and the line REPL alike, and gives what
+was queued back to the input. At the prompt, Ctrl-C clears a draft (Up brings it back) and asks to be pressed again before it
+leaves; Ctrl-X leaves at once.
+
+With `[shell].enabled`, the model can ask a command for a longer `timeout`, up to `[shell].max_timeout_ms` (ten minutes), or start
+it in the `background` and read it later with `shell_job`: a dev server, a watcher, a long build. `/jobs` shows them, and they end
+with thoth.
 
 Define `[alias]` macros in `.thoth/config.cyml` (`ship = "/run git status"`) to add your own
 slash commands; an unknown `/<name>` expands and re-dispatches. In the rich TUI, **Ctrl-P**
@@ -154,7 +165,8 @@ posture, made real (see [ADR-0001](../adr/0001-os-agnostic-agnos-primary.md) and
 - `src/context.cyr` — what a request carries of the conversation and what it leaves out: finished turns' tool work, the model's window, and the order in which old results, calls and messages make room ([ADR-0025](../adr/0025-a-turns-work-stays-in-the-conversation.md)), and what goes beside a question, so that the front of a request holds still ([note 007](../architecture/007-a-request-only-grows-at-its-end.md)). `agent.cyr` decides when.
 - `src/gate.cyr` — the t-ron authorization choke point (and fail-closed confirm).
 - `src/log.cyr` — structured driver-event logging (`[log]`, off by default).
-- `src/exec.cyr` — the local shell escape for `/run` (portable `process.cyr`) and the timed, captured `/bin/sh -c` behind `shell`, `[hooks]`, `[verify]` and the TUI's `/run`; its wait loop calls the surface's **wait poll** (0.52.0 — `tui_wait_poll` / the window's `_gwait_poll`), which keeps the front end alive and stops the command when the operator asks.
+- `src/exec.cyr` — the local shell escape for `/run` (portable `process.cyr`) and the timed, captured `/bin/sh -c` behind `shell`, `[hooks]`, `[verify]` and the TUI's `/run`; its wait loop calls the surface's **wait poll** (0.52.0 — `tui_wait_poll` / the window's `_gwait_poll`), which keeps the front end alive and stops the command when the operator asks. Since 0.60.0 it also starts, reads, waits for and stops background jobs.
+- `src/jobs.cyr` — the background jobs' table (0.60.0): memory only, so the status bar can count them on a surface that has no `exec.cyr`.
 - `src/roundlog.cyr` — the session-local agentic tool-round trace `/audit` surfaces (0.7.0).
 - `src/diff.cyr` — the bounded LCS line-diff + colored renderer behind `/write` and `/git <path>` (shares its highlighter with `/read`).
 - `src/mdhl.cyr` — the markdown + fenced-code syntax highlighter for the reply feed and `/read`.
@@ -166,7 +178,8 @@ posture, made real (see [ADR-0001](../adr/0001-os-agnostic-agnos-primary.md) and
   `scripts/gen-splash.sh` (ImageMagick + awk; re-run when the TIFF changes — never edit by hand).
 - `src/feed.cyr` — the self-managed T2 feed ring + the escape-aware clip / soft-wrap (M7).
 - `src/ftree.cyr` — the togglable file-tree pane: geometry + flattened-tree model (M7).
-- `src/intr.cyr` — the turn-interrupt substrate (Esc-abort), decoupled from the TUI: the turn's level flag and (0.52.0) the stop generation `intr_seq` a running command's wait compares — an edge, so a stop left over from an earlier turn never kills a later command.
+- `src/intr.cyr` — the turn-interrupt substrate (Esc-abort), decoupled from the TUI: the turn's level flag and (0.52.0) the stop generation `intr_seq` a running command's wait compares — an edge, so a stop left over from an earlier turn never kills a later command. Since 0.60.0 a front end's hook reads every key typed during a line through it ([note 008](../architecture/008-a-turns-waits-read-the-keys.md)).
+- `src/steer.cyr` — what the operator types while a turn runs (0.60.0, ADR-0027): the queue, the run of words a turn takes between rounds, what runs after it, and the record the window draws them from.
 - `src/acp.cyr` — `thoth acp`, the Agent Client Protocol surface (0.56.0, ADR-0024): JSON-RPC on stdio over the existing turn, with permissions routed to the editor.
 - `src/netwait.cyr` — a network call that leaves the surface alive (0.54.0, ADR-0023): while the TUI or the window is up, every sandhi verb runs on a worker, stream events come back to the main thread one at a time, and a stop walks away from a call it cannot cancel. With no surface it is the plain call. Since 0.54.4 a stream's `[hoosh].timeout_ms` counts frames on every path, so a gateway's keep-alive comments do not hold a stalled provider.
 - `src/tui.cyr` — the T2 alt-screen front-end: status bar, composer, palette, painter (M7).
@@ -189,7 +202,7 @@ posture, made real (see [ADR-0001](../adr/0001-os-agnostic-agnos-primary.md) and
 - `src/edit.cyr` — the opt-in, jailed, `thoth_edit`-gated model `edit` / `create_file` write tools (ADR-0017).
 - `src/editlog.cyr` — the session ring of each edit's diff (keyed by turn/round/call), for the GUI diff cards.
 - `src/git.cyr` — the git producer (`/state` row, `/git`, status-bar branch) — consumes sit.
-- `src/shell.cyr` — the opt-in, t-ron-gated model-invokable `shell` tool (off by default).
+- `src/shell.cyr` — the opt-in, t-ron-gated model-invokable `shell` tool (off by default), its `timeout` and `background`, and `shell_job`.
 - `src/mpick.cyr` — the Ctrl-P model-picker palette (0.47.0: rows join the catalog's `owned_by` to hoosh's provider-health table).
 - `src/fsearch.cyr` — in-feed search.
 - `src/search.cyr` — the jailed `search` tool: a regular expression that also matches its own text, path globs, and sit's ignore rules. A line is given to the regular-expression engine only when it holds text every match must (`_search_musts`), because the engine is fifteen times slower than looking for text.

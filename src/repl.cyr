@@ -3,12 +3,70 @@
 # read a line -> dispatch -> iterate. EOF (Ctrl-D) ends the session. This is
 # the platform-neutral core (M2): it reads through the portable substrate
 # (read_line) and dispatches to driver commands. No spine bindings.
+#
+# Ctrl-C (0.60.0, gap 13). The line REPL is all macOS has, and Ctrl-C ended thoth there mid-turn: it is the terminal's SIGINT, and its
+# default action takes the process. SIGINT is now held for the session (term_sigint_hold) and read at every check of the interrupt
+# seam, where it stops the turn, the command or the request in flight, as Esc does in the TUI. At the prompt a second press within two
+# seconds leaves, and Ctrl-D still does at once. Where it cannot be held (AGNOS, whose console sends no SIGINT) nothing changes.
+var REPL_INT_MS = 2000;
+var _repl_int_at = 0;             # when Ctrl-C at the prompt asked to be pressed again, or 0
+
+# _repl_poll: the interrupt seam's hook for the session: a SIGINT since the last look is a stop.
+fn _repl_poll() {
+    if (term_sigint_take() == 1) { intr_signal(); }
+    return intr_pending();
+}
+# _repl_net_poll: a network wait's tick (netwait.cyr): the same look, so a request that hangs is stopped too.
+fn _repl_net_poll() {
+    intr_check();
+    return intr_seq();
+}
+# _repl_read_wait: read_line_prompt's hook (the gate's y/N, ask_user's question): Ctrl-C there is no answer, which refuses, and a stop.
+fn _repl_read_wait() {
+    if (read_line_carry() > 0) { return 0; }
+    while (1 == 1) {
+        if (term_sigint_take() == 1) { intr_signal(); println(""); return 1; }
+        if (fd_wait_ready(0, 0, 200) != 0) { return 0; }
+    }
+    return 0;
+}
+fn _repl_prompt() { emit(ui_sgr(ROLE_ACCENT)); emit("{(o> "); emit(ui_reset()); return 0; }
+
+# _repl_read: the next line, or -1 at its end. While SIGINT is held, waits for one in steps, so a Ctrl-C at the prompt is seen: the
+# terminal has already dropped what was typed on that line, so the prompt is drawn again; a second within REPL_INT_MS leaves.
+fn _repl_read(buf, cap, held) {
+    if (held == 0) { return read_line(buf, cap); }
+    var ready = 0;
+    if (read_line_carry() > 0) { ready = 1; }
+    while (ready == 0) {
+        if (term_sigint_take() == 1) {
+            var now = clock_now_ms();
+            if ((_repl_int_at != 0) && (now >= _repl_int_at) && ((now - _repl_int_at) < REPL_INT_MS)) { println(""); return 0 - 1; }
+            _repl_int_at = now;
+            if (_repl_int_at == 0) { _repl_int_at = 1; }
+            println("");
+            ui_emit(ROLE_FAINT, "  press Ctrl-C again to exit · Ctrl-D exits"); println("");
+            _repl_prompt();
+        }
+        if (fd_wait_ready(0, 0, 200) != 0) { ready = 1; }   # a line, the end, or an error read_line reports
+    }
+    var n = read_line(buf, cap);
+    _repl_int_at = 0;
+    return n;
+}
+
 fn repl_loop() {
     var line[4096];
     var running = 1;
+    var held = term_sigint_hold();
+    if (held == 1) {
+        intr_check_hook_set(&_repl_poll);
+        net_poll_set(&_repl_net_poll);
+        read_wait_hook_set(&_repl_read_wait);
+    }
     while (running == 1) {
-        emit(ui_sgr(ROLE_ACCENT)); emit("{(o> "); emit(ui_reset());
-        var n = read_line(&line, 4096);
+        _repl_prompt();
+        var n = _repl_read(&line, 4096, held);
         if (n == (0 - 1)) {
             running = 0;
             println("");
@@ -16,6 +74,7 @@ fn repl_loop() {
             if (n > 0) {
                 var stored = inhist_push(&line, n);          # 0.27.0: record the submitted input (line-mode history parity)
                 if (stored == 1) { inhist_persist_save(); }  # mirror to [history].file when persistence is active (no-op off)
+                intr_reset();                                # 0.60.0: a stop belongs to the line it was asked for
                 if (dispatch(&line) == 0) { running = 0; }
                 if (sess_persist_broke() == 1) {   # 0.24.2: a conversation-file save failed mid-session -> announce ONCE
                     sess_persist_broke_ack();
@@ -31,6 +90,12 @@ fn repl_loop() {
                 }
             }
         }
+    }
+    if (held == 1) {
+        read_wait_hook_set(0);
+        net_poll_set(0);
+        intr_check_hook_set(0);
+        term_sigint_release();
     }
     return 0;
 }

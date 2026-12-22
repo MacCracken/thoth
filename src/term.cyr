@@ -628,3 +628,98 @@ fn term_close_signalfd(fd, sigmask) { return tty_close_signalfd(fd, sigmask); }
 fn term_sigmask_winch() { return TTY_SIGMASK_WINCH; }
 #endif
 #endif
+
+# --- Ctrl-C for the line REPL (0.60.0, gap 13) -------------------------------------------------------------------------------------
+# The REPL reads a cooked line, so Ctrl-C is the terminal's SIGINT, and its default action ended thoth, the turn and the session with it.
+# term_sigint_hold takes SIGINT for the session; term_sigint_take says whether one came since the last look, and consumes it. The REPL
+# looks at every check of the interrupt seam (a turn's stream frames, between tool calls, every tick of a command's wait), where it is a
+# stop, and at the prompt, where a second press within two seconds leaves. Held from the session's start, before any thread exists: a
+# thread made before would not inherit the block, and a signal the kernel gave it would still end the process.
+#   Linux    blocked, and read from a signalfd. A blocked SIGINT that is also ignored stays pending there, so whoever ignores it for a
+#            while (run_shell) drains it after.
+#   macOS    ignored, and counted by kqueue's EVFILT_SIGNAL, which sees a signal whatever its disposition. The floor routes kqueue and not
+#            sigpending, and an ignored SIGINT survives execve, so a child takes the default back (term_sigint_child).
+#   AGNOS    the kernel's console sends no SIGINT: nothing to hold. Its TUI has the keys, Esc and Ctrl-C included.
+#   Windows  nothing.
+var _term_int_held = 0;
+var _term_int_fd = 0 - 1;         # Linux: the signalfd. macOS: the kqueue
+fn term_sigint_held() { return _term_int_held; }
+fn term_sigint_hold() {
+    if (_term_int_held == 1) { return 1; }
+    #ifdef CYRIUS_TARGET_LINUX
+    _term_int_fd = term_open_signalfd(2);             # bit 1: SIGINT
+    if (_term_int_fd >= 0) { _term_int_held = 1; }
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    var kq = sys_kqueue();
+    if (kq >= 0) {
+        var ch[32];                                   # N BYTES: one Darwin kevent
+        store64(&ch, 2);                              # ident: SIGINT
+        store16(&ch + 8, 65530);                      # EVFILT_SIGNAL (-6)
+        store16(&ch + 10, 1);                         # EV_ADD
+        store32(&ch + 12, 0);
+        store64(&ch + 16, 0);
+        store64(&ch + 24, 0);
+        if (sys_kevent(kq, &ch, 1, 0, 0, 0) >= 0) {
+            _term_int_fd = kq;
+            signal_ignore(SIGINT);
+            _term_int_held = 1;
+        } else { sys_close(kq); }
+    }
+    #endif
+    return _term_int_held;
+}
+fn term_sigint_take() {
+    if (_term_int_held == 0) { return 0; }
+    #ifdef CYRIUS_TARGET_LINUX
+    if (fd_wait_ready(_term_int_fd, 0, 0) != 1) { return 0; }
+    var info[128];                                    # N BYTES: one signalfd_siginfo
+    sys_read(_term_int_fd, &info, 128);
+    return 1;
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    var ev[32];                                       # N BYTES: one Darwin kevent
+    var ts[16];                                       # a zero timespec: look, do not wait
+    store64(&ts, 0);
+    store64(&ts + 8, 0);
+    if (sys_kevent(_term_int_fd, 0, 0, &ev, 1, &ts) > 0) { return 1; }
+    return 0;
+    #endif
+    return 0;
+}
+# term_sigint_drain: every SIGINT that came, consumed. 1 when there was one.
+fn term_sigint_drain() {
+    var any = 0;
+    var k = 0;
+    while ((k < 64) && (term_sigint_take() == 1)) { any = 1; k = k + 1; }
+    return any;
+}
+# term_sigint_parent: the disposition thoth keeps after a child that shared its terminal has gone (run_shell ignores SIGINT while it waits).
+fn term_sigint_parent() {
+    #ifdef CYRIUS_TARGET_MACOS
+    if (_term_int_held == 1) { signal_ignore(SIGINT); return 0; }
+    #endif
+    signal_default(SIGINT);
+    return 0;
+}
+# term_sigint_child: in a child, before exec: what the hold changed, back as the command expects it.
+fn term_sigint_child() {
+    #ifdef CYRIUS_TARGET_MACOS
+    if (_term_int_held == 1) { signal_default(SIGINT); }
+    #endif
+    return 0;
+}
+fn term_sigint_release() {
+    if (_term_int_held == 0) { return 0; }
+    term_sigint_drain();
+    #ifdef CYRIUS_TARGET_LINUX
+    term_close_signalfd(_term_int_fd, 2);
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    signal_default(SIGINT);
+    sys_close(_term_int_fd);
+    #endif
+    _term_int_fd = 0 - 1;
+    _term_int_held = 0;
+    return 0;
+}

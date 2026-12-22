@@ -811,6 +811,10 @@ model = "claude-haiku-5-5"
 # trust decision to enable, the t-ron policy, and running thoth itself under OS-level confinement.
 # Output is captured through a pipe (0.53.3); no file is written. A command that exceeds the timeout is killed by PROCESS
 # GROUP (0.20.1: kill(-pgid, SIGKILL)), so a backgrounded child dies with the shell.
+# 0.60.0: `timeout_ms` is what a call gets when it asks for nothing; the model may ask for more, up to `max_timeout_ms`
+# (ten minutes when unset; a project may only lower it). A call may also start its command in the BACKGROUND, as a job
+# the model reads later with `shell_job` and you see with /jobs: its output goes to an unlinked file in the temp
+# directory, 16 MiB at most, and every job ends with thoth. A background start asks as "run in the background".
 #
 # Back-compat: the legacy `[shell.deny]`/`[shell.allow]` SECTION form (each line `label = "glob"`, the
 # label arbitrary, the VALUE the pattern) is still accepted, but ONLY when the matching array key is
@@ -819,6 +823,7 @@ model = "claude-haiku-5-5"
 # [shell]
 # enabled    = true
 # timeout_ms = 30000
+# max_timeout_ms = 600000
 # max_output = 65536
 # deny       = ["*rm -rf*", "* | sh", "*curl*|*sh"]
 # allow      = ["git *", "cyrius *", "ls*"]

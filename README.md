@@ -8,7 +8,7 @@ and iterates. Its signature move is being a **model-switching scribe** — it ca
 switch the backing model mid-session, routing a turn to a different LLM, tier,
 or provider when that serves the work.
 
-> **Status: 0.59.0 (pre-1.0).** The full AGNOS spine is wired, the agentic loop closes, and thoth reads *and
+> **Status: 0.60.0 (pre-1.0).** The full AGNOS spine is wired, the agentic loop closes, and thoth reads *and
 > writes* code. **It also runs on AGNOS** — the `--agnos` ELF loads and executes in ring 3 on the real kernel
 > (`./scripts/agnos-run.sh`). Real and usable daily; SemVer `0.x` while the surface still moves.
 
@@ -51,6 +51,11 @@ results make way first, and `/context` shows what is carried ([ADR-0025](docs/ad
 Each request is the last one with something added to its end, so a provider's prompt cache has read most of it already, at a tenth of the price or
 less. thoth asks for it where it has to be asked for, and `/context` shows the share ([ADR-0026](docs/adr/0026-a-request-is-the-last-one-with-something-added.md)).
 
+**Can be steered while it works.** Keep typing during a turn: Enter queues the line, and the model reads it before its next step, after the
+results it is waiting on. Esc or Ctrl-C stops the turn on every surface, the line REPL included, and hands the queue back. A command can ask for
+more time, or run in the background as a job the model reads later (`shell_job`, `/jobs`): a dev server, a watcher, a long build
+([ADR-0027](docs/adr/0027-a-running-turn-is-within-reach.md)).
+
 **Delegates its own busywork.** The opt-in **`delegate`** tool (`[subagent]`) hands a self-contained sub-task
 to a **scoped child agent**: the same tools and the same policy, but its own empty context, returning one
 short answer. Locating a symbol in an unfamiliar tree is the most expensive thing a coding agent does, and
@@ -91,7 +96,7 @@ Memory layers the same way. What grants the model authority, bounds its spend or
 (`[shell].allow`, `[project].read_roots`, `[budget]`, `[pricing]`, `[hoosh].reasoning` / `max_tokens`, `[guard]`,
 `[redact]`, `[subagent]`) the local layer may only *tighten*, while `[shell].deny` unions and the authority keys are
 global-only ([ADR-0021](docs/adr/0021-authority-keys-are-global-only.md)) — authority never accumulates from the
-less-trusted side. Multi-target (re-measured at 0.59.0 on the 6.7.24 pin, a real turn, the hostile pass and the TUI on AGNOS included): x86_64 Linux ships;
+less-trusted side. Multi-target (re-measured at 0.60.0 on the 6.7.24 pin, a real turn, the hostile pass and the TUI on AGNOS included): x86_64 Linux ships;
 aarch64 Linux builds, all five test suites and the desktop window verified under `qemu-aarch64`; **AGNOS builds *and runs*** — the cross-built ELF loads and executes in ring 3 on
 the real kernel under QEMU (`./scripts/agnos-run.sh`), with the rich TUI on the console over agnsh (`--tui`); **macOS builds and runs** on Apple Silicon at the line tier
 (no BSD termios peer yet, so no rich TUI; the desktop window is Wayland, on Linux), with its full test suite passing natively; Windows is staged on POSIX-only paths in two vendored bundles (t-ron's signal half and parts of sit), none of which thoth

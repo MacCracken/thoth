@@ -44,8 +44,10 @@ include "src/session.cyr"
 include "src/budget.cyr"      # [budget] spend enforcement (0.44.3)
 include "src/roundlog.cyr"
 include "src/editlog.cyr"  # model edit diff ring (0.31.1)
+include "src/jobs.cyr"    # the background jobs' table (0.60.0, gap 13); memory only, before exec.cyr, which starts and stops them
 include "src/exec.cyr"
 include "src/intr.cyr"    # turn-interrupt substrate (Esc abort); extracted from tui (0.30.8); before hoosh/agent poll it
+include "src/steer.cyr"   # what the operator types while a turn runs (0.60.0, gap 13, ADR-0027); pure; before agent, which takes the words between rounds
 include "src/netwait.cyr"  # a network call that leaves the surface alive (0.54.0); after intr, before every caller
 include "src/hoosh.cyr"
 include "src/context.cyr"   # what a request carries of the conversation, and what it leaves out (0.58.0, ADR-0025); after hoosh, whose escaper and catalog it uses
@@ -90,6 +92,7 @@ include "tests/cases/cache.cyr"  # 0.59.0: a request whose front does not change
 include "tests/cases/files.cyr"   # 0.57.0: read_file, search, edit and create_file on real files
 include "tests/cases/kept.cyr"     # 0.56.2: what thoth keeps: a turn, a cut call, a compacted conversation, a shared store, a file
 include "tests/cases/proc.cyr"     # 0.52.8: a capture's process tree (the supervisor) + what its command inherits
+include "tests/cases/steer.cyr"    # 0.60.0: the queue, the words a turn takes between rounds, background jobs, Ctrl-C held for the REPL
 
 fn main() {
     alloc_init();
@@ -134,6 +137,7 @@ fn main() {
     test_context();        # 0.58.0: a turn's work stays, and old results make room for new
     test_cache();          # 0.59.0: ...and the front of a request holds still
     test_files();          # 0.57.0: real files: a part of one, patterns and paths, every occurrence, a round's one check
+    test_steer();          # 0.60.0: a running turn within reach
     test_netwait();        # 0.54.0: a network call that leaves the surface alive (last: a turn here leaves a project map behind)
     return assert_summary();
 }

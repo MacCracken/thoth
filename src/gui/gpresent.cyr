@@ -100,7 +100,10 @@ fn _gpresent_keys(win) {
     var act = _gpresent_drain_keys(win);
     if (act == 1) { return 0; }                                   # Esc -> quit
     if (act == 2) {                                               # Enter -> submit the composer (a turn, or a slash command — 0.46.0)
-        if (gcomp_len() > 0) { if (_gpresent_submit(win) == 0) { return 0; } }
+        if (gcomp_len() > 0) {
+            if (_gpresent_submit(win) == 0) { return 0; }
+            if (_gpresent_queue(win) == 0) { return 0; }        # 0.60.0: and what was queued while it ran
+        }
     }
     _gui_dirty = 1; _gui_pending = 1;                             # any key redraws the view
     return 1;
@@ -139,9 +142,9 @@ fn _gstop_poll() {
         if ((ev & GWL_WIN_EV_KEY) != 0) {
             var rec[24];
             while (gwl_win_next_key(_gstop_win, &rec) == 1) {
-                if (load64(&rec + 8) == 1) {                  # value 1 = press (not autorepeat/release)
-                    if (load64(&rec) == 1) { intr_signal(); } # evdev keycode 1 = Esc = STOP -> raise the interrupt flag
-                }
+                var kv = load64(&rec + 8);
+                var kc = load64(&rec);
+                if ((kv == 1) || ((kv == 2) && (_gkey_once(kc) == 0))) { _gturn_key(kc, load64(&rec + 16)); }   # 0.60.0: a press or a repeat, to the composer
             }
         }
         if ((ev & GWL_WIN_EV_POINTER) != 0) { _gpresent_drop_pointer(_gstop_win); }   # 0.49.0: no clicks mid-turn
@@ -177,6 +180,77 @@ fn _gwait_poll() {
     _gstop_poll();
     if (gclose_requested() == 1) { intr_signal(); }
     return intr_seq();
+}
+
+# --- the composer through a turn (0.60.0, gap 13, ADR-0027) ------------------------------------------------------------
+# The pump read every key during a turn and kept only an Esc. Now a press goes where it goes at the prompt, but for three keys: Esc and
+# Ctrl+C stop, Enter puts the composer in the queue (src/steer.cyr: words reach the model before its next step, a command runs when the
+# turn is over), and Up on an empty composer takes the last queued line back.
+var _gq_stopped = 0;              # 1 once a key asked the line in flight to stop
+var _gq_line = 0;                 # alloc(STEER_CAP + 64): the line being run, out of the composer or the queue
+fn _gturn_key(code, mods) {
+    var shift = 0;
+    if ((mods & 1) != 0) { shift = 1; }
+    var ctrl = 0;
+    if ((mods & 4) != 0) { ctrl = 1; }
+    _gui_dirty = 1;
+    if ((code == 1) || ((ctrl == 1) && (code == 46))) { _gq_stopped = 1; intr_signal(); return 0; }   # Esc, Ctrl+C
+    if ((code == 28) || (code == 96)) {                           # Enter: to the queue
+        if ((gcomp_len() == 0) || (gfocus() != GFOCUS_COMPOSER)) { return 0; }
+        var line = gcomp_cstr();
+        var n = gcomp_len();
+        var task = 0;
+        if (classify_input(line) == CMD_TASK) { task = 1; }
+        var ok = 0;
+        if ((steer_used() + n + 1) <= GCOMP_CAP) { ok = steer_push(line, n, task); }
+        if (ok == 0) { _gq_full = 1; return 0; }
+        _gq_full = 0;
+        ghist_record(line, n);
+        gcomp_reset();
+        return 0;
+    }
+    if ((code == 103) && (gfocus() == GFOCUS_COMPOSER) && (gcomp_len() == 0) && (steer_count() > 0)) {   # Up: the last one back
+        var t = steer_take_last();
+        if (t != 0) { gcomp_set(t, strlen(t)); }
+        _gq_full = 0;
+        return 0;
+    }
+    gkey(code, shift, ctrl);
+    return 0;
+}
+
+# _gpresent_queue: what was queued while the last line ran, each as if typed when the one before it ended. A stop gives the queue back to
+# the composer instead, before what is there, unsent. 0 when a line said to quit.
+fn _gpresent_queue(win) {
+    var keep = 1;
+    while ((keep == 1) && (_gq_stopped == 0) && (gclose_requested() == 0) && (steer_count() > 0)) {
+        var next = steer_take_next();
+        if (next != 0) {
+            if (_gq_line == 0) { _gq_line = alloc(STEER_CAP + 64); }
+            var nn = strlen(next);
+            memcpy(_gq_line, next, nn);
+            store8(_gq_line + nn, 0);
+            keep = _gpresent_line(win, _gq_line, 0);
+        }
+    }
+    if (_gq_stopped == 1) { _gpresent_queue_back(); }
+    return keep;
+}
+# _gpresent_queue_back: the composer is one line, so queued lines go back joined by a space.
+fn _gpresent_queue_back() {
+    if (steer_count() == 0) { return 0; }
+    var dn = gcomp_len();
+    var draft = 0;
+    if (dn > 0) { draft = alloc(dn + 1); memcpy(draft, gcomp_cstr(), dn); store8(draft + dn, 0); }
+    var t = steer_take_all();
+    var n = strlen(t);
+    var i = 0;
+    while (i < n) { if (load8(t + i) == 10) { store8(t + i, 32); } i = i + 1; }
+    gcomp_set(t, n);
+    if (dn > 0) { gcomp_append(32); var k = 0; while (k < dn) { gcomp_append(load8(draft + k)); k = k + 1; } }
+    _gq_full = 0;
+    _gui_dirty = 1;
+    return 1;
 }
 
 # gui_ask: the blocking asker registered with ask_hook_set from gui_run. Opens the modal, pumps the
@@ -280,11 +354,20 @@ fn gui_ask() {
 # every bracket (confirm_no_tty routes it to gask), and with `/grants` reachable it offers the session grant again.
 # Returns 1 to keep running, 0 to close.
 fn _gpresent_submit(win) {
-    var cls = classify_final(gcomp_cstr());
-    if (cls == CMD_QUIT) { gcomp_reset(); return 0; }
+    if (_gq_line == 0) { _gq_line = alloc(STEER_CAP + 64); }
+    var n = gcomp_len();
+    memcpy(_gq_line, gcomp_cstr(), n);
+    store8(_gq_line + n, 0);
+    return _gpresent_line(win, _gq_line, 1);
+}
+# _gpresent_line (0.60.0): run one line, `typed` 1 for the composer's own (it is cleared) and 0 for a queued one (a draft stays where it is).
+fn _gpresent_line(win, line, typed) {
+    _gq_stopped = 0;
+    var cls = classify_final(line);
+    if (cls == CMD_QUIT) { if (typed == 1) { gcomp_reset(); } return 0; }
     if ((cls == CMD_TASK) || (cls == CMD_RETRY) || (cls == CMD_EDIT)) {
-        gturn_begin(gcomp_cstr());            # COPY the pending text (the composer is reset next)
-        gcomp_reset();                        # clear the composer
+        gturn_begin(line);                    # COPY the pending text (the composer is reset next)
+        if (typed == 1) { gcomp_reset(); }    # clear the composer
         _gui_dirty = 1;
         if (gwl_win_ready(win) == 1) { _gpresent_frame(win); }   # show the working state if the compositor is ready
         gpump_reset();                        # 0.35.0: first streaming partial paints instantly
@@ -307,8 +390,22 @@ fn _gpresent_submit(win) {
         _gui_git_due = 1;                     # 0.50.1: the turn may have changed the worktree (an agentic edit / shell) — the strip's git field + the tree's badges, as the TUI re-probes after every line; 0.53.3 (M-3): after the frame, not before it; until now only a slash command did
         return 1;
     }
-    var keep = gpresent_run_command(gcomp_cstr());
+    var keep = 1;
+    if (typed == 1) { keep = gpresent_run_command(line); }
+    else { keep = _gpresent_queued_command(line); }
     gesc_turn_ended(clock_now_ms());                                  # 0.56.3: Esc stops a command too
+    return keep;
+}
+
+# _gpresent_queued_command (0.60.0): gpresent_run_command for a line out of the queue: the composer may hold a draft typed meanwhile, so it
+# is left alone.
+fn _gpresent_queued_command(line) {
+    var cls = classify_final(line);
+    if (cls == CMD_CLEAR) { gcmd_clear(); gturn_notices_clear(); gscroll_reset(); return 1; }
+    var keep = gcmd_run(line, &dispatch);
+    gscroll_reset();
+    _gui_git_due = 1;
+    _gui_dirty = 1;
     return keep;
 }
 
@@ -463,6 +560,7 @@ fn gui_run() {
     # no-compositor return above fires neither hook, as session_start never fired.
     out_mode_set(OUT_NULL);
     sess_persist_finish();
+    jobs_session_end();                                  # 0.60.0 (gap 13)
     var hrc = hooks_session_end();
     out_mode_set(OUT_FD1);
     if (hrc == (0 - 2)) { emit_err("thoth gui: [hook session_end] timed out\n"); }

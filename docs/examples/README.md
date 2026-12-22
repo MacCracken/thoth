@@ -39,7 +39,8 @@ source and whether the gateway actually answers (never a faked `READY`).
 {(o> /read src/main.cyr  print a file (read-only, syntax-highlighted)
 {(o> @src/config.cyr how does discovery work?    mention a file → its contents become context
 {(o> /git                the working repo — branch, status, per-file diff
-{(o> /quit               exit (also /exit; Ctrl-X in the TUI, Ctrl-D at the line REPL)
+{(o> /jobs               the background jobs the model started (/jobs 2 shows one's output, /jobs stop 2 ends it)
+{(o> /quit               exit (also /exit; Ctrl-X in the TUI, Ctrl-D at the line REPL; Ctrl-C twice at an empty prompt)
 ```
 
 `--tier=simple` forces the line REPL (e.g. over a dumb terminal); `--tier=rich` forces the TUI.

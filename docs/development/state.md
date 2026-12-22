@@ -4,19 +4,20 @@
 
 ## Version
 
-**0.59.0**, 2026-12-21. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored.
+**0.60.0**, 2026-12-21. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored. A running turn can be typed into, steered and stopped,
+and a command can run in the background.
 
 ## Platforms
 
 | Platform | What works | Last checked |
 |---|---|---|
 | x86_64 Linux | everything; this is what ships | 2026-12-21 |
-| aarch64 Linux | everything | 2026-12-21: suites on a Raspberry Pi; window under qemu 2026-12-20 |
-| macOS arm64 | the line tier; no TUI, no window | 2026-12-21 |
-| AGNOS x86_64 | the line tier and the TUI, under QEMU; not yet on iron | 2026-12-21 |
+| aarch64 Linux | everything | 2026-12-21: suites on a Raspberry Pi and under qemu; window under qemu 2026-12-20 |
+| macOS arm64 | the line tier, Ctrl-C and background jobs included; no TUI, no window | 2026-12-21 |
+| AGNOS x86_64 | the line tier and the TUI, under QEMU on 1.58.1; no shell, so no jobs; not yet on iron | 2026-12-21 |
 | Windows | nothing yet: it does not link. With nine names stubbed, a command runs | 2026-12-21: the lane; a run 2026-12-20 |
 
-The suites hold 7,652 assertions. How each platform is checked is in the [verification pass](../guides/verification-pass.md).
+The suites hold 7,897 assertions. How each platform is checked is in the [verification pass](../guides/verification-pass.md).
 
 ## Toolchain and dependencies
 
@@ -34,10 +35,11 @@ The [roadmap](roadmap.md) has the detail.
 - **Prompt caching** is not yet checked on the real Claude API: only against a stand-in that keeps to its published rules.
 - **Windows** stops on nine names in the vendored t-ron and sit, none reached by thoth.
 - **macOS** has no termios peer for the TUI, and the window is Wayland only.
+- **AGNOS's line REPL has no stop:** its console sends no SIGINT. Its TUI has the keys.
 - **Waiting on others:** [the table](roadmap.md#waiting-on-upstream-or-the-floor-repairs-owned-elsewhere--re-vendor-as-their-own-patch).
 - **OpenAI:** no tools on gpt-6-astra and the 6.1-sol to 6.3-astra models, and no reasoning beside tools from GPT-5.4 up, until hoosh has the Responses API.
 - **Before v1.0:** an external security sign-off, and SemVer or CalVer.
 
 ## In progress
 
-Nothing. Next is seeing and steering a turn (gaps 13 and 14), the last step on [the bar for daily use](roadmap.md#the-bar-for-daily-use).
+Nothing. Next is the diff before the approval (gap 14), the last step on [the bar for daily use](roadmap.md#the-bar-for-daily-use).

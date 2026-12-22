@@ -4,6 +4,61 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.60.0] - 2026-12-21
+
+**A running turn is within reach.** Keys typed while thoth worked were read and thrown away, Ctrl-C did nothing in the TUI, and the line REPL, which is all macOS has, could stop a turn only by ending thoth. Now what you type during a turn stays in the
+input, Enter queues it, and the model reads it before its next step. Esc and Ctrl-C stop a turn everywhere. A command can also take longer than 30 s, or run in the background while the model works on.
+
+**What changes for you:**
+
+- **Type while it works.** Enter queues what you typed. Words reach the model after the results it is waiting on, in the same turn; a `/command` waits for the turn to end. The rule above the input counts the queue, Up takes the last line back, and a stop
+  gives the queue back to the input, unsent. In the window, the composer works the same way.
+- **Esc or Ctrl-C stops a turn** in the TUI, the window and the line REPL. At the prompt, Ctrl-C clears a draft (Up brings it back) and asks to be pressed again before it leaves; Ctrl-X still leaves at once.
+- **The working indicator stands on the rule above the input,** and the input says what typing does and what stops.
+- **A command can take longer, or keep running.** The model can ask a `shell` call for a longer `timeout`, up to ten minutes, or start a command in the `background` and read it later with `shell_job`: a dev server, a watcher, a long build. `/jobs`
+  lists the jobs, shows one's last output and stops them, and the status bar counts the ones running. Jobs end with thoth.
+
+### Added
+
+- `shell` takes `timeout`, in seconds, and `background`. `shell_job` reads what a job printed since the last read, waits up to `wait` seconds for it to end, or stops it.
+- `/jobs`, `/jobs <id>`, `/jobs stop <id|all>`.
+- `[shell].max_timeout_ms`: the most a call may ask for, ten minutes when unset. A repository's config may only lower it.
+- `scripts/live/turn-drive.py`: the TUI and the line REPL in a pty, against the stub: the queue, a stop, what runs after a turn, Ctrl-C, and jobs. `--line` runs the half macOS has.
+
+### Changed
+
+- **The terminal stays raw for the length of a line,** and every wait reads the keys. A question (the gate's y/N, `ask_user`) goes to cooked mode and back, and moves what was typed before it into the input first, so nothing typed ahead answers it.
+- **The line REPL holds SIGINT for the session.** Linux blocks it and reads a signalfd. macOS ignores it and counts it with kqueue, and every command gets the default back. Ctrl-C at an approval prompt refuses.
+- **The line REPL's requests run on a worker,** as the TUI's do, so a Ctrl-C stops one that hangs.
+- **A background start asks as "run in the background",** so a grant for running a command does not cover leaving it running.
+- `/state`'s shell line gives the longest deadline a call may ask for, and how many jobs run.
+
+### Fixed
+
+- **Keys typed during a turn were dropped.** In the moments a turn ran cooked, they were echoed over the frame first.
+- **Ctrl-C did nothing during a turn in the TUI:** it was a SIGINT the session blocked and nothing read. A second Ctrl-C after a stop no longer ends thoth with the draft in the input.
+
+### Known
+
+- **AGNOS's line REPL has no stop.** Its console sends no SIGINT, and a cooked line shows nothing until Enter. Its TUI has the keys.
+- **The window draws what was said between steps** from a record of the last sixteen. A resumed conversation does not draw it, though the model reads it.
+- **A job's output takes up to 16 MiB of the temp directory,** and eight jobs run at most. Windows has no jobs: its capture is one blocking wait.
+
+### Verified
+
+- 1004 (gui) + 2808 (agent) + 2759 (core) + 1136 (tui) + 190 (render) = 7,897 assertions, 0 failures, on Linux (stdin closed and open), under `qemu-aarch64` and on a Raspberry Pi. macOS passes natively (7,837).
+- **Live, against the stub:** `turn-drive.py` types into the real TUI and line REPL. A line queued during a tool call reached the model after the call's result, in the same turn, with nothing a provider refuses. Esc gave the queue back,
+  what waited behind a turn ran in order, and Ctrl-C stopped a stream, a command and an approval prompt. Jobs were read, waited for, stopped, and stopped with the session. Its line half passes on the Mac, through kqueue.
+- **The window,** under a headless Hyprland: typing and a queue during a stream, the queue back after Esc, and a queued line drawn under a tool's card and answered in the same turn.
+- **On AGNOS** (1.58.1): ring 3, `--turn`, `--hostile` (0 flagged) and `--tui`, 80 checks. One `--hostile` run of three flagged `t_blackhole` at 11.3 s against its 11 s bound, with this machine at a load of 20; the same binary
+  passed again at 10.9 s, so that bound has under a second to spare. Five are new: what the input says during a turn, typing and queueing during a silent stream through the console's keys, the queue back after Esc,
+  and a typed-ahead `y` queued rather than taken as an answer. The indicator is read on the rule now.
+- `acp-drive.py` (89 steps), `hostile-wire.py` and `cache-front.py` pass, the last at 85 % read from the cache over 36 turns, as before. The Windows lane stops on the same nine names.
+- **The new code was broken on purpose in 25 ways.** The tests caught 20. Four more are caught by tests written for them. The fifth found code that did nothing, a second clear of a signal mask the floor already clears, which is gone.
+  A review of the diff found that Enter during a turn copied the input through the buffer the running line was read from, which a retry reads again. It queues straight from the input now, with a test.
+- One look at the keys when nothing was typed costs about a microsecond (`tui_turn_poll_idle`); it runs at every stream frame and every tick of a wait.
+- **Not run:** the real providers, iron, and Windows past the build lane.
+
 ## [0.59.0] - 2026-12-21
 
 **A provider reads a conversation once.** Every round sends all of it again, and until now paid for all of it again. What thoth sends is now the last request with something added to its end, and it asks the provider to keep what it has read. In a test

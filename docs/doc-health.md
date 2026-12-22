@@ -6,6 +6,8 @@ type: state
 
 # Documentation Health — thoth
 
+> **A running turn within reach (0.60.0)** (2026-12-21): ADR-0027 and architecture note 008 with their index lines, updates on ADR-0014 and 0023, README (a paragraph), `getting-started.md` (keys during a turn, `/jobs`, the shell's new arguments, three module rows), `docs/examples/README.md` (`/jobs`, Ctrl-C), `verification-pass.md` (V-13), the config example (`max_timeout_ms`, jobs), the roadmap (the bar has one step left, gap 14; the arcs take the next numbers, 0.61 to 0.67), both gap-review twins (gap 13 out, gap 20 narrowed), `state.md`, CHANGELOG and the stamps.
+
 > **A front that holds still (0.59.0)** (2026-12-21): ADR-0026 and architecture note 007 with their index lines, updates on ADR-0012 and 0025, README (a paragraph), `getting-started.md` (`/context`, a module row), `verification-pass.md` (V-12), the config example (`prompt_cache`, the cached rates, `carry_tokens`' default), the roadmap (the bar has one step left, the arcs take the next numbers, 0.60 to 0.66; hoosh's caching and pair rows out, four agnos rows re-read against 1.58.0), both gap-review twins (gap 10 out), `state.md`, CHANGELOG and the stamps.
 >
 > **What a turn leaves behind (0.58.0)** (2026-12-21): ADR-0025 and its index line, README (a paragraph), `getting-started.md` (`/context`, a module row), the config example (`context_tokens`, `carry_tokens`, what `[session].file` holds, the lower-only list), the roadmap (the bar has two steps left, the arcs take the next numbers, 0.59 to 0.65, a hoosh row in), both gap-review twins (gap 11 out, gap 10 reworded), `state.md`, CHANGELOG and the stamps.

@@ -3,6 +3,9 @@
 **Status**: Accepted
 **Date**: 2026-11-06
 
+> **Update (0.60.0, [ADR-0027](0027-a-running-turn-is-within-reach.md)):** the line REPL binds a wait poll too, so a request it makes runs on a worker and a Ctrl-C stops a hung one. On AGNOS, where a
+> thread's body runs inline, it is the plain call, as before.
+
 ## Context
 
 Every sandhi verb blocks its caller until the peer answers or a deadline passes: DNS, connect, the TLS handshake, the send, the wait for

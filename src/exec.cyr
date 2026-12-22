@@ -157,7 +157,8 @@ fn run_shell(cmdline) {
             if (WIFEXITED(st) == 1) { rc = WEXITSTATUS(st); }
         }
     }
-    signal_default(SIGINT);
+    term_sigint_drain();                               # 0.60.0: the Ctrl-C that ended the command was the command's, not a stop for what comes next
+    term_sigint_parent();
     signal_default(SIGQUIT);
     exec_child_done();   # 0.44.2: the child owned the terminal: let the front end re-assert its keyboard and mouse modes
     return rc;
@@ -256,6 +257,14 @@ fn exec_shell_capture_tail(cmdline, buf, buflen, timeout_ms, status_out) {
     return n;
 }
 
+# The job table and its accessors are src/jobs.cyr (0.60.0); starting, watching and stopping a job is below, per target.
+# jobs_session_end: every job still running, stopped in order before the session_end hook, and said on stderr: the surface may be gone.
+fn jobs_session_end() {
+    var n = job_stop_all();
+    if (n > 0) { emit_err("thoth: stopped "); var b[24]; var l = fmt_int_buf(n, &b); store8(&b + l, 0); emit_err(&b); emit_err(" background job(s) with the session\n"); }
+    return n;
+}
+
 #ifdef CYRIUS_TARGET_AGNOS
 # AGNOS: no /bin/sh. The floor has what a capture needs now (fork#96, spawn_path#43 with an argv, redirects, a non-blocking wait
 # and a tree kill: lib/process_agnos.cyr), so this file's old "architecturally impossible" no longer holds, and what is missing is
@@ -268,6 +277,15 @@ fn exec_shell_capture_env(cmdline, buf, buflen, timeout_ms, status_out, envp) {
     store64(status_out, 0 - 3); store64(status_out + 8, 0); return 0;
 }
 fn shell_supported() { return 0; }
+fn job_supported() { return 0; }
+fn job_start(cmdline) { return 0 - 3; }
+fn job_poll(j) { return 0; }
+fn job_poll_all() { return 0; }
+fn job_stop(j) { return 0; }
+fn job_stop_all() { return 0; }
+fn job_bytes(j) { return 0; }
+fn job_read(j, buf, cap, tail) { return 0; }
+fn job_wait(j, ms) { return 0; }
 #endif
 #ifdef CYRIUS_TARGET_WIN
 # Windows (0.20.2): no fork/exec, but Cyrius 6.4.26 wired the timeout-kill primitive (TerminateProcess,
@@ -395,6 +413,16 @@ fn exec_shell_capture_env(cmdline, buf, buflen, timeout_ms, status_out, envp) {
     return exec_shell_capture(cmdline, buf, buflen, timeout_ms, status_out);
 }
 fn shell_supported() { return 1; }
+# Jobs (0.60.0): the PE capture is one blocking wait in the floor, with no child left to look at afterwards. Announced, never faked.
+fn job_supported() { return 0; }
+fn job_start(cmdline) { return 0 - 3; }
+fn job_poll(j) { return 0; }
+fn job_poll_all() { return 0; }
+fn job_stop(j) { return 0; }
+fn job_stop_all() { return 0; }
+fn job_bytes(j) { return 0; }
+fn job_read(j, buf, cap, tail) { return 0; }
+fn job_wait(j, ms) { return 0; }
 #endif
 
 #ifndef CYRIUS_TARGET_AGNOS
@@ -463,6 +491,7 @@ fn _exec_child_signals_reset() {
     sys_sigprocmask(SIG_SETMASK, &none, 0);
     signal_default(SIGPIPE);
     signal_default(25);                               # SIGXFSZ — the floor's Signal enum has no name for it
+    term_sigint_child();                              # 0.60.0: the line REPL ignores SIGINT on macOS; a command gets it back
     return 0;
 }
 
@@ -504,6 +533,10 @@ fn _exec_supervise(sh, drd, tpid) {
         if (w < 0) { _exec_sv_kill_group(); }        # the shell cannot be waited for: never leave its group unwatched
         var r = _proc_poll_in(drd, slice);            # > 0 only once every write end is closed (thoth never writes)
         if (r > 0) { _exec_sv_kill_group(); }
+        if (_exec_sv_cap > 0) {                       # 0.60.0: a job's output file, bounded here: thoth may not look for an hour
+            var fst[256];                             # N BYTES: one struct stat, any target's
+            if (sys_fstat(1, &fst) == 0) { if (load64(&fst + STAT_SIZE) > _exec_sv_cap) { _exec_sv_kill_group(); } }
+        }
         if ((_exec_sv_ppid_witness == 1) && (sys_getppid() != tpid)) { _exec_sv_kill_group(); }   # reparented: thoth is gone, whoever holds a write end
         if (r < 0) { sleep_ms(slice); }               # a poll error: never spin
         waited = waited + slice;
@@ -879,5 +912,205 @@ fn exec_shell_capture_env(cmdline, buf, buflen, timeout_ms, status_out, envp) {
     return _exec_cap_settle(buf, buflen);
 }
 fn shell_supported() { return 1; }
+fn job_supported() { return 1; }
+
+# _job_file: the output file, made and unlinked. Writes the write and read descriptors to out[0], out[1]. 1 when made.
+var _job_path = 0;
+fn _job_file(out) {
+    if (_job_path == 0) { _job_path = alloc(512); }
+    var dir = getenv("TMPDIR");
+    if ((dir == 0) || (load8(dir) != 47) || (strlen(dir) > 400)) { dir = "/tmp"; }
+    var tries = 0;
+    var wfd = 0 - 1;
+    while ((wfd < 0) && (tries < 8)) {
+        var o = 0;
+        o = _exec_append_cstr(_job_path, o, dir);
+        o = _exec_append_cstr(_job_path, o, "/thoth-job-");
+        o = _append_int(_job_path, o, sys_getpid());
+        store8(_job_path + o, 45); o = o + 1;
+        o = _append_int(_job_path, o, _job_next);
+        store8(_job_path + o, 45); o = o + 1;
+        o = _append_int(_job_path, o, clock_now_ms() % 1000000 + tries);
+        store8(_job_path + o, 0);
+        wfd = sys_open(_job_path, O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 384);
+        tries = tries + 1;
+    }
+    if (wfd < 0) { return 0; }
+    var rfd = sys_open(_job_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+    sys_unlink(_job_path);
+    if (rfd < 0) { sys_close(wfd); return 0; }
+    var a[256];                                       # N BYTES: two struct stats: the read must be the file just made
+    var b[256];
+    if ((sys_fstat(wfd, &a) != 0) || (sys_fstat(rfd, &b) != 0) || (load64(&a + 8) != load64(&b + 8))) { sys_close(wfd); sys_close(rfd); return 0; }
+    wfd = _exec_fd_above_stdio(wfd);
+    rfd = _exec_fd_above_stdio(rfd);
+    if ((wfd < 0) || (rfd < 0)) {
+        if (wfd >= 0) { sys_close(wfd); }
+        if (rfd >= 0) { sys_close(rfd); }
+        return 0;
+    }
+    store64(out, wfd);
+    store64(out + 8, rfd);
+    return 1;
+}
+
+# job_start: `cmdline` as a job. Its id; 0 when JOB_RUN_MAX run already; -1 when it could not be started.
+fn job_start(cmdline) {
+    if (_job_alloc() == 0) { return 0 - 1; }
+    job_poll_all();
+    if (job_running() >= JOB_RUN_MAX) { return 0; }
+    var slot = 0;
+    var i = 0;
+    while (i < JOB_SLOTS) {                           # a free slot, else the oldest finished record
+        var j = _job_slot(i);
+        if (load64(j + J_ID) == 0) { if ((slot == 0) || (load64(slot + J_ID) != 0)) { slot = j; } }
+        elif ((load64(j + J_STATE) != JOB_RUNNING) && ((slot == 0) || ((load64(slot + J_ID) != 0) && (load64(j + J_ID) < load64(slot + J_ID))))) { slot = j; }
+        i = i + 1;
+    }
+    if (slot == 0) { return 0; }
+    var fds[16];
+    if (_job_file(&fds) == 0) { return 0 - 1; }
+    var wfd = load64(&fds);
+    var rfd = load64(&fds + 8);
+    var dp[16];                                       # N BYTES: pipe writes two 4-byte fds
+    store64(&dp, 0);
+    if (sys_pipe(&dp) < 0) { sys_close(wfd); sys_close(rfd); return 0 - 1; }
+    var drd = _exec_fd_above_stdio(load32(&dp));
+    var dwr = _exec_fd_above_stdio(load32(&dp + 4));
+    if ((drd < 0) || (dwr < 0)) {
+        if (drd >= 0) { sys_close(drd); }
+        if (dwr >= 0) { sys_close(dwr); }
+        sys_close(wfd); sys_close(rfd);
+        return 0 - 1;
+    }
+    syscall(SYS_FCNTL, drd, 2, 1);
+    syscall(SYS_FCNTL, dwr, 2, 1);
+    var envp = child_env(0);                          # before the fork: it allocates
+    var ppid = sys_getpid();
+    _exec_sv_cap = JOB_OUT_CAP;
+    var pid = sys_fork();
+    if (pid == 0) { _exec_supervisor(cmdline, envp, wfd, drd, dwr, ppid); }
+    _exec_sv_cap = 0;
+    sys_close(wfd);
+    sys_close(drd);
+    if (pid < 0) { sys_close(rfd); sys_close(dwr); return 0 - 1; }
+    if (slot != 0) { if (load64(slot + J_ID) != 0) { sys_close(load64(slot + J_RFD)); } }   # the finished record this one replaces
+    memset(slot, 0, JOB_SZ);
+    store64(slot + J_ID, _job_next);
+    store64(slot + J_PID, pid);
+    store64(slot + J_RFD, rfd);
+    store64(slot + J_DWR, dwr);
+    store64(slot + J_STATE, JOB_RUNNING);
+    store64(slot + J_CODE, 0);
+    store64(slot + J_T0, clock_now_ms());
+    safe_label_copy(slot + J_CMD, JOB_CMD_CAP, cmdline);
+    _job_next = _job_next + 1;
+    return load64(slot + J_ID);
+}
+
+# job_bytes: what the job has written.
+fn job_bytes(j) {
+    var st[256];                                      # N BYTES: one struct stat
+    if (sys_fstat(load64(j + J_RFD), &st) != 0) { return 0; }
+    return load64(&st + STAT_SIZE);
+}
+
+# _job_ended: the supervisor's status is in; the record says how it ended.
+fn _job_ended(j, s) {
+    var code = 0 - 1;
+    if (WIFEXITED(s) == 1) { code = WEXITSTATUS(s); }
+    elif (WIFSIGNALED(s) == 1) { code = 128 + WTERMSIG(s); }
+    store64(j + J_CODE, code);
+    var st = JOB_EXITED;
+    if ((code == 137) && (job_bytes(j) > JOB_OUT_CAP)) { st = JOB_CUT; }
+    if (load64(j + J_STATE) == JOB_RUNNING) { store64(j + J_STATE, st); }
+    store64(j + J_T1, clock_now_ms());
+    sys_close(load64(j + J_DWR));
+    var pid = load64(j + J_PID);
+    if (sys_kill(0 - pid, 0) == 0) { _exec_bg_note(pid); }   # what the command left running, watched as a capture's is
+    return 0;
+}
+# job_poll: look whether a running job has ended. 1 when it has (now or before).
+fn job_poll(j) {
+    if (j == 0) { return 0; }
+    if (load64(j + J_STATE) != JOB_RUNNING) { return 1; }
+    var st[4];                                        # N BYTES: wait4's status is one 4-byte int
+    var w = sys_waitpid(load64(j + J_PID), &st, 1);   # 1 = WNOHANG
+    if (w == load64(j + J_PID)) { _job_ended(j, load32(&st)); return 1; }
+    if (w < 0) { store32(&st, 0); store64(j + J_CODE, 0 - 1); store64(j + J_STATE, JOB_EXITED); store64(j + J_T1, clock_now_ms()); sys_close(load64(j + J_DWR)); return 1; }
+    return 0;
+}
+fn job_poll_all() {
+    if (_job_alloc() == 0) { return 0; }
+    var i = 0;
+    while (i < JOB_SLOTS) { var j = _job_slot(i); if (load64(j + J_ID) != 0) { job_poll(j); } i = i + 1; }
+    return 0;
+}
+# job_stop: the job's whole group, killed and reaped, as a capture's deadline does. 1 when it was running.
+fn job_stop(j) {
+    if (j == 0) { return 0; }
+    if (job_poll(j) == 1) { return 0; }
+    var st[4];
+    _exec_kill_group(load64(j + J_PID), &st);
+    store64(j + J_STATE, JOB_STOPPED);
+    store64(j + J_CODE, 0 - 4);
+    store64(j + J_T1, clock_now_ms());
+    sys_close(load64(j + J_DWR));
+    return 1;
+}
+# job_stop_all: at the session's end. The supervisors would see thoth go, but a job is stopped in order, before the session_end hook. Returns
+# how many were running.
+fn job_stop_all() {
+    if (_job_alloc() == 0) { return 0; }
+    var n = 0;
+    var i = 0;
+    while (i < JOB_SLOTS) { var j = _job_slot(i); if (load64(j + J_ID) != 0) { n = n + job_stop(j); } i = i + 1; }
+    return n;
+}
+
+# job_read: what the job wrote after what was read before, into buf (cap bytes at most), and the read moves on. More than cap: the
+# last cap bytes, and job_skipped() says how many before them were left out. `tail` 1 reads the last cap bytes written and moves nothing
+# (the operator's /jobs <id>, which must not take what the model has yet to read). Returns the bytes.
+fn job_read(j, buf, cap, tail) {
+    _job_skipped = 0;
+    if (j == 0) { return 0; }
+    var size = job_bytes(j);
+    var from = load64(j + J_OFF);
+    if (tail == 1) { from = size - cap; if (from < 0) { from = 0; } }
+    if (size <= from) { return 0; }
+    var n = size - from;
+    if (n > cap) { _job_skipped = n - cap; from = size - cap; n = cap; }
+    var fd = load64(j + J_RFD);
+    if (sys_lseek(fd, from, 0) != from) { return 0; }
+    var got = 0;
+    var go = 1;
+    while ((got < n) && (go == 1)) {
+        var r = file_read(fd, buf + got, n - got);
+        if (r == (0 - 4)) { r = 0; }
+        if (r <= 0) { go = 0; } else { got = got + r; }
+    }
+    if (tail == 0) { store64(j + J_OFF, from + got); }
+    return got;
+}
+
+# job_wait: wait up to `ms` for the job to end, the surface kept alive as a capture's wait keeps it. 0 when it ended (or had), 1 when the
+# time ran out, 2 when the operator asked to stop: the wait ends and the job runs on, since this wait did not start it.
+fn job_wait(j, ms) {
+    if (j == 0) { return 0; }
+    var t0 = clock_now_ms();
+    var tp = t0;
+    var gen0 = 0;
+    if (_exec_wait_poll != 0) { gen0 = fncall0(_exec_wait_poll); }
+    while (job_poll(j) == 0) {
+        var now = clock_now_ms();
+        if ((now - t0) >= ms) { return 1; }
+        sleep_ms(EXEC_WAIT_MS);
+        if ((_exec_wait_poll != 0) && ((clock_now_ms() - tp) >= EXEC_TICK_MS)) {
+            tp = clock_now_ms();
+            if (fncall0(_exec_wait_poll) != gen0) { return 2; }
+        }
+    }
+    return 0;
+}
 #endif
 #endif
