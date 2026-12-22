@@ -371,6 +371,9 @@ fn daimon_call(name, args_json) {
 # parallel executor uses daimon_fetch_into + daimon_extract_is_error on its own raw body instead).
 var _daimon_last_is_error = 0 - 1;
 fn daimon_invoke_is_error() { return _daimon_last_is_error; }
+# daimon_invoke_answered (0.63.1): 1 when that call reached its tool: an error from there is the tool's own, not daimon's.
+var _daimon_last_status = 0;
+fn daimon_invoke_answered() { if ((_daimon_last_status >= 200) && (_daimon_last_status < 300)) { return 1; } return 0; }
 
 # _daimon_http_err: a synthetic "(tool call failed: daimon returned HTTP <status>)" cstr in a static buffer
 # (0.31.5), for a non-2xx response whose body carries no MCP text — so the model sees a concrete failure reason.
@@ -396,6 +399,7 @@ fn _daimon_http_err(status) {
 # is returned if present (so the model can see what went wrong). I/O.
 fn daimon_invoke(name, args_json) {
     _daimon_last_is_error = 0 - 1;                   # 0.30.18: reset per call (a transport failure stays "unknown", not stale)
+    _daimon_last_status = 0;
     var url = _daimon_call_endpoint();
     if (_daimon_req == 0) { _daimon_req = alloc(DAIMON_REQ_CAP); }
     var len = daimon_build_call(_daimon_req, name, args_json);
@@ -404,6 +408,7 @@ fn daimon_invoke(name, args_json) {
     var r = _daimon_post(url, h, _daimon_req, len);   # 0.44.2: a tool invoke gets the TURN deadline (an MCP tool may be slow)
     if (sandhi_http_err_kind(r) != SANDHI_OK) { return 0; }
     var status = sandhi_http_status(r);
+    _daimon_last_status = status;
     var body = sandhi_http_body(r);
     var blen = sandhi_http_body_len(r);
     # 0.31.5: a non-2xx HTTP response is a FAILED call (server error, unknown tool, bad request) — record it as an

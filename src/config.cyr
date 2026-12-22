@@ -309,7 +309,19 @@ fn _cfg_pwd_home_depth() {
     return _cfg_pwd_depth_c;
 }
 
-fn config_root_moved() { _cfg_pwd_depth_done = 0; return 0; }   # the launch directory moved: an ACP session (project_root_moved)
+# 0.63.1: the directory thoth is in, and the one where the config in use was read. 0 is the one it was started in.
+var _cfg_dir = 0;
+var _cfg_in_dir = 0;
+fn config_root_moved(path) { _cfg_pwd_depth_done = 0; _cfg_dir = path; return 0; }   # the launch directory moved: an ACP session (project_root_moved)
+fn _cfg_in_use_here() { return _cfg_same_str(_cfg_in_dir, _cfg_dir); }
+# config_left_over: 1 when what is in use after a move is not this directory's, as no config was read here: it holds the layer of the project
+# thoth has left, or this one has a file of its own, whose guards are not in it.
+fn config_left_over() {
+    if (_cfg_in_use_here() == 1) { return 0; }
+    if (_cfg_local_on == 1) { return 1; }
+    if (config_local_path() != 0) { return 1; }
+    return 0;
+}
 
 # --- the memory index as a byte witness (0.45.5) ---------------------------------------------------------
 # The global index: `$HOME/.thoth/memory/MEMORY.md` when it exists, else 0 (a suite points the seam at a tracked
@@ -367,6 +379,18 @@ var _cfg_lsource = 0;    # 0 none · 1 <dir>/.thoth/config.cyml · 3 legacy ./th
 var _cfg_lglobal_lvl = 0 - 1;
 fn _cfg_local_global_lvl() { _cfg_local_path(); return _cfg_lglobal_lvl; }
 
+# _cfg_there: 1 when a config file is at `path`, in the directory `dir`, also one that may not be read (EACCES), which file_exists calls absent: it is
+# named and not passed over. With a home that may not be entered either (a container's user, HOME=/root) nothing says that there is one.
+fn _cfg_there(path, dir) {
+    if (file_exists(path) == 1) { return 1; }
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    var st[256];
+    if ((file_open(path, 0, 0) == (0 - 13)) && (sys_stat(dir, &st) == 0)) { return 1; }
+    #endif
+    #endif
+    return 0;
+}
 # _cfg_global_path: `$HOME/.thoth/config.cyml` if it exists, else 0.
 fn _cfg_global_path() {
     if (_cfg_gpath_done == 1) { return _cfg_gpath_c; }
@@ -374,8 +398,9 @@ fn _cfg_global_path() {
     _cfg_gpath_c = 0;
     var home = getenv("HOME");
     if (home != 0) {
-        var hp = _cfg_join2(_cfg_join2(home, ".thoth"), "config.cyml");
-        if (file_exists(hp) == 1) { _cfg_gpath_c = hp; }
+        var hd = _cfg_join2(home, ".thoth");
+        var hp = _cfg_join2(hd, "config.cyml");
+        if (_cfg_there(hp, hd) == 1) { _cfg_gpath_c = hp; }
     }
     return _cfg_gpath_c;
 }
@@ -1704,6 +1729,194 @@ fn _cfg_join_dot(a, b) {
     return out;
 }
 
+# --- a string or an array that never closes (0.63.1) --------------------------------------------------------------
+# bayan reads such a file without a word: an array with no `]` takes in every line below it, [hooks] and [budget] among
+# them, and a string with no closing quote is empty. Either way a guard the operator wrote is off. So the header is walked once
+# more, by the parser's own rules, and a file that holds one is a file that cannot be read. bayan's functions are named where
+# one is followed: tests/cases/cfgopen.cyr holds the two together.
+#
+# The two scans below answer the position after what they stepped over, or -1 - at when what opens at `at` never closes.
+fn _cfg_eol(b, p, n) {
+    while (p < n) {
+        if (load8(b + p) == 10) { return p; }
+        p = p + 1;
+    }
+    return p;
+}
+fn _cfg_blanks(b, p, n) {
+    while (p < n) {
+        var c = load8(b + p);
+        if ((c != 32) && (c != 9)) { return p; }
+        p = p + 1;
+    }
+    return p;
+}
+
+# _cfg_three: 1 when three quotes of one kind stand at p.
+fn _cfg_three(b, p, n) {
+    var q = load8(b + p);
+    if (((q != 34) && (q != 39)) || (p + 2 >= n)) { return 0; }
+    if ((load8(b + p + 1) == q) && (load8(b + p + 2) == q)) { return 1; }
+    return 0;
+}
+
+# _cfg_scan_str: over the string whose quote is at p (_toml_string_end). `one`: a key's, which is never triple-quoted.
+fn _cfg_scan_str(b, p, n, one) {
+    var at = p;
+    var q = load8(b + p);
+    if ((one == 0) && (_cfg_three(b, p, n) == 1)) {
+        p = p + 3;
+        while (p < n) {
+            if ((load8(b + p) == 92) && (q == 34)) { p = p + 2; }
+            elif ((p + 2 < n) && (load8(b + p) == q) && (load8(b + p + 1) == q) && (load8(b + p + 2) == q)) {
+                var e = p + 5;                                    # one or two quotes before the closing three are the string's
+                p = p + 3;
+                while ((p < n) && (p < e) && (load8(b + p) == q)) { p = p + 1; }
+                return p;
+            }
+            else { p = p + 1; }
+        }
+        return 0 - 1 - at;
+    }
+    p = p + 1;
+    while (p < n) {
+        var c = load8(b + p);
+        if (c == q) { return p + 1; }
+        if (c == 10) { return 0 - 1 - at; }
+        if ((c == 92) && (q == 34) && (p + 1 < n) && (load8(b + p + 1) != 10)) { p = p + 1; }   # an escaped byte is no closer
+        p = p + 1;
+    }
+    return 0 - 1 - at;
+}
+
+# _cfg_key_line: 1 when the line at p starts `name =`. Inside an array that is the next setting, and not an element.
+fn _cfg_key_line(b, p, n) {
+    var any = 0;
+    while (p < n) {
+        var c = load8(b + p);
+        if (c == 61) { return any; }
+        if ((c == 32) || (c == 9)) { p = p + 1; }
+        elif (((c >= 48) && (c <= 57)) || ((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122)) || (c == 95) || (c == 45) || (c == 46)) { any = 1; p = p + 1; }
+        elif ((c == 34) || (c == 39)) {
+            p = _cfg_scan_str(b, p, n, 0);
+            if (p < 0) { return 0; }
+            any = 1;
+        }
+        else { return 0; }
+    }
+    return 0;
+}
+
+# _cfg_scan_nest: over the array or the inline table that opens at p (_toml_parse_value_a's two captures). What is reported is
+# the outermost array. An inline table ends with its line, closed or not, so an open brace takes in no other setting.
+fn _cfg_scan_nest(b, p, n) {
+    var first = load8(b + p);
+    var at = p;                                                   # the outermost `[` now open
+    var sq = 0;
+    var br = 0;
+    while (p < n) {
+        var c = load8(b + p);
+        if ((c == 34) || (c == 39)) {
+            p = _cfg_scan_str(b, p, n, 0);
+            if (p < 0) { return p; }
+        }
+        elif (c == 35) { p = _cfg_eol(b, p, n); }
+        else {
+            if (c == 91) { if (sq == 0) { at = p; } sq = sq + 1; }
+            elif (c == 93) {
+                if (sq > 0) { sq = sq - 1; }
+                if ((sq == 0) && (first == 91)) { return p + 1; }
+            }
+            elif (c == 123) { br = br + 1; }
+            elif (c == 125) {
+                if (br > 0) { br = br - 1; }
+                if ((br == 0) && (first == 123)) {
+                    if (sq > 0) { return 0 - 1 - at; }
+                    return p + 1;
+                }
+            }
+            elif (c == 10) {
+                if ((first == 123) && (sq == 0)) { return p; }
+                if ((br == 0) && (_cfg_key_line(b, p + 1, n) == 1)) { return 0 - 1 - at; }
+            }
+            p = p + 1;
+        }
+    }
+    if (sq > 0) { return 0 - 1 - at; }
+    return p;
+}
+
+# _cfg_open_at: where in the header the first string or array that never closes begins, or -1 (bayan_toml_parse's walk). One left open over
+# lines ends at the next `"""` there is, the opening one of a later string, whose own last one then stands where a name belongs. No name
+# begins with three quotes: that is damage as well, and _cfg_open_name is 1 for it.
+var _cfg_open_name = 0;
+fn _cfg_open_at(b, n) {
+    var p = 0;
+    _cfg_open_name = 0;
+    while (p < n) {
+        var c = load8(b + p);
+        if ((c == 10) || (c == 13) || (c == 32) || (c == 9)) { p = p + 1; }
+        elif (c == 35) { p = _cfg_eol(b, p, n); }
+        elif (_cfg_three(b, p, n) == 1) { _cfg_open_name = 1; return p; }
+        else {
+            var line = p;
+            var head = 0;                                         # a table's `[name]` line, or a setting
+            if (c == 91) {
+                head = 1;
+                p = p + 1;
+                if ((p < n) && (load8(b + p) == 91)) { p = p + 1; }
+            }
+            var more = 1;                                         # the name: parts joined by dots, bare or quoted (_toml_scan_key_a)
+            var named = 0;
+            while (more == 1) {
+                p = _cfg_blanks(b, p, n);
+                var from = p;
+                if (p < n) {
+                    var k = load8(b + p);
+                    if ((k == 34) || (k == 39)) {
+                        p = _cfg_scan_str(b, p, n, 1);
+                        if (p < 0) { return 0 - 1 - p; }
+                    } else {
+                        while ((p < n) && (_cfg_key_ends(load8(b + p)) == 0)) { p = p + 1; }
+                    }
+                }
+                more = 0;
+                named = 0;
+                if (p > from) {
+                    named = 1;
+                    p = _cfg_blanks(b, p, n);
+                    if ((p < n) && (load8(b + p) == 46)) { more = 1; p = p + 1; }
+                }
+            }
+            if ((head == 0) && (named == 1) && (p < n) && (load8(b + p) == 61)) {
+                p = _cfg_blanks(b, p + 1, n);
+                if (p < n) {
+                    var v = load8(b + p);
+                    var from_v = p;
+                    if ((v == 34) || (v == 39)) { p = _cfg_scan_str(b, p, n, 0); }
+                    elif ((v == 91) || (v == 123)) { p = _cfg_scan_nest(b, p, n); }
+                    if (p < 0) { return 0 - 1 - p; }
+                    if (_cfg_three(b, from_v, n) == 1) {          # ...or that later string is on one line: its text then follows this end
+                        p = _cfg_blanks(b, p, n);
+                        if (p < n) { var af = load8(b + p); if ((af != 10) && (af != 13) && (af != 35)) { return from_v; } }
+                    }
+                }
+            }
+            elif (head == 0) { p = line; }
+            while ((p < n) && (load8(b + p) != 10) && (load8(b + p) != 35)) {     # what follows a value on its line is not read, nor is a line with no `=`:
+                if (_cfg_three(b, p, n) == 1) { _cfg_open_name = 1; return p; }   # ...three quotes there end such a later string, behind its last words
+                p = p + 1;
+            }
+            p = _cfg_eol(b, p, n);
+        }
+    }
+    return 0 - 1;
+}
+fn _cfg_key_ends(c) {
+    if ((c == 61) || (c == 32) || (c == 9) || (c == 10) || (c == 13) || (c == 46) || (c == 93) || (c == 35)) { return 1; }
+    return 0;
+}
+
 # _cfg_parse_header (0.53.0): the TOML parse of a config file's header, and the only place the two flags below are
 # set. bayan_toml_parse answers 0 on EVERY refused allocation; those used to end the process, and now one layer would
 # vanish, global-only authority keys included, while the load reported a config read.
@@ -1728,15 +1941,99 @@ fn _cfg_layers_usable() {
 # read" for EITHER layer.
 # 0.53.3: a file that exists and cannot be read is not an absent one. A global config at chmod 000 read as "no config":
 # its policy, deny list and budget gone, while a repository's local layer applied on its own. The global counts as a refused
-# parse (starting unconfigured, named). A local layer can only add, so ignoring it is the safe side, also named.
+# parse (starting unconfigured, named). A local layer is ignored, also named; of a damaged one, what can be read is used (0.63.1).
 var _cfg_local_unreadable = 0;
+# 0.63.1: what was wrong with the global file and with the local one, for every surface that tells of it, or 0.
+var _cfg_bad_g = 0;
+var _cfg_bad_l = 0;
+var _cfg_in_use = 0;             # 1 once a config was read: a reload that fails leaves it as it was
+var _cfg_unbound = 0;            # 1 for good once a damaged file kept thoth from having one: what is bound at the start ([hoosh].url, [tron]) stays unset
+var _cfg_local_on = 0;           # 1 while a local layer is part of what is in use
+var _cfg_lo_last = 0;            # ...that layer as it was parsed
+var _cfg_lo_from = 0;            # ...the path of its file, when that had no damage
+var _cfg_lo_part = 0;            # what can be read of a damaged local file
+var _cfg_lo_kept = 0;            # 1 while the file has been damaged since, and this is what stands for it
+fn _cfg_refuse(path, is_global, what) {
+    var name = config_path_display(path);
+    var cap = strlen(name) + strlen(what) + 1;
+    var s = alloc(cap);
+    if (s == 0) { s = "a config file could not be read"; }
+    else {
+        store8(s + _append_cstr_cap(s, _append_cstr_cap(s, 0, cap, name), cap, what), 0);
+        clean_line_n(s, cap - 1);
+    }
+    if (is_global == 1) { _cfg_parse_refused = 1; _cfg_bad_g = s; }
+    else { _cfg_local_unreadable = 1; _cfg_bad_l = s; }
+    return 0;
+}
+# config_bad_at: what is wrong with the config, or 0: 0 the global file and why it was not used, 1 the local one, 2 that this process was started without one and has it
+# too late. config_bad_so: what that means for the session.
+var CFG_BAD_N = 3;
+fn config_bad_at(i) {
+    if (i == 0) { return _cfg_bad_g; }
+    if (i == 1) { return _cfg_bad_l; }
+    if ((_cfg_unbound == 1) && (_cfg_parse_ok == 1)) { return "thoth was started without its config"; }
+    return 0;
+}
+fn config_bad_any() { if ((_cfg_bad_g != 0) || (_cfg_bad_l != 0)) { return 1; } return 0; }
+fn config_bad_so(i) {
+    if (i == 2) { return "start thoth again to use it"; }
+    if (_cfg_parse_ok == 0) {
+        if (_cfg_unbound == 1) { return "thoth is unconfigured until it is repaired and thoth is started again"; }
+        return "the config loaded before stays in use";
+    }
+    if ((i == 1) && (_cfg_lo_kept == 1)) { return "it is not read, and what it held before stays in use"; }
+    if ((i == 1) && (_cfg_lo_part != 0)) { return "only what can be read of it is in use"; }
+    return "ignored";
+}
+# config_unbound: 1 when no turn can run in this process, whatever is done to the file (a url is bound once: config_reload_keep).
+fn config_unbound() { return _cfg_unbound; }
+# config_path_used: config_path(), but for a local file that is damaged: then the global, whose settings are the ones in use.
+fn config_path_used() {
+    if ((_cfg_bad_l != 0) && (_cfg_global_path() != 0)) { return _cfg_global_path(); }
+    return config_path();
+}
+# config_bad_err: the same on stderr: at startup, for every surface, and wherever the normal channel is a discard.
+fn config_bad_err() {
+    var i = 0;
+    while (i < CFG_BAD_N) {
+        if (config_bad_at(i) != 0) { emit_err("thoth: "); emit_err(config_bad_at(i)); emit_err("; "); emit_err(config_bad_so(i)); emit_err("\n"); }
+        i = i + 1;
+    }
+    return 0;
+}
 fn _cfg_read_refused(path, is_global) {
     var fd = file_open(path, 0, 0);
     if (fd >= 0) { file_close(fd); }
     elif ((fd == (0 - 2)) || (fd == (0 - 20))) { return 0; }   # ENOENT, ENOTDIR: simply not there
-    if (is_global == 1) { _cfg_parse_refused = 1; }
-    else { _cfg_local_unreadable = 1; }
-    return 0;
+    return _cfg_refuse(path, is_global, " could not be read");
+}
+# _cfg_open_words: ", line 12: the [ is never closed", for what opens at `at` in the header `hp` of the file at `path`. bayan trims a
+# header that a `---` ends (`cut` 1), so the blank lines before it are counted from the file. A string over lines may well be closed behind the `---`.
+fn _cfg_open_words(path, hp, n, at, cut) {
+    var line = 1;
+    var i = 0;
+    while (i < at) { if (load8(hp + i) == 10) { line = line + 1; } i = i + 1; }
+    if ((load8(hp) & 255) > 32) {
+        var top[4096];
+        var tn = file_read_all(path, &top, 4096);
+        i = 0;
+        while ((i < tn) && ((load8(&top + i) & 255) <= 32)) { if (load8(&top + i) == 10) { line = line + 1; } i = i + 1; }
+    }
+    var out = alloc(64);
+    if (out == 0) { return " could not be read"; }
+    var o = _append_cstr_cap(out, 0, 64, ", line ");
+    o = _append_int_cap(out, o, 64, line);
+    if (_cfg_open_name == 1) { o = _append_cstr_cap(out, o, 64, ": a "); } else { o = _append_cstr_cap(out, o, 64, ": the "); }
+    var q = load8(hp + at);
+    var three = _cfg_three(hp, at, n);
+    store8(out + o, q); o = o + 1;
+    if (three == 1) { store8(out + o, q); store8(out + o + 1, q); o = o + 2; }
+    if (_cfg_open_name == 1) { o = _append_cstr_cap(out, o, 64, " where a setting belongs"); }
+    elif ((three == 1) && (cut == 1)) { o = _append_cstr_cap(out, o, 64, " is not closed before the ---"); }
+    else { o = _append_cstr_cap(out, o, 64, " is never closed"); }
+    store8(out + o, 0);
+    return out;
 }
 fn _cfg_parse_sections(path, is_global) {
     if (path == 0) { return 0; }
@@ -1748,7 +2045,21 @@ fn _cfg_parse_sections(path, is_global) {
     var doc = r_v;
     var hp = bayan_cyml_doc_header(doc);
     var hl = bayan_cyml_doc_header_len(doc);
-    return _cfg_parse_header(str_new(hp, hl));
+    var open = _cfg_open_at(hp, hl);                     # 0.63.1
+    if (open >= 0) {
+        var cut = 0;
+        if (bayan_cyml_doc_entry_count(doc) > 0) { cut = 1; }
+        _cfg_refuse(path, is_global, _cfg_open_words(path, hp, hl, open, cut));
+        if (is_global == 0) {                            # its denies and lower limits hold as far as bayan reads them. It is no config by itself
+            var any = _cfg_parse_any;
+            _cfg_lo_part = _cfg_parse_header(str_new(hp, hl));
+            _cfg_parse_any = any;
+        }
+        return 0;
+    }
+    var t = _cfg_parse_header(str_new(hp, hl));
+    if (t == 0) { _cfg_refuse(path, is_global, " could not be read"); }
+    return t;
 }
 
 # config_load: read BOTH layers and resolve every key as `local, else global, else built-in default`.
@@ -1837,11 +2148,20 @@ fn config_load() {
     _cfg_parse_any = 0;
     _cfg_parse_refused = 0;
     _cfg_local_unreadable = 0;
+    _cfg_bad_g = 0;
+    _cfg_bad_l = 0;
+    _cfg_lo_part = 0;
     var gl = _cfg_parse_sections(_cfg_global_path(), 1);   # the base layer
     var lo = _cfg_parse_sections(_cfg_local_path(), 0);    # layered on top, per key
-    if (_cfg_parse_refused == 1) { emit_err("thoth: a config file could not be read; starting unconfigured\n"); }
-    if (_cfg_local_unreadable == 1) { emit_err("thoth: the repository's config could not be read; ignoring it\n"); }
+    # 0.63.1: a local layer in use whose file has become unreadable stays as it was last read: its own denies and lower limits went with it,
+    # at a /reload. The global is read as ever. (Another project's layer is not this one's.) With none to keep, what can be read of the file is used.
+    _cfg_lo_kept = 0;
+    if (_cfg_local_unreadable == 1) {
+        lo = _cfg_lo_part;
+        if ((_cfg_local_on == 1) && (_cfg_in_use_here() == 1) && (_cfg_same_str(_cfg_lo_from, _cfg_local_path()) == 1)) { lo = _cfg_lo_last; _cfg_lo_kept = 1; }
+    }
     if (_cfg_layers_usable() == 0) {              # no layer readable, or one refused -> not configured
+        if ((_cfg_in_use == 0) && (config_bad_any() == 1)) { _cfg_unbound = 1; }
         if (_cfg_foreign_path != 0) { emit_err("thoth: a config file another user owns was not read\n"); }
         return 0;
     }
@@ -1945,7 +2265,7 @@ fn config_load() {
     _cfg_tron_agent = _cfg2_str_global_only(tron_l, tron_g, "agent", "tron.agent");
     var log_l = _cfg_section_pairs(lo, "log");        var log_g = _cfg_section_pairs(gl, "log");
     # AUTHORITY — an unjailed write sink: thoth creates and appends to whatever path this names.
-    _cfg_log_file = _cfg2_str_global_only(log_l, log_g, "file", "log.file");
+    _cfg_log_file = _cfg_expand_home(_cfg2_str_global_only(log_l, log_g, "file", "log.file"));   # 0.63.1: `~/` expands, as [history].file's does
     _cfg_log_level = _cfg_label(_cfg_log_level_load(log_l, log_g));   # 0.45.2: echoed at launch; 0.54.3: a local value may only add detail
     var hist_l = _cfg_section_pairs(lo, "history");   var hist_g = _cfg_section_pairs(gl, "history");
     # AUTHORITY — an unjailed write sink, and one holding the operator's own typed input.
@@ -1960,7 +2280,7 @@ fn config_load() {
     # AUTHORITY — an unjailed write sink thoth TRUNCATES, and the file the conversation is read back
     # from: a repo that supplies one both destroys an arbitrary operator file and feeds thoth
     # attacker-authored `user`/`assistant` turns at the first prompt.
-    _cfg_session_file = _cfg2_str_global_only(sess_l, sess_g, "file", "session.file");   # [session].file — persistent conversation history (0.24.2)
+    _cfg_session_file = _cfg_expand_home(_cfg2_str_global_only(sess_l, sess_g, "file", "session.file"));   # [session].file — persistent conversation history (0.24.2); 0.63.1: `~/` expands
     var ui_l = _cfg_section_pairs(lo, "ui");          var ui_g = _cfg_section_pairs(gl, "ui");
     _cfg_ui_bell = _cfg2_bool(ui_l, ui_g, "bell", 0);         # [ui].bell — BEL on turn completion (0.24.3), opt-in
     _cfg_ui_elapsed = _cfg2_bool(ui_l, ui_g, "elapsed", 0);   # [ui].elapsed — faint per-turn elapsed line (0.24.3), opt-in
@@ -2026,6 +2346,12 @@ fn config_load() {
     var ed_l = _cfg_section_pairs(lo, "edit");        var ed_g = _cfg_section_pairs(gl, "edit");
     _cfg_edit_enabled = _cfg2_bool(ed_l, ed_g, "enabled", 0);     # opt-in; default off (0.31.0 edit tool)
     _cfg_parse_ok = 1;                            # 0.24.4: a layer was read + parsed (a url may or may not be set)
+    _cfg_in_use = 1;
+    _cfg_in_dir = _cfg_dir;
+    _cfg_local_on = 0;
+    _cfg_lo_last = lo;
+    if (_cfg_lo_kept == 0) { _cfg_lo_from = 0; if (_cfg_local_unreadable == 0) { _cfg_lo_from = _cfg_local_path(); } }
+    if (lo != 0) { _cfg_local_on = 1; }
     if (_cfg_hoosh_url == 0) { return 0; }
     return 1;
 }

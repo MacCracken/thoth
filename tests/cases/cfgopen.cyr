@@ -1,0 +1,483 @@
+# cfgopen.cyr (0.63.1): a config file with a string or an array that never closes is a file that cannot be read (config.cyr).
+#
+# The scanner (_cfg_open_at) follows bayan's parser, and a false alarm would cost a user the whole config. So bayan is held beside it
+# in every case: what the scanner passes, bayan reads in full, and what it stops at, bayan does not.
+
+fn _co_at(s) { return _cfg_open_at(s, strlen(s)); }
+# _co_pairs: how many settings bayan finds in all, and under how many table heads (thousands).
+fn _co_pairs(b, n) {
+    var t = _cfg_parse_header(str_new(b, n));
+    var c = 0;
+    var i = 0;
+    while (i < vec_len(t)) {
+        c = c + vec_len(bayan_toml_section_pairs(vec_get(t, i)));
+        if (str_len(bayan_toml_section_name(vec_get(t, i))) > 0) { c = c + 1000; }
+        i = i + 1;
+    }
+    return c;
+}
+fn _co_good(s, pairs, what) {
+    assert_eq(_co_at(s), 0 - 1, what);
+    assert_eq(_co_pairs(s, strlen(s)), pairs, "...and bayan finds every setting");
+    return 0;
+}
+# _co_bad: `s` holds one `@`, which stands before what never closes, and is taken out.
+fn _co_bad(s, what) {
+    var n = strlen(s);
+    var b = alloc(n + 1);
+    var at = strchr(s, 64);
+    memcpy(b, s, at);
+    memcpy(b + at, s + at + 1, n - at);
+    assert_eq(_co_at(b), at, what);
+    return b;
+}
+
+fn test_cfg_open_cases() {
+    test_group("what never closes in a config header, by bayan's own rules (config.cyr, 0.63.1)");
+    _co_good("", 0, "an empty header");
+    _co_good("# it's a \"note\" with [ and {\n[a] # don't\nk = 1 # [\"\n", 1001, "a comment opens nothing");
+    _co_good("[a]\nx = \"say \\\"hi\\\"\"\ny = \"back\\\\\"\nz = 'C:\\'\n", 1003, "escapes: a quote, a backslash at the end, and a literal string that has none");
+    _co_good("[a]\nx = \"it's [\"\ny = 'a \"b\" ]'\nz = \"\"\nw = ''\n", 1004, "one kind of quote inside the other, a bracket, empty ones");
+    _co_good("[a]\nx = [\n  \"one\", # it's [\n  'two]',\n\n  3\n]\ny = [[1, 2], [\"]\"]]\nz = []\n", 1003, "arrays: over lines, with comments, nested, empty");
+    _co_good("[a]\nx = \"\"\"\nk = [\n\"\"\"\ny = '''\na = \"b\n'''\nz = \"\"\"q\"\"\"\"\"\n", 1003, "strings over lines, a setting's look inside, quotes before the end");
+    _co_good("[a]\nx = { p = \"}\", q = [1, 2] }\ny = [\n  { p = 1 },\n  {\n q = 2 },\n]\n", 1002, "inline tables, and in an array one that spans lines: `q =` there is its own");
+    _co_good("[a]\nx = [\n  \"p = q\",\n  'r',\n  1, 2\n]\n", 1001, "an array of strings that hold `=`");
+    _co_good("[a]\nx = '''C:\\'''\ny = 1\n", 1002, "a literal string over lines: a backslash before its end is a byte like any other");
+    _co_good("[a]\nx = [\"\"\"q\"\"\"\", \"\"\"r\"\"\"\"\", 2]\ny = 1\n", 1002, "...and one whose last quotes are its own, with more behind it");
+    _co_good("[a]\nx = { p = [1,\n 2] }\ny = 1\n", 1002, "an array over lines in an inline table");
+    _co_good("[a]\r\nx = [\r\n  \"b\"\r\n]\r\ny = \"z\"\r\n", 1002, "CRLF");
+    _co_good("[a.\"b ] c\"]\n\"k = [\" = 1\n'q \"' = 2\nd.\"e f\" = 3\n", 2003, "quoted names that hold the marks");
+    _co_good("[a]\nx = it's\ny = 1\n", 1002, "a bare value with an apostrophe takes in nothing: bayan reads it as it stands");
+    _co_good("[a]\nx = { p = 1\ny = 2\n", 1002, "an open brace ends with its line");
+    _co_bad("[a]\nx = @\"abc\ny = 1\n", "a string with no closing quote");
+    _co_bad("[a]\nx = @'abc\ny = 'b'\n", "...a literal one: the next line's quote does not close it");
+    _co_bad("[a]\nx = @\"abc\\\"\ny = 1\n", "...one whose last quote is escaped");
+    _co_bad("[a]\nx = @\"abc", "...one at the very end");
+    _co_bad("[a]\nx = @\"\"\"abc\n[b]\ny = 1\n", "a string over lines that never ends");
+    _co_bad("[a]\nx = @[\"b\", \"c\"\n[hooks]\npre_tool = \"x\"\n", "an array with no `]`, a table after it");
+    _co_bad("[a]\nx = @[\"b\"\ny = 1\nz = [\"c\"]\n", "...a setting after it, and a later array's `]`: the line `y = 1` is not in an array");
+    _co_bad("[a]\nx = @[\"b\"\n\"y z\" = 1\nz = [\"c\"]]\n", "...the same under a quoted name");
+    _co_bad("[a]\nx = @[[1, 2], [3\n]\n", "...the outer one is named, when an inner one is left open");
+    _co_bad("[a]\nx = [@\"b, c]\ny = 1\n", "a string in an array: the string is named");
+    _co_bad("[a]\nx = { p = @[1, 2 }\n", "an array in an inline table");
+    _co_bad("[a]\nx = { p = @[1,\n2\n", "...over lines");
+    _co_bad("[a]\nx = @\"abc\\\ny = \"b\"\n", "a backslash at the end of a line does not carry the string over it");
+    _co_bad("[a]\n@\"k = 1\nz = 2\n", "a quoted name");
+    _co_bad("[@\"a]\nk = 1\n", "...a table's");
+    _co_bad("k = 1\r\nx = @[\r\n  1\r\n[a]\r\ny = 1\r\n", "CRLF, no table before it");
+    assert_eq(_cfg_open_name, 0, "what never closes is told as that");
+    # a string over lines with no end takes in everything up to the next one's opening quotes, whose own end is then left over
+    var b = _co_bad("[a]\nx = \"\"\"\nmake\n[b]\ny = [\"g\"]\nz = \"\"\"\nexit 1\n  @\"\"\"\n[c]\nk = 1\n", "a string that ends at the next one's beginning: three quotes stand where a name belongs");
+    assert_eq(_co_pairs(b, strlen(b)), 2002, "...and bayan has lost the settings between them");
+    assert_eq(_cfg_open_name, 1, "...which is told in its own words");
+    _co_bad("@'''\nx = 1\n", "...the literal kind too, on the first line");
+    b = _co_bad("[a]\nx = @\"\"\"\nmake\n[b]\ny = [\"g\"]\nz = \"\"\"exit 1\"\"\"\n[c]\nk = 1\n", "...and when that next one is on one line, its text stands behind the end of the first");
+    assert_eq(_co_pairs(b, strlen(b)), 2002, "...with the settings between them lost as well");
+    assert_eq(_cfg_open_name, 0, "...told as never closed");
+    b = _co_bad("[a]\nx = \"\"\"v\n[b]\ny = [\"g\"]\nz = \"\"\"\nmake check\nmake lint@\"\"\"\n[c]\nk = 1\n", "...and when the next one ends behind its last words: three quotes in a line that sets nothing");
+    assert_eq(_co_pairs(b, strlen(b)), 2002, "...with the settings between them lost as well");
+    assert_eq(_cfg_open_name, 1, "...told as three quotes where they do not belong");
+    _co_bad("x = '''v\n[b]\ny = 1\nz = '''\nA=1 make lint@'''\n", "...in a line that looks like a setting");
+    _co_bad("x = '''v\n[b]\ny = 1\nz = '''\n[ -f a ] && make@'''\n", "...like a table's name");
+    _co_bad("x = '''v\n[b]\ny = 1\nz = '''\nlint@'''\n", "...and of one word");
+    _co_good("[a] # \"\"\"\nx = 1 # '''\ny = [1] # \"\"\" \"\"\"\n# \"\"\"\nz = it's \"\"\n", 1003, "three quotes in a comment, and two in a bare value, are none");
+    _co_good("[a]\nx = \"\"\"q\"\"\"\"\"  # c\ny = '''r'''\t\nz = \"\"\"s\"\"\"\r\nw = \"\"\"t\"\"\"", 1004, "behind the end of one that is closed: its own quotes, blanks, a comment, CRLF, the end of the file");
+    return 0;
+}
+
+# test_cfg_open_files: the files this repository has: the example, whole and with every sample line taken out of its comment, and the fixtures.
+fn _co_file(path, what) {
+    var cap = 262144;
+    var b = alloc(cap);
+    var n = file_read_all(path, b, cap);
+    assert((n > 0) && (n < cap), "premise: the file is read whole");
+    assert_eq(_cfg_open_at(b, n), 0 - 1, what);
+    return b;
+}
+fn test_cfg_open_files() {
+    test_group("a good config file raises no alarm (config.cyr, 0.63.1)");
+    var b = _co_file(".thoth/config.cyml.example", "the example config");
+    _co_file("tests/fixtures/home/.thoth/config.cyml", "the fixture config");
+    _co_file("cyrius.cyml", "this project's manifest");
+    # `# name = value` and `# [table]` lines, as a reader takes them out of their comments one by one
+    var at = 0;
+    var tried = 0;
+    var wrong = 0;
+    while (load8(b + at) != 0) {
+        var e = _cfg_eol(b, at, strlen(b));
+        if ((load8(b + at) == 35) && (load8(b + at + 1) == 32) && ((load8(b + at + 2) == 91) || (_cfg_key_line(b, at + 2, e) == 1))) {
+            tried = tried + 1;
+            if (_cfg_open_at(b + at + 2, e - at - 2) >= 0) { wrong = wrong + 1; }
+        }
+        at = e;
+        if (load8(b + at) == 10) { at = at + 1; }
+    }
+    assert(tried > 60, "premise: the example's samples were found");
+    assert_eq(wrong, 0, "each of its samples");
+    return 0;
+}
+
+# test_cfg_open_generated: headers made of every construct, two thousand of them. Whole: no alarm, and bayan finds what was written.
+# Then the last mark of one value is taken out: what opened it is named.
+var _co_seed = 7;
+fn _co_rnd(n) {
+    _co_seed = (_co_seed * 1103515245 + 12345) % 2147483648;
+    return (_co_seed / 65536) % n;
+}
+var _co_b = 0;
+var _co_n = 0;
+var _co_open = 0;                     # of the value just written: where it opens, and its last mark
+var _co_close = 0;
+fn _co_put(s) { var l = strlen(s); memcpy(_co_b + _co_n, s, l); _co_n = _co_n + l; return 0; }
+fn _co_elem() {
+    var k = _co_rnd(6);
+    if (k == 0) { return _co_put("\"a ] \\\" #\""); }
+    if (k == 1) { return _co_put("'b [ = \"'"); }
+    if (k == 2) { return _co_put("12"); }
+    if (k == 3) { return _co_put("[1, \"]\"]"); }
+    if (k == 4) { return _co_put("{ p = \"q\", r = 's' }"); }
+    return _co_put("true");
+}
+fn _co_value() {
+    _co_close = 0;
+    _co_open = _co_n;
+    var k = _co_rnd(8);
+    if (k == 0) { _co_put("4096"); return 0; }
+    if (k == 1) { _co_put("{ a = 1, b = \"]\", c = [1, 2] }"); return 0; }
+    if (k == 2) { _co_put("\"\"\"over\nline = [\ntwo\"\"\""); return 0; }
+    if (k == 3) { _co_put("\"plain [ text\""); }
+    elif (k == 4) { _co_put("\"esc \\\\\\\" \\\\\""); }
+    elif (k == 5) { _co_put("'lit \\'"); }
+    else {
+        var lines = _co_rnd(2);
+        var n = _co_rnd(4);
+        _co_put("[");
+        while (n > 0) {
+            if (lines == 1) { _co_put("\n   "); }
+            _co_elem();
+            _co_put(", ");
+            if ((lines == 1) && (_co_rnd(3) == 0)) { _co_put("# it's \"one\" ]"); }
+            n = n - 1;
+        }
+        if (lines == 1) { _co_put("\n"); }
+        _co_put("]");
+    }
+    _co_close = _co_n - 1;
+    return 0;
+}
+fn test_cfg_open_generated() {
+    test_group("two thousand made headers, whole and damaged (config.cyr, 0.63.1)");
+    _co_b = alloc(8192);
+    var d = alloc(8192);
+    var alarms = 0;
+    var lost = 0;
+    var cut = 0;
+    var missed = 0;
+    var i = 0;
+    while (i < 2000) {
+        _co_n = 0;
+        var made = 0;
+        var from = 0;                                             # the value to damage
+        var to = 0;
+        var k = 2 + _co_rnd(7);
+        while (k > 0) {
+            if (_co_rnd(4) == 0) { _co_put("# it's [ \"\n"); }
+            if (_co_rnd(4) == 0) { _co_put("\n[t."); _co_put("\"a ]\"]\n"); made = made + 1000; }
+            if (_co_rnd(5) == 0) { _co_put("'k ='"); } else { _co_put("  key"); }
+            if (_co_rnd(2) == 0) { _co_put(" = "); } else { _co_put("="); }
+            _co_value();
+            made = made + 1;
+            if ((_co_close != 0) && ((from == 0) || (_co_rnd(2) == 0))) { from = _co_open; to = _co_close; }
+            if (_co_rnd(3) == 0) { _co_put("   # and ] so }"); }
+            _co_put("\n");
+            k = k - 1;
+        }
+        if (_cfg_open_at(_co_b, _co_n) >= 0) { alarms = alarms + 1; }
+        if (_co_pairs(_co_b, _co_n) != made) { lost = lost + 1; }
+        if (from != 0) {
+            memcpy(d, _co_b, to);
+            memcpy(d + to, _co_b + to + 1, _co_n - to - 1);
+            cut = cut + 1;
+            if (_cfg_open_at(d, _co_n - 1) != from) { missed = missed + 1; }
+        }
+        i = i + 1;
+    }
+    assert_eq(alarms, 0, "no whole header is called damaged");
+    assert_eq(lost, 0, "...and bayan finds every setting written into each");
+    assert(cut > 1500, "premise: most hold a string or an array to damage");
+    assert_eq(missed, 0, "each damaged one is, at the mark that opened it");
+    return 0;
+}
+
+# --- the two layers -------------------------------------------------------------------------------------------------------------
+
+var _co_g = "/tmp/thoth_t_cfgopen_g.cyml";
+var _co_l = "/tmp/thoth_t_cfgopen_l.cyml";
+var _co_l2 = "/tmp/thoth_t_cfgopen_l2.cyml";
+fn _co_write(p, s) { return file_write_all(p, s, strlen(s)); }
+var _co_ok_g = "[hoosh]\nurl = \"http://127.0.0.1:9\"\n[shell]\nenabled = true\ndeny = [\"*rm*\"]\n[hooks]\npre_tool = \"exit 1\"\n[budget]\nmax_tokens = 1000\n---\nnotes\n";
+var _co_more_g = "[hoosh]\nurl = \"http://127.0.0.1:9\"\n[shell]\nenabled = true\ndeny = [\"*rm*\", \"*g2*\"]\n";
+var _co_bad_g = "\n\n[hoosh]\nurl = \"http://127.0.0.1:9\"\n[shell]\nenabled = true\ndeny = [\"*rm*\"\n[hooks]\npre_tool = \"exit 1\"\n[budget]\nmax_tokens = 1000\n---\nnotes\n";
+# _co_greet: 1 when a row of the greeting holds `needle` in one span.
+fn _co_greet(needle) {
+    greet_build(1);
+    var r = 0;
+    while (r < greet_rows()) {
+        var s = 0;
+        while (s < greet_row_spans(r)) { if (_ui_contains(greet_span_text(r, s), needle) == 1) { return 1; } s = s + 1; }
+        r = r + 1;
+    }
+    return 0;
+}
+fn test_config_damaged() {
+    test_group("a damaged config is not half a config (config.cyr, 0.63.1)");
+    var s_hu = _cfg_hoosh_url; var s_hm = _cfg_hoosh_model; var s_se = _cfg_shell_enabled; var s_po = _cfg_parse_ok; var s_pa = _cfg_parse_any; var s_pr = _cfg_parse_refused;
+    var s_iu = _cfg_in_use; var s_lon = _cfg_local_on; var s_lla = _cfg_lo_last; var s_low = _cfg_lo_from; var s_ub = _cfg_unbound; var s_mode = out_mode(); var s_sf = _cfg_session_file; var s_lf = _cfg_log_file;
+    _cfg_gpath_c = _co_g; _cfg_gpath_done = 1;
+    _cfg_lpath_c = 0; _cfg_lpath_done = 1; _cfg_lsource = 0;
+    # a start with a damaged global
+    _cfg_in_use = 0; _cfg_local_on = 0; _cfg_unbound = 0;
+    _cfg_hoosh_url = 0; _cfg_shell_enabled = 0; _cfg_hook_pre_tool = 0; _cfg_budget_tokens = 0; _shell_deny_n = 0;
+    _co_write(_co_g, _co_bad_g);
+    assert_eq(config_load(), 0, "an array never closed in the global config: not configured");
+    assert_eq(config_parse_ok(), 0, "...no layer counts as read");
+    assert_eq(_cfg_hoosh_url, 0, "...the lines before the damage apply no more than those after it");
+    assert_eq(config_shell_enabled(), 0, "...the shell, turned on above the deny list that was lost, is not on");
+    assert(streq(config_bad_at(0), "/tmp/thoth_t_cfgopen_g.cyml, line 7: the [ is never closed") == 1, "the file, the line as an editor counts it, and what is open");
+    assert(streq(config_bad_so(0), "thoth is unconfigured until it is repaired and thoth is started again") == 1, "...and what follows from it");
+    assert_eq(_co_greet("line 7: the [ is never closed"), 1, "the greeting says it");
+    assert_eq(_co_greet("no config"), 0, "...and not that there is no config");
+    out_mode_set(OUT_RING); feed_init();
+    cmd_state(); feed_flush_pending();
+    assert_eq(_mid_feed_plain_count("line 7: the [ is never closed — thoth is unconfigured until it is repaired and thoth is started again"), 1, "/state says it");
+    # repaired: the file is read, and what is bound at the start stays unset, so no turn can run before thoth is started again
+    _co_write(_co_g, _co_ok_g);
+    config_reload_hold();
+    assert_eq(config_load(), 1, "the repaired file is read");
+    config_reload_keep();
+    assert_eq(config_bad_any(), 0, "...there is no fault in it");
+    assert(config_hook_pre_tool() != 0, "...its hook is on");
+    assert_eq(config_shell_deny_count(), 1, "...and its deny list");
+    assert_eq(config_hoosh_configured(), 0, "...its url is not in use");
+    var late = "thoth was started without its config — start thoth again to use it";
+    feed_init(); _task_dispatch("x"); feed_flush_pending();
+    assert_eq(_mid_feed_plain_count(late), 1, "a turn says it was repaired too late for this process");
+    assert_eq(_mid_feed_plain_count("set [hoosh].url"), 0, "...and not to set what is set");
+    session_history_append("user", "q", 1);
+    feed_init(); cmd_regenerate(); cmd_edit("/edit x"); feed_flush_pending();
+    session_history_pop_last();
+    assert_eq(_mid_feed_plain_count(late), 2, "...so do /retry and /edit");
+    assert_eq(_mid_feed_plain_count("set [hoosh].url"), 0, "...in the same way");
+    feed_init(); cmd_state(); feed_flush_pending();
+    assert_eq(_mid_feed_plain_count(late), 1, "...so does /state");
+    assert_eq(_mid_feed_plain_count("set [hoosh].url"), 0, "...nowhere else either");
+    assert_eq(_co_greet("thoth was started without its config"), 1, "...and the greeting");
+    assert_eq(_co_greet("no [hoosh].url in"), 0, "...which does not say the url is missing");
+    _co_write(_co_g, _co_bad_g);
+    config_load();
+    assert(streq(config_bad_so(0), "thoth is unconfigured until it is repaired and thoth is started again") == 1, "damaged once more: as at the start");
+    assert_eq(config_bad_at(2), 0, "...and no longer called repaired");
+    # damaged under a session that had its config at the start
+    _cfg_unbound = 0;
+    config_load();
+    assert_eq(config_unbound(), 0, "damaged under a running session: thoth has its config");
+    assert(streq(config_bad_so(0), "the config loaded before stays in use") == 1, "...what was loaded stays, and that is said");
+    assert((config_hook_pre_tool() != 0) && (config_shell_deny_count() == 1) && (config_budget_tokens() == 1000), "...the hook, the deny list and the budget stay");
+    # a local layer
+    _co_write(_co_g, _co_ok_g);
+    _cfg_lpath_c = _co_l; _cfg_lsource = 1;
+    _cfg_local_on = 0;
+    _co_write(_co_l, "[ui]\nbell = true\n[alias]\nx = \"y\n");
+    config_load();
+    assert_eq(config_parse_ok(), 1, "a damaged local file costs the global nothing");
+    assert_eq(config_ui_bell(), 1, "...what can be read of it applies");
+    assert_eq(_ui_contains(config_bad_at(1), "line 4: the \" is never closed"), 1, "...it is named");
+    assert(streq(config_bad_so(1), "only what can be read of it is in use") == 1, "...and that is said");
+    assert_eq(_co_greet("local wins per key"), 0, "the greeting does not say a layer that was not read wins");
+    assert(streq(config_path_used(), _co_g) == 1, "...and names the file in use");
+    # a project stricter than its user: a typo must not loosen it, wherever in the file it stands
+    _co_write(_co_l, "[shell]\nenabled = false\ndeny = [\"*curl*\"]\n[budget]\nmax_tokens = 20\n[ui]\nbell = \"true\n");
+    config_load();
+    assert((config_shell_enabled() == 0) && (_lay_deny_has("*curl*") == 1) && (_lay_deny_has("*rm*") == 1) && (config_budget_tokens() == 20), "a stricter project, its guards above the damage: they hold, beside the user's own");
+    _cfg_local_on = 0;
+    _co_write(_co_l, "[ui]\nbell = \"true\n[shell]\nenabled = false\ndeny = [\"*curl*\"]\n[budget]\nmax_tokens = 20\n");
+    config_load();
+    assert((config_shell_enabled() == 0) && (_lay_deny_has("*curl*") == 1) && (config_budget_tokens() == 20), "...below it");
+    _co_write(_co_l, "[shell]\ndeny = [\"*curl*\", \"*wget*\"]\n[ui]\nbell = \"true\n");
+    config_load();
+    assert_eq(_lay_deny_has("*wget*"), 1, "...edited and still damaged: it is read again, and not kept as it was");
+    _co_write(_co_l, "[shell]\nenabled = true\n");
+    config_load();
+    _co_write(_co_l2, "[shell]\nenabled = false\n[ui]\nbell = \"true\n");
+    _cfg_lpath_c = _co_l2;
+    config_load();
+    assert_eq(config_shell_enabled(), 0, "another file is the project's now, and damaged: what the first one held is not kept for it");
+    assert(streq(config_bad_so(1), "only what can be read of it is in use") == 1, "...nor said to be");
+    _cfg_lpath_c = _co_l;
+    _co_write(_co_l, "[shell]\nenabled = true\n[budget]\nmax_tokens = 9000\n[ui]\nbell = \"true\n");
+    config_load();
+    assert_eq(config_budget_tokens(), 1000, "...and no damaged project loosens what its user set");
+    _cfg_gpath_c = 0; _cfg_in_use = 0;
+    config_load();
+    assert_eq(config_parse_ok(), 0, "with no global config, what can be read of a damaged file is no config");
+    assert_eq(config_unbound(), 1, "...and thoth has to be started again");
+    _cfg_gpath_c = _co_g; _cfg_unbound = 0; _cfg_local_on = 0;
+    config_load();
+    # one that was in use
+    _co_write(_co_l, "[shell]\ndeny = [\"*curl*\"]\n");
+    config_load();
+    assert_eq(config_shell_deny_count(), 2, "premise: the local layer adds its deny");
+    _co_write(_co_l, "[shell]\ndeny = [\"*curl*\"\n");
+    config_load();
+    assert_eq(config_shell_deny_count(), 2, "a local layer damaged while in use: its deny stays");
+    assert(streq(config_bad_so(1), "it is not read, and what it held before stays in use") == 1, "...and that is said");
+    _co_write(_co_g, _co_more_g);
+    config_load(); config_load();
+    assert((config_shell_deny_count() == 3) && (_lay_deny_has("*g2*") == 1) && (_lay_deny_has("*curl*") == 1), "...and what the user adds to the global meanwhile applies beside it");
+    _co_write(_co_g, _co_bad_g);
+    config_load();
+    assert_eq(config_shell_deny_count(), 3, "both damaged: all of it stays");
+    assert(streq(config_bad_so(1), "the config loaded before stays in use") == 1, "...and that is said");
+    # ...but not in another project
+    _co_write(_co_g, _co_ok_g);
+    _co_write(_co_l, "[shell]\ndeny = [\"*b*\"\n");
+    config_root_moved("/b");
+    config_load();
+    assert_eq(config_parse_ok(), 1, "the project thoth moved to has a damaged file too");
+    assert((_lay_deny_has("*b*") == 1) && (_lay_deny_has("*curl*") == 0), "...its own deny holds, and nothing of the one before");
+    assert(streq(config_bad_so(1), "only what can be read of it is in use") == 1, "...nor is it said to");
+    _co_write(_co_l, "[shell]\ndeny = [\"*a*\"\n");
+    config_root_moved("/a");
+    config_load();
+    assert((_lay_deny_has("*a*") == 1) && (_lay_deny_has("*b*") == 0) && (_lay_deny_has("*curl*") == 0), "...nor has the first when thoth comes back to it: that layer is not in use any more");
+    _cfg_lpath_c = "/tmp"; config_root_moved("/d");
+    config_load();
+    assert((config_shell_deny_count() == 1) && (_lay_deny_has("*a*") == 0), "a project whose file cannot be read at all has nothing of the one before either");
+    assert(streq(config_bad_so(1), "ignored") == 1, "...and that is said");
+    _cfg_lpath_c = _co_l; config_root_moved("/a");
+    # whose config is in use after a move that could read none
+    _co_write(_co_l, "[shell]\ndeny = [\"*curl*\"]\n");
+    config_load();
+    assert_eq(config_left_over(), 0, "a config read where thoth stands is its own");
+    _co_write(_co_g, _co_bad_g);
+    config_root_moved("/b"); config_load();
+    assert_eq(config_left_over(), 1, "a damaged global after a move: what is in use is another project's, and that is known");
+    config_root_moved("/a"); config_load();
+    assert_eq(config_left_over(), 0, "back where it was read, it is not");
+    _co_write(_co_g, _co_ok_g); _co_write(_co_l, "[shell]\ndeny = [\"*curl*\"\n");
+    config_load();
+    assert_eq(_lay_deny_has("*curl*"), 1, "...and stands for that project's file, damaged meanwhile");
+    config_root_moved("/b"); _cfg_lpath_c = 0; config_load();
+    assert_eq(config_left_over(), 0, "a global that is read leaves nothing over");
+    _cfg_lpath_c = _co_l;
+    _co_write(_co_g, _co_bad_g); _co_write(_co_l, "[shell]\ndeny = [\"*curl*\"]\n");
+    config_root_moved("/c"); config_load();
+    assert_eq(config_left_over(), 1, "no project's layer in use, but this one's own file is not read: its guards would be missing");
+    _cfg_lpath_c = 0; _cfg_lsource = 0;
+    assert_eq(config_left_over(), 0, "...and with no file of its own there is nothing to miss");
+    _cfg_dir = 0; _cfg_in_dir = 0;
+    # words from outside are drawn as one clean line
+    _co_write(_co_g, "[verify]\ncommand = \"\"\"\necho a\n---\necho b\n\"\"\"\n");
+    config_load();
+    assert_eq(_ui_contains(config_bad_at(0), "line 2: the \"\"\" is not closed before the ---"), 1, "a string with a line --- in it: the header ends there, and that is said");
+    _co_write(_co_g, "\n[verify]\ncommand = '''\nmake\n[shell]\nenabled = true\n[hooks]\npre_tool = '''\nexit 1\n'''\n---\n");
+    config_load();
+    assert_eq(_ui_contains(config_bad_at(0), "line 10: a ''' where a setting belongs"), 1, "...and three quotes left over");
+    var ec = alloc(32);
+    memcpy(ec, "a_[2J_b", 8);
+    store8(ec + 1, 27); store8(ec + 5, 10);
+    _cfg_refuse(ec, 1, " could not be read");
+    assert(streq(config_bad_at(0), "a?[2J?b could not be read") == 1, "a path with an escape or a line break in it is drawn clean");
+    # `~/` in the two paths that kept it as written (finding A2)
+    var home = getenv("HOME");
+    if (home != 0) {
+        _cfg_lpath_c = 0; _cfg_lsource = 0;
+        _co_write(_co_g, "[session]\nfile = \"~/s\"\n[log]\nfile = \"~/l\"\n");
+        config_load();
+        assert((cstr_starts_with(config_session_file(), home) == 1) && (_ui_contains(config_session_file(), "~") == 0), "[session].file: ~/ is the home directory");
+        assert((cstr_starts_with(config_log_file(), home) == 1) && (_ui_contains(config_log_file(), "~") == 0), "[log].file likewise");
+        _co_write(_co_g, "[session]\nfile = \".s\"\n[log]\nfile = \"d/l\"\n");
+        config_load();
+        assert((streq(config_session_file(), ".s") == 1) && (streq(config_log_file(), "d/l") == 1), "a relative path stays as written");
+    }
+    xunlink(_co_g); xunlink(_co_l); xunlink(_co_l2);
+    # /reload finds its files itself: both layers, under a home and a walk root of the test's own
+    var rd = "build/.thoth_t_cfgopen"; var rt = "build/.thoth_t_cfgopen/.thoth"; var rf = "build/.thoth_t_cfgopen/.thoth/config.cyml";
+    xmkdir(rd, 0x1c0); xmkdir(rt, 0x1c0);
+    var s_wd = _cfg_walk_dir;
+    _cfg_walk_dir = rt;
+    var s_eb = _env_blk; var s_en = _env_len;
+    var hd = "/tmp/thoth_t_cfgopen_h"; var hg = "/tmp/thoth_t_cfgopen_h/.thoth/config.cyml";
+    xmkdir(hd, 0x1c0); xmkdir("/tmp/thoth_t_cfgopen_h/.thoth", 0x1c0);
+    _env_blk = "HOME=/tmp/thoth_t_cfgopen_h"; _env_len = strlen("HOME=/tmp/thoth_t_cfgopen_h") + 1;
+    _co_write(rf, "[shell]\ndeny = [\"*zq-co*\"]\n");
+    feed_init(); cmd_reload(); feed_flush_pending();
+    assert((_mid_feed_plain_count("reloaded build/.thoth_t_cfgopen") == 1) && (_lay_deny_has("*zq-co*") == 1), "premise: /reload reads the fixture");
+    _co_write(rf, "[shell]\ndeny = [\"*zq-co*\"\n[ui]\nbell = true\n");
+    feed_init(); cmd_reload(); feed_flush_pending();
+    assert_eq(_mid_feed_plain_count("reload failed"), 1, "/reload of a file damaged meanwhile fails");
+    assert_eq(_mid_feed_plain_count("line 2: the [ is never closed — the config loaded before stays in use"), 1, "...says where, and what stays");
+    assert_eq(_lay_deny_has("*zq-co*"), 1, "...and it stays");
+    _co_write(rf, "[ui]\nbell = true\n");
+    feed_init(); cmd_reload(); feed_flush_pending();
+    assert_eq(_mid_feed_plain_count("never closed"), 0, "repaired: /reload says nothing of it");
+    assert_eq(_lay_deny_has("*zq-co*"), 0, "...and reads the new one");
+    if (_cfg_same_str(getenv("HOME"), hd) == 1) {                      # not where the environment is no block of the process's own
+        _co_write(hg, _co_ok_g);
+        _co_write(rf, "[shell]\ndeny = [\"*zq-co*\"]\n");
+        feed_init(); cmd_reload(); cmd_state(); feed_flush_pending();
+        assert_eq(_mid_feed_plain_count("(local — overrides the global per key)"), 1, "premise: /state names a layer that is in use");
+        _co_write(rf, "[shell]\ndeny = [\"*zq-co*\"\n"); _co_write(hg, _co_more_g);
+        feed_init(); cmd_reload(); feed_flush_pending();
+        assert_eq(_mid_feed_plain_count("reloaded /tmp/thoth_t_cfgopen_h/.thoth/config.cyml"), 1, "/reload with a damaged local file reads the global, and names that one");
+        assert_eq(_mid_feed_plain_count("line 2: the [ is never closed — it is not read, and what it held before stays in use"), 1, "...and says what became of the other");
+        assert((_lay_deny_has("*g2*") == 1) && (_lay_deny_has("*zq-co*") == 1), "...the deny lists of both apply");
+        feed_init(); cmd_state(); feed_flush_pending();
+        assert_eq(_mid_feed_plain_count("overrides the global per key"), 0, "/state does not say the damaged file overrides anything");
+        _co_write(rf, "[shell]\ndeny = [\"*zq-co*\"]\n"); _co_write(hg, _co_bad_g);
+        feed_init(); cmd_reload(); feed_init(); cmd_state(); feed_flush_pending();
+        assert_eq(_mid_feed_plain_count("config.cyml (local)"), 1, "...nor a good one that a damaged global keeps from being read");
+        # a url put in the file after the start: /reload keeps the one in use, none, and says what that means
+        _cfg_unbound = 0; _cfg_hoosh_url = 0;
+        _co_write(hg, "[ui]\nbell = true\n"); xunlink(rf);
+        feed_init(); cmd_reload(); feed_flush_pending();
+        assert_eq(_mid_feed_plain_count("note: no model turns: [hoosh].url is not set. Set it in ~/.thoth/config.cyml and start thoth again"), 1, "/reload with no url in the config says there will be no turn");
+        _co_write(hg, "[hoosh]\nurl = \"http://127.0.0.1:9\"\n[shell]\ndeny = [\"*g1*\"]\n");
+        feed_init(); cmd_reload(); feed_flush_pending();
+        assert_eq(_mid_feed_plain_count("note: no model turns: thoth started without a [hoosh].url, and the config has one now."), 1, "...and with one that is there now, that it takes a new start");
+        assert_eq(config_hoosh_configured(), 0, "...because it is not taken");
+        _co_write(rf, "[shell]\ndeny = [\"*zq-co*\"]\n"); _co_write(hg, _co_ok_g);
+        cmd_reload(); _co_write(hg, _co_bad_g);
+        # an editor's session moves with the normal output off: its log has it
+        var efd = file_open("/tmp/thoth_t_cfgopen_e", O_WRONLY | O_CREAT | O_TRUNC, 0x180);
+        out_mode_set(OUT_NULL);
+        sys_dup2(2, 77); sys_dup2(efd, 2);
+        cmd_reload();
+        sys_dup2(77, 2); file_close(efd); file_close(77);
+        out_mode_set(OUT_RING);
+        var eb = alloc(4096);
+        var en = file_read_all("/tmp/thoth_t_cfgopen_e", eb, 4095);
+        if (en < 0) { en = 0; }
+        store8(eb + en, 0);
+        assert(streq(eb, "thoth: ~/.thoth/config.cyml, line 7: the [ is never closed; the config loaded before stays in use\n") == 1, "with no normal output, /reload says it on stderr, once");
+        xunlink("/tmp/thoth_t_cfgopen_e");
+        # a directory with no config at all
+        _co_write(hg, _co_ok_g);
+        cmd_reload();
+        xunlink(hg); xunlink(rf);
+        config_root_moved("/b"); cmd_reload();
+        assert_eq(config_left_over(), 1, "no config anywhere after a move: the layer in use is still another project's");
+        _cfg_dir = 0; _cfg_in_dir = 0;
+    }
+    _env_blk = s_eb; _env_len = s_en;
+    xunlink(hg); xrmdir("/tmp/thoth_t_cfgopen_h/.thoth"); xrmdir(hd);
+    _cfg_walk_dir = s_wd;
+    xunlink(rf); xrmdir(rt); xrmdir(rd);
+    config_path_recheck();
+    config_load();
+    if (_cfg_parse_any == 0) { _cfg_hoosh_url = s_hu; _cfg_hoosh_model = s_hm; _cfg_shell_enabled = s_se; _cfg_hook_pre_tool = 0; _cfg_budget_tokens = 0; _shell_deny_n = 0; }   # no real layer (CI)
+    _cfg_parse_ok = s_po; _cfg_parse_any = s_pa; _cfg_parse_refused = s_pr; _cfg_in_use = s_iu; _cfg_local_on = s_lon; _cfg_session_file = s_sf; _cfg_log_file = s_lf;
+    _cfg_unbound = s_ub; _cfg_lo_last = s_lla; _cfg_lo_from = s_low; _cfg_lo_kept = 0; _cfg_dir = 0; _cfg_in_dir = 0; _cfg_bad_g = 0; _cfg_bad_l = 0;
+    out_mode_set(s_mode); feed_init();
+    return 0;
+}

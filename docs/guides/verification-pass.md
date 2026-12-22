@@ -61,7 +61,7 @@ Use a real model id from `GET /v1/models/catalog`, and run outside any checkout 
 | W-10 | A project holding `printf 'caf\xe9 \xff\xfe end\n' > bad.txt`, and a task that reads it | A reply, not a 400. The request carried U+FFFD |
 | T-3 | `/remember` a fact, then ask for it in a new session | Recall arrives redacted and guarded, and only from a global `[daimon].url` |
 | T-3, the pin | Re-register `mneme_search` with a changed description (`POST /v1/mcp/tools`), then a new session's first turn | `--logs` shows the withhold and no `authz tool=mneme_search`, and the model does not know the fact |
-| The spine moved | `/models`, `/tools`, a streaming turn with usage, a stop | Each still works against hoosh 2.10.0 and daimon 2.5.3 |
+| The spine moved | `/models`, `/tools`, a streaming turn with usage, a stop | Each still works against the newest hoosh and daimon |
 
 Run `thoth --logs FILE` throughout, so a failure has its record.
 
@@ -273,8 +273,8 @@ Run it when anything is added to what the model is sent, or hoosh moves. V-11's 
 
 ## V-13 — A running turn within reach
 
-Whether what is typed during a turn reaches the model, whether every surface can stop one, and whether a background job is read, stopped and ended with the session. No key and no cost: the real TUI and line REPL in a pty, against
-`scripts/live/stubhoosh.py`.
+Whether what is typed during a turn reaches the model, whether every surface can stop one, whether a reply that broke off or was refused says so in the TUI and to a script, whether a provider that wants the
+model's thinking back gets it, and whether a background job is read, stopped and ended with the session. No key and no cost: the real TUI and line REPL in a pty, against `scripts/live/stubhoosh.py`.
 
 ```bash
 python3 -I scripts/live/turn-drive.py
@@ -313,7 +313,7 @@ home: an `edit` round draws its hunk in the question's card; a `create_file` of 
 
 Whether the window works on AGNOS's desktop, and whether it stands up to a compositor that does not behave. Two drives, one window.
 
-On Linux a script plays the compositor. It sends what a real one seldom does: a lost release, a size no buffer can hold, records for another surface, a socket that closes in the middle of a turn. Nine checks run at once, in about 20 seconds:
+On Linux a script plays the compositor. It sends what a real one seldom does: a lost release, a size no buffer can hold, records for another surface, a socket that closes in the middle of a turn. It also reads once a frame, as the real one does, while an edge is dragged, sends the window the three signals that close it, and stops reading. Seventeen checks, as many at once as there are cores, in about 40 seconds:
 
 ```bash
 python3 -I scripts/live/setu-drive.py

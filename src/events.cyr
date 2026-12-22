@@ -215,9 +215,9 @@ fn events_tool_result(turn, name, ok, bytes) {
 
 # ev_fail_text: the rc -> cause mapping, as a bare cstr, shared by the event channel and the human stderr
 # diagnostic (`_oneshot_report_error`) so the two cannot drift into saying different things about one
-# failure. `seam_absent` is passed in rather than probed here to keep this file free of a seam dependency.
+# failure. `seam_absent` is passed in rather than probed here; why it is absent is seams.cyr's to say (0.63.1).
 fn ev_fail_text(rc, seam_absent) {
-    if (seam_absent == 1) { return "no model backend wired ([hoosh].url unset)"; }
+    if (seam_absent == 1) { return hoosh_absent_text(); }
     if (rc < 0) { return "hoosh gateway unreachable (transport error)"; }
     if (rc > 0) { return "hoosh returned an HTTP error"; }
     return "no completion returned";
@@ -239,10 +239,21 @@ var _ev_reply_cut = 0;           # 0.53.2: 1 when thoth kept only part of the re
 fn events_reply_cut_set(cut) { _ev_reply_cut = cut; return 0; }
 
 # ev_error_text (0.54.4): the message of an `error` event. ev_fail_text_f, unless thoth itself knows better: a stream it ended on the
-# stall clock read as an unreachable gateway, and a stop it made read as "no completion returned".
+# stall clock read as an unreachable gateway, and a stop it made read as "no completion returned". 0.63.1: the whole sentence, status and
+# provider's reason in it, because an editor has this line and nothing else; one-shot prints the same one.
 fn ev_error_text(rc, seam_absent, fword) {
-    if ((rc < 0) && (net_stalled() == 1)) { return net_stall_text(); }
-    if ((rc == 0) && (seam_absent == 0) && (agent_stop_why() != 0)) { return agent_stop_why(); }
+    if (seam_absent == 1) { return ev_fail_text(rc, seam_absent); }
+    if (rc < 0) {
+        if (hoosh_resp_bad() == 1) { return hoosh_resp_bad_text(); }
+        if (net_stalled() == 1) { return net_stall_text(); }
+        if (hoosh_stream_was_cut() == 1) { return hoosh_cut_text(); }
+    }
+    if (rc == 0) {
+        if (agent_stop_why() != 0) { return agent_stop_why(); }
+        if (agent_err_seen() == 1) { return hoosh_refused_text(); }
+        if (hoosh_thought_only() == 1) { return hoosh_thought_text(); }
+    }
+    if (rc > 0) { return hoosh_err_text("hoosh returned an error", rc); }
     return ev_fail_text_f(rc, seam_absent, fword);
 }
 # events_error: the failure twin of `events_response`. `http` is present ONLY for a real status code
@@ -258,7 +269,8 @@ fn events_error(turn, rc, seam_absent, up_code, up_msg) {
     var off = _ev_begin("error", turn);
     off = _ev_str_field(off, "message", ev_error_text(rc, seam_absent, _ev_finish), 1024);
     if ((rc == 0) && (seam_absent == 0) && (agent_stop_word() != 0)) { off = _ev_str_field(off, "stopped", agent_stop_word(), 32); }
-    if ((rc == 0) && (_ev_finish != 0)) { off = _ev_str_field(off, "finish_reason", _ev_finish, 32); }
+    # 0.63.1: the provider's word. "error" is hoosh's, for a reply that never had one, and the message says that already.
+    if ((_ev_finish != 0) && (rc <= 0)) { if (streq(_ev_finish, "error") == 0) { off = _ev_str_field(off, "finish_reason", _ev_finish, 32); } }
     if (rc > 0) { off = _ev_int_field(off, "http", rc); }
     if (up_code > 0) { off = _ev_int_field(off, "upstream_http", up_code); }
     if (up_msg != 0) { off = _ev_str_field(off, "upstream_message", up_msg, 512); }

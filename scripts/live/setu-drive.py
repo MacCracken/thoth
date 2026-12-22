@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """setu-drive — thoth's window over setu, on Linux, against a compositor this script plays (0.63.0, F8).
 
-  setu-drive.py [--keep] [THOTH] [CHECK...]     THOTH defaults to build/thoth; no CHECK runs them all, at once
+  setu-drive.py [--keep] [THOTH] [CHECK...]     THOTH defaults to build/thoth; no CHECK runs them all, as many at once as there are cores
 
 The real binary runs `thoth gui` with $SETU_SOCKET naming this script's socket and stubhoosh.py for a gateway. The script answers
 the handshake, reads each frame out of the shared buffer the client names, finds text in it by its glyphs, and sends what a desktop
@@ -10,14 +10,24 @@ sends: keys as HID usages, the pointer, sizes, focus, a close. The real composit
   turn      a turn typed and answered, a line queued through it, Esc; a wheel notch and a click
   ask       the authorization card: a held Enter does not answer it, a frame that could not be sent is sent again
   size      a new size at rest, in a turn, under the card, and one no buffer can hold
+  drag      an edge dragged on a desktop that reads once a frame, as aethersafha does: at rest, in a turn, under the card, and on a slow one
   bad       records no compositor should send
   close     the compositor's close, in a turn too, and no buffer left behind
   death     a compositor that goes away, at rest and in a turn
   leave     /quit's last frame
+  int term hup   Ctrl+C in the terminal at rest, a kill in a turn, a terminal that closes under the card; a command starts with no signal blocked
+  twice     the second Ctrl+C
+  stuck     a kill while the session_end hook hangs
+  hung      a desktop that stops reading, and a signal then
+  walk      the child that walks a large repository, and a kill then
   idle      what an idle window costs
 A lab per check is made under /var/tmp/thoth-setu-drive and removed when every check passed (--keep keeps it, with its PNGs).
 """
+import concurrent.futures
+import glob
+import itertools
 import os
+import random
 import select
 import shutil
 import signal
@@ -56,15 +66,21 @@ def free_port():
     return p
 
 
+def sigs(status):
+    """The signals blocked, by a /proc status file."""
+    return int(open(status).read().split("SigBlk:")[1].split()[0], 16)
+
+
 class Lab:
     """One window: its compositor, its gateway, its home and project."""
 
-    def __init__(self, name, config=""):
+    def __init__(self, name, config="", fill=None):
         self.name, self.dir, self.out = name, os.path.join(ROOT, name), []
         os.makedirs(self.dir + "/home/.thoth")
         os.makedirs(self.dir + "/proj")
         open(self.dir + "/proj/README.md", "w").write("# demo\n")
         subprocess.run(["git", "init", "-q", self.dir + "/proj"], check=True)
+        if fill: fill(self.dir + "/proj")
         port = free_port()
         self.gw_log = open(self.dir + "/gateway.log", "w+")
         self.gw = subprocess.Popen([sys.executable, "-I", "-u", HERE + "/stubhoosh.py", str(port)], stdout=self.gw_log, stderr=subprocess.STDOUT)
@@ -86,46 +102,91 @@ class Lab:
         self.c = self.srv.accept()[0]
         self.frames, self.frame, self.buf, self.flags, self.eof, self.odd, self.shape = 0, None, 0, None, False, [], None
         self.cv = threading.Condition()
+        self.deaf = False                                   # a desktop that hangs: it reads nothing while this is set
+        self.bare = set()                                   # threads of thoth's a signal could end it through
+        threading.Thread(target=self._threads, daemon=True).start()
         self.kept = None                                    # a list while every frame is to be kept
         self.first = None                                   # the first frame's first pixel
         self.beat = 0                                       # seconds between looks at the socket: a desktop that reads once per frame
+        self.desk, self.asks = None, []                     # the least and the most seconds a frame of the desktop takes, and the sizes its next one asks for
+        self.due, self.shown, self.early, self.gone, self.sizes = None, None, 0, 0, 0
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
-        while True:
-            if self.beat and not select.select([self.c], [], [], 0)[0]: time.sleep(self.beat)
+        while not self.eof:
+            if self.deaf: time.sleep(0.02)
+            elif self.desk: self._frame()
+            else:
+                if self.beat and not select.select([self.c], [], [], 0)[0]: time.sleep(self.beat)
+                self._take()
+                if self.due: self._show()
+
+    def _threads(self):
+        """Every thread but the first is made with the three signals blocked, or one delivered to it ends the window on the spot. Looked at as they come and go."""
+        d = "/proc/%d/task/" % self.p.pid
+        while self.p.poll() is None:
             try:
-                r = self.c.recv(256)
+                for t in os.listdir(d):
+                    if int(t) != self.p.pid and not sigs("%s%s/status" % (d, t)) & 0x4003 == 0x4003: self.bare.add(t)
             except OSError:
-                r = b""
-            if not r:
-                self.eof = True
-                return
-            w = struct.unpack("<%dq" % (len(r) // 8), r)
-            if len(r) != 16 + 8 * w[1]: self.odd.append(w)
-            if w[0] == CREATE:
-                self.flags = w[4]
-                self.send(CREATED, SID)
-            elif w[0] == ATTACH: self.shape = w[3:]
-            elif w[0] == COMMIT:
-                fw, fh, stride, fmt, buf = self.shape
-                try:
-                    raw = open("/dev/shm/setu-buf-%d" % buf, "rb").read()
-                except OSError:
-                    continue                                # a later size has replaced it already: that frame is on its way
-                if len(raw) != fw * fh * 4 or stride != fw * 4 or fmt != 1: self.odd.append((w, self.shape, len(raw)))
-                if self.first is None: self.first = raw[:3]
-                with self.cv:
-                    self.frames, self.buf, self.raw = self.frames + 1, buf, (fw, fh, raw)
-                    if self.kept is not None: self.kept.append(self.raw)
-                    self.cv.notify_all()
-            else: self.odd.append(w)
+                pass
+            time.sleep(0.001)
+
+    def _take(self):
+        """One record. A COMMIT leaves in `due` the shape and the buffer it names."""
+        try:
+            r = self.c.recv(256)
+        except OSError:
+            r = b""
+        if not r:
+            self.eof = True
+            return
+        w = struct.unpack("<%dq" % (len(r) // 8), r)
+        if len(r) != 16 + 8 * w[1]: self.odd.append(w)
+        if w[0] == CREATE:
+            self.flags = w[4]
+            self.send(CREATED, SID)
+        elif w[0] == ATTACH:
+            self.shape = w[3:]
+            self.early += self.due not in (None, self.shown) and self.due[4] != self.shape[4]        # thoth has removed a buffer nobody has read yet
+        elif w[0] == COMMIT: self.due = self.shape
+        else: self.odd.append(w)
+
+    def _show(self):
+        """The buffer the last COMMIT named, read. One that is gone ends a client of aethersafha's on Linux, unless it is the one that is shown."""
+        due, self.due = self.due, None
+        fw, fh, stride, fmt, buf = due
+        try:
+            raw = open("/dev/shm/setu-buf-%d" % buf, "rb").read()
+        except OSError:
+            self.gone += due != self.shown
+            return
+        if len(raw) != fw * fh * 4 or stride != fw * 4 or fmt != 1: self.odd.append((due, len(raw)))
+        if self.first is None: self.first = raw[:3]
+        self.sizes += self.shown is not None and due[:2] != self.shown[:2]
+        self.shown = due
+        with self.cv:
+            self.frames, self.buf, self.raw = self.frames + 1, buf, (fw, fh, raw)
+            if self.kept is not None: self.kept.append(self.raw)
+            self.cv.notify_all()
+
+    def _frame(self):
+        """One frame as aethersafha makes it (0.63.1): the sizes the pointer drew go out, then the records that wait are taken, 64 at most, and
+        only the last COMMIT of them is shown. So a COMMIT waits for a frame, and by then thoth can have sent a newer size, in another buffer."""
+        t = time.time()
+        while self.asks: self.send(CONFIGURE, SID, *self.asks.pop(0), 0)
+        n = 0
+        while n < 64 and not self.eof and select.select([self.c], [], [], 0)[0]:
+            self._take()
+            n += 1
+        if self.due: self._show()
+        time.sleep(max(0, random.uniform(*self.desk or (0, 0)) - (time.time() - t)))
 
     def send(self, kind, *args): self.raw_send(struct.pack("<%dq" % (2 + len(args)), kind, len(args), *args))
 
     def raw_send(self, b):
         try:
-            self.c.send(b)
+            self.c.send(b, socket.MSG_DONTWAIT if self.deaf else 0)        # one that hangs does not wait for a thoth that does, either
         except OSError:
             pass
 
@@ -190,6 +251,8 @@ class Lab:
 
     def end(self):
         self.step("every record the window sent is whole, and every frame fills its buffer", not self.odd, self.odd[:3])
+        self.step("...which was there to be read", not self.gone, self.gone)
+        self.step("no thread of thoth's could be ended by a signal", not self.bare, self.bare)
         for p in (self.p, self.gw):
             if p.poll() is None:
                 p.terminate()
@@ -403,6 +466,60 @@ def size(lab):
     whole(lab, "after the sizes")
 
 
+def pull(lab, times, w=1000, h=700):
+    """An ordinary drag of the corner: 400 px out in 0.8 s, let go, and back. Returns the size it ends at."""
+    for k in range(times):
+        for i in range(100):
+            j = i if k % 2 == 0 else 99 - i
+            lab.asks.append((w + 4 * j, h + 2 * j))
+            time.sleep(0.008)
+        time.sleep(0.3)
+    return w + 4 * j, h + 2 * j
+
+
+def drag(lab):
+    ready(lab)
+    lab.desk = 0.002, 0.009                                 # what aethersafha took on Linux
+    time.sleep(0.5)
+
+    def asked(w, h):                                        # seconds from the ask to a frame of that size
+        t = time.time()
+        lab.asks.append((w, h))
+        return time.time() - t if lab.size(w, h) else 9
+    first = asked(1600, 900)
+    lab.step("the first size is taken at once", first < 0.19, "%.2f s" % first)
+    back = asked(960, 540)
+    lab.step("...and one right behind it, with nothing after it, soon", back < 0.6, "%.2f s" % back)
+    time.sleep(1)
+    rest = asked(1600, 900)
+    lab.step("...and one after a rest at once", rest < 0.19, "%.2f s" % rest)
+
+    def dragged(when, times):
+        n, e, g = lab.sizes, lab.early, lab.gone
+        at = pull(lab, times)
+        lab.step("a dragged edge " + when + ": no size's buffer is removed before the desktop has read it", lab.early == e and lab.gone == g,
+                 "%d were, %d of them as it looked, of %d sizes" % (lab.early - e, lab.gone - g, lab.sizes - n))
+        lab.step("...the picture follows it", lab.sizes - n >= 3 * times, "%d sizes in %d drags" % (lab.sizes - n, times))
+        lab.step("...to where it was let go", lab.size(*at, timeout=1), (lab.raw[:2], at))
+    dragged("at rest", 4)
+    lab.typ("slow:\n")
+    lab.sees("Esc: stop")
+    dragged("in a turn", 4)
+    lab.step("...which goes on", lab.sees("Esc: stop"))
+    lab.tap(ESC)
+    lab.sees("Esc: stop", absent=True)
+    lab.typ("run: echo one\n")
+    lab.sees("needs your authorization")
+    dragged("under the card", 4)
+    lab.step("...which still asks", lab.sees("needs your authorization"))
+    lab.tap(ESC)
+    lab.sees("needs your authorization", absent=True)
+    lab.desk = 0.06, 0.16                                   # the slowest frame that was measured is 0.17, on AGNOS
+    dragged("on a slow desktop", 6)
+    lab.desk = None
+    whole(lab, "after the drags")
+
+
 def bad(lab):
     ready(lab)
     big = (1 << 63) - 1
@@ -452,14 +569,130 @@ def death(lab):
     lab.step("...and no shared buffer left", not os.path.exists("/dev/shm/setu-buf-%d" % lab.buf))
 
 
+def told(sig, before, after=lambda lab: None):
+    """A signal, as whoever started the window sends it."""
+    def check(lab):
+        ready(lab)
+        lab.typ("hello\n")
+        lab.sees("hello from stub")
+        before(lab)
+        t = time.time()
+        lab.p.send_signal(sig)
+        after(lab)
+        lab.step("%s closes the window, in order" % sig.name, lab.exit() == 128 + sig and time.time() - t < 3, (lab.p.poll(), time.time() - t))
+        lab.step("...with the frame that says so", lab.look().find("thoth has ended") is not None and lab.look().find("hello from stub") is not None)
+        lab.step("...the session_end hook run and the session saved", os.path.exists(lab.dir + "/proj/ended") and b"hello from stub" in open(lab.dir + "/proj/saved", "rb").read())
+        lab.step("...and no shared buffer left", not os.path.exists("/dev/shm/setu-buf-%d" % lab.buf))
+        lab.step("...and nothing run that was only asked for", not os.path.exists(lab.dir + "/proj/made"))
+    return check
+
+
+def in_a_turn(lab):
+    lab.typ("slow:\n")
+    lab.sees("Esc: stop")
+
+
+def under_a_card(lab):
+    lab.typ("run: grep -E 'Sig(Blk|Ign)' /proc/self/status > masks\n")
+    lab.sees("needs your authorization")
+    lab.typ("y\n")
+    lab.sees("needs your authorization", absent=True)
+    lab.sees("done")
+    held = open(lab.dir + "/proj/masks").read().split()[1::2]
+    lab.step("a command starts with none of them blocked or ignored", len(held) == 2 and not any(int(h, 16) & 0x4003 for h in held), held)
+    lab.typ("run: touch made\n")
+    lab.sees("needs your authorization", "touch made")
+
+
+def shell_ends_later(lab):
+    """A yes typed behind the signal; and the second SIGHUP of a terminal that closes, from the end of a shell that took its time."""
+    time.sleep(0.05)
+    lab.typ("y\n")
+    time.sleep(0.3)
+    if lab.p.poll() is None: lab.p.send_signal(signal.SIGHUP)
+
+
+def twice(lab):
+    ready(lab)
+    lab.deaf = True                                         # so that thoth waits, as long as it does, for its last frame to be read
+    time.sleep(0.1)
+    lab.p.send_signal(signal.SIGINT)
+    time.sleep(0.5)
+    lab.step("Ctrl+C waits a moment for the desktop to read the last frame", lab.p.poll() is None, lab.p.poll())
+    lab.p.send_signal(signal.SIGINT)
+    t = time.time()
+    lab.step("...and a second one does not", lab.exit() == -signal.SIGINT and time.time() - t < 0.3, (lab.p.poll(), time.time() - t))
+    for f in os.listdir("/dev/shm"):                        # ended at once, it leaves its buffer
+        if f == "setu-buf-%d" % lab.buf: os.unlink("/dev/shm/" + f)
+    lab.deaf = False
+
+
+def stuck(lab):
+    ready(lab)
+    lab.typ("/quit\n")
+    t = time.time()
+    while not os.path.exists(lab.dir + "/proj/ending") and time.time() - t < 5: time.sleep(0.01)
+    lab.step("a session_end hook that hangs holds thoth", lab.p.poll() is None and os.path.exists(lab.dir + "/proj/ending"))
+    t = time.time()
+    lab.p.send_signal(signal.SIGTERM)
+    lab.step("...and a kill ends it at once", lab.exit() == -signal.SIGTERM and time.time() - t < 0.5, (lab.p.poll(), time.time() - t))
+
+
+def hung(lab):
+    ready(lab)
+    lab.deaf = True
+    t = time.time()
+    while time.time() - t < 15:                             # until its socket is full: each key is a frame, and the eye's beat are more
+        lab.typ("x")
+        time.sleep(0.02)
+    lab.step("a desktop that reads nothing does not end the window", lab.p.poll() is None, lab.p.poll())
+    t = time.time()
+    lab.p.send_signal(signal.SIGINT)
+    lab.step("...and Ctrl+C still does", lab.exit() == 128 + signal.SIGINT and time.time() - t < 3, (lab.p.poll(), time.time() - t))
+    lab.step("...with its hook run", os.path.exists(lab.dir + "/proj/ended"))
+    lab.deaf = False
+
+
+def big(proj):
+    """A repository whose walk takes a second or more: the bytes of every tracked file are inflated, and compared."""
+    block = bytes(range(256)) * 4096
+    for i in range(400): open("%s/f%03d" % (proj, i), "wb").write(b"%d" % i + block)
+    git = ["git", "-C", proj, "-c", "core.compression=1", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run(git + ["add", "."], check=True)
+    subprocess.run(git + ["commit", "-qm", "big"], check=True)
+
+
+def walk(lab):
+    kids = []
+    t = time.time()
+    while not kids and time.time() - t < 5:
+        kids = [k for f in glob.glob("/proc/%d/task/*/children" % lab.p.pid) for k in open(f).read().split()]
+    if not lab.step("the repository is walked by a child", kids): return
+    time.sleep(0.05)
+    lab.step("...which blocks no signal", sigs("/proc/%s/status" % kids[0]) & 0x4003 == 0)
+    lab.p.send_signal(signal.SIGTERM)
+    lab.exit()
+    time.sleep(0.3)
+    gone = lambda: not os.path.exists("/proc/" + kids[0]) or open("/proc/%s/stat" % kids[0]).read().rsplit(")", 1)[1].split()[0] == "Z"       # noqa: E731
+    lab.step("...and does not walk on when thoth has been killed", gone())
+
+
 def leave(lab):
     ready(lab)
     lab.typ("hello\n")
     lab.sees("hello from stub")
+    lab.send(CONFIGURE, SID, 860, 520, 0)                   # and the size below is asked for before the desktop has surely read this one
+    lab.size(860, 520)
     lab.beat = 0.4                                          # aethersafha took 0.17 s a frame in QEMU, and thoth was gone before it looked
     lab.typ("/quit")
     lab.send(CONFIGURE, SID, 800, 500, 0)                   # a new size and the Enter, read in one look: no frame is drawn between them
     lab.press(HID["\n"])
+    time.sleep(0.6)
+    lab.send(CONFIGURE, SID, 700, 400, 0)                   # one it is too late for, while thoth waits for its last frame to be read
+    ran = lambda: int(open("/proc/%d/schedstat" % lab.p.pid).read().split()[0]) / 1e6       # noqa: E731
+    a = ran()
+    time.sleep(0.3)
+    lab.step("a size asked for after the last frame costs nothing", ran() - a < 100, "%.0f ms on a core" % (ran() - a))
     lab.step("/quit ends it", lab.exit() == 0, lab.p.poll())
     time.sleep(0.5)
     f = lab.look()
@@ -491,16 +724,19 @@ def idle(lab):
 
 
 SHELL = '\n[shell]\nenabled = true\n'
+SAVED = '\n[session]\nfile = "saved"\n'
 HOOK = '\n[hooks]\nsession_end = "touch ended"\n'
-CHECKS = {"keys": (keys, ""), "turn": (turn, ""), "ask": (ask, SHELL), "size": (size, SHELL), "bad": (bad, ""), "close": (close, HOOK), "death": (death, HOOK),
-          "leave": (leave, ""), "idle": (idle, "")}
+CHECKS = {"keys": (keys, ""), "turn": (turn, ""), "ask": (ask, SHELL), "size": (size, SHELL), "drag": (drag, SHELL), "bad": (bad, ""), "close": (close, HOOK), "death": (death, HOOK),
+          "leave": (leave, ""), "int": (told(signal.SIGINT, lambda lab: None), HOOK + SAVED), "term": (told(signal.SIGTERM, in_a_turn), HOOK + SAVED),
+          "hup": (told(signal.SIGHUP, under_a_card, shell_ends_later), HOOK.replace("touch", "sleep 0.6; touch") + SAVED + SHELL), "twice": (twice, ""),
+          "stuck": (stuck, HOOK.replace("touch ended", "touch ending; sleep 30")), "hung": (hung, HOOK), "walk": (walk, "", big), "idle": (idle, "")}
 
 
 def run(name):
-    fn, config = CHECKS[name]
+    fn, *how = CHECKS[name]
     lab = None
     try:
-        lab = Lab(name, config)
+        lab = Lab(name, *how)
         fn(lab)
     except Exception as e:                                                                 # noqa: BLE001
         failed.append(name)
@@ -522,15 +758,24 @@ def main():
     shutil.rmtree(ROOT, ignore_errors=True)
     os.makedirs(ROOT)
     names = ARGS[1:] or list(CHECKS)
-    ps = [(n, subprocess.Popen([sys.executable, os.path.abspath(__file__), THOTH, "-", n], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for n in names]
+    ps, slots, over = [], threading.Semaphore(max(3, os.cpu_count() or 1)), threading.Event()      # more at once than there are cores, and their times mean nothing
+
+    def one(n):
+        with slots:
+            if over.is_set(): return n, "", 1
+            p = subprocess.Popen([sys.executable, os.path.abspath(__file__), THOTH, "-", n], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            ps.append(p)
+            return n, p.communicate()[0], p.returncode
     bad_ones = 0
-    try:
-        for n, p in ps:
-            print(n + "\n" + p.communicate()[0].rstrip(), flush=True)
-            bad_ones += p.returncode != 0
-    finally:
-        for _, p in ps: p.terminate()                                # does nothing to one that has ended
-        for _, p in ps: p.wait()
+    with concurrent.futures.ThreadPoolExecutor(len(names)) as ex:
+        try:
+            quiet = [n for n in names if n != "walk"]                # its repository is 400 MB, and a slow disk that writes it keeps the others from saving
+            for n, out, rc in itertools.chain(ex.map(one, quiet), (one(n) for n in names if n == "walk")):
+                print(n + "\n" + out.rstrip(), flush=True)
+                bad_ones += rc != 0
+        finally:
+            over.set()
+            for p in ps: p.terminate()                               # does nothing to one that has ended
     print("setu-drive: %s" % ("every check passed" if not bad_ones else "%d of %d checks failed" % (bad_ones, len(names))))
     if not bad_ones and not KEEP: shutil.rmtree(ROOT, ignore_errors=True)
     return 1 if bad_ones else 0

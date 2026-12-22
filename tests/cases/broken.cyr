@@ -1,0 +1,773 @@
+# tests/cases/broken.cyr: 0.63.1, a reply that broke off or never came. The gateway passes the provider's own error on in the stream and then
+# ends that well, so half an answer was taken for a whole one, a refusal behind a thought lost its reason, and an editor was told neither.
+
+# --- a gateway that plays a script, one SSE frame at a time ----------------------------------------------------------------------------
+var _bk_play = 0;
+var _bk_streams = 0;               # streams asked for
+var _bk_posts = 0;                 # whole replies asked for
+var _bk_buf = 0;
+var _bk_o = 0;
+fn _bk_put(s) { _bk_o = _append_cstr(_bk_buf, _bk_o, s); return 0; }
+var _bk_stop = 0;                  # 1 once the turn wanted no more, which is what sandhi calls stopped
+# _bk_go: hand what was put to the turn, as the worker does. 0 when the turn wants no more.
+fn _bk_go(j) {
+    var ev[64];
+    store8(_bk_buf + _bk_o, 0);
+    store64(&ev + SANDHI_SSE_OFF_EVENT, 0);
+    store64(&ev + SANDHI_SSE_OFF_DATA, _bk_buf);
+    store64(&ev + SANDHI_SSE_OFF_ID, 0);
+    store64(&ev + SANDHI_SSE_OFF_RETRY, 0);
+    _bk_o = 0;
+    if (_net_on_event(j, &ev) == 0) { _bk_stop = 1; return 0; }
+    return 1;
+}
+fn _bk_delta(j, key, text) {
+    _bk_put("{\"choices\":[{\"index\":0,\"delta\":{\""); _bk_put(key); _bk_put("\":\""); _bk_put(text);
+    _bk_put("\"},\"finish_reason\":null}]}");
+    return _bk_go(j);
+}
+fn _bk_call(j, name, args) {
+    _bk_put("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"");
+    _bk_put(name); _bk_put("\",\"arguments\":\""); _bk_put(args);
+    _bk_put("\"}}]},\"finish_reason\":null}]}");
+    return _bk_go(j);
+}
+fn _bk_fin(j, word) { _bk_put("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""); _bk_put(word); _bk_put("\"}]}"); return _bk_go(j); }
+fn _bk_usage(j) { _bk_put("{\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":50,\"total_tokens\":1050,\"cost_micro_usd\":3000}}"); return _bk_go(j); }
+fn _bk_done(j) { _bk_put("[DONE]"); return _bk_go(j); }
+# _bk_err: as hoosh 2.13.1 ends a stream whose provider failed: the error, an ordinary stop, and the end.
+fn _bk_err(j, code, msg) {
+    _bk_put("{\"error\":{\"type\":\"upstream_error\",\"code\":"); _bk_put(code); _bk_put(",\"message\":\""); _bk_put(msg);
+    _bk_put("\"},\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}");
+    _bk_go(j); _bk_fin(j, "stop");
+    return _bk_done(j);
+}
+var BK_TEXT = 1;                   # part of an answer, then the error
+var BK_THINK = 2;                  # a thought, then the error
+var BK_CALL = 3;                   # a whole call, then the error
+var BK_THOUGHT = 4;                # a thought, and a good end
+var BK_REFUSED = 5;                # the error and nothing else
+var BK_DIED = 6;                   # part of an answer, and the gateway's line goes: it promised no length, so that is a clean end to the transport
+var BK_NOARGS = 7;                 # a call with no arguments, whole
+var BK_CEILING = 8;                # the same frames, in a reply that reached its output ceiling
+var BK_EMPTY = 9;                  # a good end and nothing before it
+var BK_UNCOUNTED = 10;             # a round of tools without usage, then a counted answer
+var BK_COUNTED = 11;               # both counted
+var BK_NULLERR = 12;               # an answer whose frames carry "error": null
+var BK_LONG = 13;                  # part of an answer, and an error longer than thoth keeps, in letters of two bytes
+var BK_CACHE = 14;                 # a thought, and a refusal thoth has an answer to: of the cache field
+var BK_TOOLONG = 15;               # ...and of the length
+var BK_STOPPED = 16;               # part of an answer, and Esc
+var BK_SUMMARY = 18;               # unstreamed: an answer with no usage
+var BK_DOT = 19;                   # as BK_TEXT, in a sentence with its own full stop
+var BK_THENFAILS = 17;             # unstreamed: a counted round of tools, then an HTTP error with nothing in it
+var BK_THENREFUSED = 20;           # a round of tools, then the error and nothing else
+var BK_FRAMES = 21;                # the frames below, and then _bk_e
+# _bk_f: up to four frames as they stand, or 0. Unstreamed, the whole responses to the first four requests; one that is not there is _bk_e. _bk_e: how
+# the transport ends: SANDHI_OK for a line that closed, an error of its own, or -1 for a stream thoth ended on its stall clock.
+var _bk_f[4];
+var _bk_e = 0;
+fn _bk_fake(j) {
+    var a = load64(j + NJ_ARENA);
+    if (a == 0) { a = default_alloc(); }
+    if (load64(j + NJ_KIND) != NET_STREAM) { _bk_posts = _bk_posts + 1; return _bk_whole(a); }
+    _bk_streams = _bk_streams + 1;
+    _bk_stop = 0;
+    var p = _bk_play;
+    var second = 0;
+    if (_bk_streams > 1) { second = 1; }
+    if ((second == 1) && (p == BK_THENREFUSED)) { _bk_err(j, "402", "your credits are depleted"); }
+    elif ((second == 1) && (p != BK_UNCOUNTED) && (p != BK_COUNTED)) { _bk_delta(j, "content", "went on"); _bk_fin(j, "stop"); _bk_done(j); }
+    elif (p == BK_TEXT) { _bk_delta(j, "content", "half an ans"); _bk_err(j, "0", "Overloaded, try later"); }
+    elif (p == BK_DOT) { _bk_delta(j, "content", "half an ans"); _bk_err(j, "0", "Try later."); }
+    elif (p == BK_LONG) {
+        _bk_delta(j, "content", "half an ans");
+        _bk_put("{\"error\":{\"code\":529,\"message\":\"");
+        var i = 0;
+        while (i < 400) { _bk_put("\xc3\xa9"); i = i + 1; }
+        _bk_put("\"},\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}");
+        _bk_go(j); _bk_fin(j, "stop"); _bk_done(j);
+    }
+    elif (p == BK_THINK) { _bk_delta(j, "reasoning_content", "hm"); _bk_err(j, "503", "Overloaded, try later"); }
+    elif (p == BK_CALL) { _bk_call(j, "list_dir", "{\\\"path\\\":\\\"src\\\"}"); _bk_err(j, "0", "Overloaded, try later"); }
+    elif (p == BK_THOUGHT) { _bk_delta(j, "reasoning_content", "hm"); _bk_fin(j, "stop"); _bk_done(j); }
+    elif (p == BK_CACHE) { _bk_delta(j, "reasoning_content", "hm"); _bk_err(j, "400", "cache_control: unknown field"); }
+    elif (p == BK_TOOLONG) { _bk_delta(j, "reasoning_content", "hm"); _bk_err(j, "400", "prompt is too long"); }
+    elif (p == BK_REFUSED) { _bk_err(j, "402", "your credits are depleted"); }
+    elif (p == BK_DIED) { _bk_delta(j, "content", "half an ans"); }
+    elif (p == BK_STOPPED) { _bk_delta(j, "content", "half an ans"); intr_signal(); while (atomic_load(&_nt_release) == 0) { sleep_ms(1); } }
+    elif (p == BK_NOARGS) { _bk_call(j, "list_dir", ""); _bk_fin(j, "tool_calls"); _bk_done(j); }
+    elif (p == BK_CEILING) { _bk_call(j, "list_dir", ""); _bk_fin(j, "length"); _bk_done(j); }
+    elif (p == BK_EMPTY) { _bk_fin(j, "stop"); _bk_done(j); }
+    elif (p == BK_NULLERR) {
+        _bk_put("{\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a whole answer\"},\"finish_reason\":null}]}"); _bk_go(j);
+        _bk_fin(j, "stop"); _bk_done(j);
+    }
+    elif (p == BK_FRAMES) {
+        var k = 0;
+        while (k < 4) { if ((load64(&_bk_f + k * 8) != 0) && (_bk_stop == 0)) { _bk_put(load64(&_bk_f + k * 8)); _bk_go(j); } k = k + 1; }
+        if (_bk_e < 0) { store64(j + NJ_STALL, 1); _bk_stop = 1; }
+        elif (_bk_e != SANDHI_OK) { return _sandhi_stream_result_a(a, 200, 3, _bk_e, 0); }
+    }
+    elif (second == 0) {
+        _bk_call(j, "list_dir", "{\\\"path\\\":\\\"src\\\"}"); _bk_fin(j, "tool_calls");
+        if (p == BK_COUNTED) { _bk_usage(j); }
+        _bk_done(j);
+    } else { _bk_delta(j, "content", "the answer"); _bk_fin(j, "stop"); _bk_usage(j); _bk_done(j); }
+    return _sandhi_stream_result_a(a, 200, 3, SANDHI_OK, _bk_stop);
+}
+# _bk_whole: the reply to a request that did not ask for a stream: a call without usage, then an answer with it.
+fn _bk_whole(a) {
+    if (_bk_play == BK_FRAMES) {
+        var f = 0;
+        if (_bk_posts <= 4) { f = load64(&_bk_f + (_bk_posts - 1) * 8); }
+        if (f == 0) { return _sandhi_resp_err_a(a, _bk_e); }
+        if (cstr_starts_with(f, "{\"error\"") == 1) { return _thk_http(a, 400, f); }
+        return _thk_http(a, 200, f);
+    }
+    var u = ",\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"cost_micro_usd\":30}}";
+    if ((_bk_play == BK_UNCOUNTED) && (_bk_posts == 1)) { u = "}"; }
+    var st = "200 OK";
+    if ((_bk_play == BK_THENFAILS) && (_bk_posts == 2)) { st = "502 Bad Gateway"; u = "}"; }
+    var body = alloc(1024);
+    var o = _append_cstr(body, 0, "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"");
+    if (_bk_play == BK_SUMMARY) { u = "}"; o = _append_cstr(body, o, "the answer\"},\"finish_reason\":\"stop\"}]"); }
+    elif (_bk_play == BK_EMPTY) { o = _append_cstr(body, o, "\"},\"finish_reason\":\"stop\"}]"); }
+    elif (_bk_posts > 1) { o = _append_cstr(body, o, "the answer\"},\"finish_reason\":\"stop\"}]"); }
+    else { o = _append_cstr(body, o, "\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{\\\"path\\\":\\\"src\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]"); }
+    o = _append_cstr(body, o, u);
+    var b = alloc(2048);
+    var h = _append_cstr(b, 0, "HTTP/1.1 ");
+    h = _append_cstr(b, h, st);
+    h = _append_cstr(b, h, "\r\nContent-Type: application/json\r\nContent-Length: ");
+    h = _append_int(b, h, o);
+    h = _append_cstr(b, h, "\r\n\r\n");
+    memcpy(b + h, body, o);
+    store8(b + h + o, 0);
+    return sandhi_http_response_parse_a(a, b, h + o);
+}
+# _bk_start: a new conversation in front of script `p`, on a gateway last seen up.
+fn _bk_start(p) {
+    _bk_play = p; _bk_streams = 0; _bk_posts = 0; _bk_o = 0;
+    session_reset(); session_history_clear(); _conv_store = 0; _conv_ensure();
+    agent_stop_why_clear(); feed_init(); hoosh_health_mark_up();
+    session_bump_turn();
+    return 0;
+}
+# _bk_again: the gateway back, after a stop has left a call with it.
+fn _bk_again() { _nt_arm(0); net_do_set(&_bk_fake); intr_reset(); return 0; }
+fn _bk_agent(p) { _bk_start(p); return agent_turn("go"); }
+fn _bk_plain(p) { _bk_start(p); return hoosh_send("go"); }
+fn _bk_frames(e, f0, f1, f2, f3) {
+    store64(&_bk_f, f0); store64(&_bk_f + 8, f1); store64(&_bk_f + 16, f2); store64(&_bk_f + 24, f3);
+    _bk_e = e;
+    return 0;
+}
+# _bk_play4: a turn with tools, or a plain one, in front of these frames.
+fn _bk_play4(plain, e, f0, f1, f2, f3) {
+    _bk_frames(e, f0, f1, f2, f3);
+    if (plain == 1) { return _bk_plain(BK_FRAMES); }
+    return _bk_agent(BK_FRAMES);
+}
+# _bk_nm: the name of a check made on both turn paths.
+fn _bk_nm(plain, s) {
+    var b = alloc(strlen(s) + 16);
+    var o = 0;
+    if (plain == 1) { o = _append_cstr(b, 0, "(no tools) "); }
+    _append_cstr(b, o, s);
+    return b;
+}
+# _bk_stderr: 1 when one-shot's own line for a turn that ended with `rc` holds `s`; -1 when fd 2 cannot be caught.
+fn _bk_stderr(rc, s) {
+    var path = "/tmp/thoth_t_broken_stderr.txt";
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0x180);
+    if (fd < 0) { return 0 - 1; }
+    if (sys_dup2(2, 201) != 201) { file_close(fd); return 0 - 1; }
+    sys_dup2(fd, 2);
+    _oneshot_report_error(rc);
+    sys_dup2(201, 2);
+    file_close(201); file_close(fd);
+    var b = alloc(2048);
+    var n = file_read_all(path, b, 2047);
+    if (n < 0) { n = 0; }
+    store8(b + n, 0);
+    xunlink(path);
+    return _ui_contains(b, s);
+}
+# _bk_said: the sentence one-shot, --events and an editor print for a turn that ended with `rc`.
+fn _bk_said(rc, s) { return _ui_contains(ev_error_text(rc, 0, hoosh_finish_known()), s); }
+
+fn test_broken_agent() {
+    test_group("the provider's error behind part of a reply (agent.cyr, hoosh.cyr, 0.63.1)");
+    var rc = _bk_agent(BK_TEXT);
+    assert(rc < 0, "half an answer and the provider's error is a failed turn");
+    assert_streq(ev_error_text(rc, 0, hoosh_finish_known()), "the reply was cut off by the provider: Overloaded, try later", "...in the provider's words, on every surface");
+    assert_eq(_ntr_feed_has("cut off by the provider: Overloaded, try later. What arrived is kept."), 1, "...the terminal's too");
+    assert_streq(hoosh_finish_word(hoosh_finish()), "error", "the stop that follows an error does not replace it");
+    assert_eq(session_history_len(), 2, "the prompt is kept with what arrived");
+    assert_eq(_ui_contains(session_history_content(1), "half an ans\n\n[This reply broke off here: the provider stopped part way"), 1, "...marked as unfinished, and whose doing it was");
+    assert_eq(hoosh_health(), HOOSH_HEALTH_UP, "the gateway passed it on, and is up");
+    _bk_start(BK_TEXT); hoosh_health_mark_down();
+    agent_turn("go");
+    assert_eq(hoosh_health(), HOOSH_HEALTH_UP, "...also when it had been down");
+    _bk_agent(BK_DOT);
+    assert_eq(_ntr_feed_has("the provider: Try later. What arrived is kept."), 1, "...in a sentence with one full stop");
+    rc = _bk_agent(BK_CALL);
+    assert(rc < 0, "a whole call and then the error is a failed turn too");
+    assert_eq(_bk_streams, 1, "...and the call is not run: no round follows it");
+    assert_eq(_ntr_feed_has("no tool call of this step was run"), 1, "...which is said");
+    assert_eq(_ntr_feed_has("What arrived is kept"), 0, "...with nothing kept that did not arrive");
+    rc = _bk_agent(BK_THINK);
+    assert_eq(rc, 0, "a thought and then the error is a refusal, as with no thought");
+    assert_eq(_ntr_feed_has("the provider stopped before an answer (HTTP 503): Overloaded, try later"), 1, "...and the thought does not hide its reason");
+    assert_eq(_bk_said(rc, "(HTTP 503): Overloaded, try later"), 1, "...from a script or an editor either");
+    assert_eq(_ntr_feed_has("neither tool calls nor content"), 0, "...nor is it an answer with nothing in it");
+    var sv_cache = _hoosh_cache_refused; var sv_learned = _ctx_learned; var sv_pc = _cfg_hoosh_prompt_cache;
+    _hoosh_cache_refused = 0; _cfg_hoosh_prompt_cache = 1;
+    _bk_agent(BK_CACHE);
+    assert_eq(_bk_streams, 2, "a refusal of the cache field behind a thought is still asked again without it");
+    var big = alloc(20001);
+    memset(big, 97, 20000); store8(big + 20000, 0);
+    _bk_start(BK_TOOLONG);
+    agent_turn(big);
+    assert_eq(_bk_streams, 2, "...and so is one of the length, with less");
+    _hoosh_cache_refused = sv_cache; _ctx_learned = sv_learned; _cfg_hoosh_prompt_cache = sv_pc;
+    rc = _bk_agent(BK_REFUSED);
+    assert_eq(rc, 0, "a refusal is an answered turn");
+    assert_streq(ev_error_text(rc, 0, hoosh_finish_known()), "the request was refused (HTTP 402): your credits are depleted", "...with its status and its reason");
+    assert_eq(_ntr_feed_has("the request was refused (HTTP 402): your credits are depleted"), 1, "...in the terminal's feed as well");
+    assert_eq(hoosh_health(), HOOSH_HEALTH_UP, "...from a gateway that is up");
+    rc = _bk_agent(BK_THOUGHT);
+    assert_eq(rc, 0, "a reply that is only a thought");
+    assert_eq(_ntr_feed_has("the model thought and gave no answer"), 1, "...is called that");
+    assert_streq(ev_error_text(rc, 0, hoosh_finish_known()), "the model thought and gave no answer", "...everywhere");
+    rc = _bk_agent(BK_DIED);
+    assert(rc < 0, "a stream that ends with no word of its end broke off");
+    assert_eq(_bk_said(rc, "the gateway closed the stream before its end"), 1, "...at the gateway, and that is what is said");
+    assert_eq(_bk_said(rc, "unreachable"), 0, "...not that it cannot be reached");
+    assert_eq(_ui_contains(session_history_content(1), "the gateway closed the stream part way"), 1, "...to the model as well");
+    rc = _bk_agent(BK_NULLERR);
+    assert_eq(rc, 0, "\"error\": null on a frame is no error");
+    assert_eq(session_history_len(), 2, "...and the answer is a whole one");
+    assert_eq(_ui_contains(session_history_content(1), "broke off"), 0, "...not marked");
+    rc = _bk_agent(BK_LONG);
+    var m = agent_err_msg();
+    assert_eq(strlen(m), 510, "a long reason is clipped at what thoth keeps, before the letter that does not fit whole");
+    assert_eq(load8(m + 509) & 255, 0xa9, "...and after the last that does");
+    var t = ev_error_text(rc, 0, 0);
+    assert_eq(memeq(t + strlen(t) - 510, m, 510), 1, "...and the sentence around it has room for all of that");
+    return 0;
+}
+
+fn test_broken_plain() {
+    test_group("...and with [hoosh].tools = false (hoosh.cyr, 0.63.1)");
+    var rc = _bk_plain(BK_TEXT);
+    assert(rc < 0, "half an answer and the provider's error is a failed turn");
+    assert_streq(ev_error_text(rc, 0, hoosh_finish_known()), "the reply was cut off by the provider: Overloaded, try later", "...in the provider's words");
+    assert_eq(_ui_contains(session_history_content(1), "the provider stopped part way"), 1, "...kept as unfinished");
+    assert_eq(hoosh_health(), HOOSH_HEALTH_UP, "...and the gateway is up");
+    rc = _bk_plain(BK_REFUSED);
+    assert_eq(rc, 0, "a refusal the gateway passed on is an answer");
+    assert_eq(hoosh_health(), HOOSH_HEALTH_UP, "...so the gateway is up");
+    assert_eq(_bk_said(rc, "the request was refused (HTTP 402): your credits are depleted"), 1, "...and the reason is told");
+    assert_eq(_ntr_feed_has("your credits are depleted"), 1, "...here too");
+    assert_eq(session_history_len(), 0, "the unanswered turn is rolled back");
+    rc = _bk_plain(BK_THINK);
+    assert_eq(_bk_said(rc, "stopped before an answer (HTTP 503): Overloaded"), 1, "a thought does not hide it");
+    rc = _bk_plain(BK_THOUGHT);
+    assert_eq(rc, 0, "a thought alone comes from a gateway that is up");
+    assert_eq(hoosh_health(), HOOSH_HEALTH_UP, "...and leaves it so");
+    assert_eq(_bk_said(rc, "the model thought and gave no answer"), 1, "...and is named");
+    rc = _bk_plain(BK_EMPTY);
+    assert_eq(hoosh_health(), HOOSH_HEALTH_UP, "nor is a reply with nothing in it a dead gateway");
+    assert_eq(_bk_said(rc, "no completion returned"), 1, "...to a script either");
+    rc = _bk_plain(BK_DIED);
+    assert(rc < 0, "a stream the gateway cut is a failed turn");
+    assert_eq(_bk_said(rc, "unreachable"), 0, "...of a gateway that had answered");
+    assert_eq(hoosh_health(), HOOSH_HEALTH_UP, "...so its health is left alone");
+    rc = _bk_plain(BK_REFUSED);
+    _bk_play = BK_TEXT; _bk_streams = 1;                     # a good answer now
+    hoosh_send("again");
+    assert_eq(agent_err_seen(), 0, "a turn's error is not the next one's");
+    var sv = _cfg_hoosh_stream;
+    _cfg_hoosh_stream = 0;
+    rc = _bk_plain(BK_EMPTY);
+    assert_eq(rc, 0, "an empty reply that came whole is an answered turn");
+    assert_eq(_ntr_feed_has("the reply had no text"), 1, "...that does not end in silence");
+    _cfg_hoosh_stream = sv;
+    return 0;
+}
+
+# Where a reply ends, and what is no end of it. Every row on both turn paths.
+var BKF_HALF = "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half an ans\"},\"finish_reason\":null}]}";
+var BKF_THINK = "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"hm\"},\"finish_reason\":null}]}";
+var BKF_STOP = "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}";
+var BKF_LENGTH = "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}";
+var BKF_ERRWORD = "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}";
+var BKF_LEAN = "{\"error\":{\"code\":529,\"message\":\"Overloaded\"}}";
+var BKF_DONE = "[DONE]";
+var BK_CUT_GATEWAY = "the reply was cut off: the gateway closed the stream before its end";
+fn _bk_whole_one(plain, rc, what) {
+    assert_eq(rc, 0, _bk_nm(plain, what));
+    assert_eq(session_history_len(), 2, _bk_nm(plain, "...and is kept"));
+    assert_streq(session_history_content(1), "half an ans", _bk_nm(plain, "...unmarked"));
+    assert_eq(_ntr_feed_has("cut off"), 0, _bk_nm(plain, "...with nothing said of an end"));
+    assert_eq(_ntr_feed_has("stream error"), 0, _bk_nm(plain, "...nor of the line"));
+    assert_eq(hoosh_health(), HOOSH_HEALTH_UP, _bk_nm(plain, "...from a gateway that is up"));
+    return 0;
+}
+fn _bk_cut_one(plain, rc, text, what) {
+    assert(rc < 0, _bk_nm(plain, what));
+    assert_streq(ev_error_text(rc, 0, hoosh_finish_known()), text, _bk_nm(plain, "...in words that say who"));
+    assert_eq(_ntr_feed_has(text), 1, _bk_nm(plain, "...in the terminal too"));
+    assert_eq(_bk_stderr(rc, text), 1, _bk_nm(plain, "...and on one-shot's stderr"));
+    assert_eq(_bk_stderr(rc, "is it up?"), 0, _bk_nm(plain, "...which does not ask whether a gateway that answered is up"));
+    assert_eq(hoosh_health(), HOOSH_HEALTH_UP, _bk_nm(plain, "...nor is it marked down"));
+    return 0;
+}
+fn _bk_ends(plain) {
+    var rc = _bk_play4(plain, SANDHI_OK, BKF_HALF, BKF_DONE, 0, 0);
+    _bk_whole_one(plain, rc, "a reply with no finish reason that ends at [DONE] is a whole one");
+    rc = _bk_play4(plain, SANDHI_OK, BKF_HALF, BKF_STOP, 0, 0);
+    _bk_whole_one(plain, rc, "...and so is one with a finish reason and no [DONE]");
+    rc = _bk_play4(plain, SANDHI_ERR_CONNECT, BKF_HALF, BKF_STOP, 0, 0);
+    _bk_whole_one(plain, rc, "...or a line that broke behind it");
+    assert_eq(conv_cost_unpriced(conv_active()), 1, _bk_nm(plain, "...whose cost never came, and is not told"));
+    rc = _bk_play4(plain, SANDHI_ERR_PROTOCOL, BKF_HALF, BKF_STOP, 0, 0);
+    _bk_whole_one(plain, rc, "...or a body that lacks its last chunk");
+    rc = _bk_play4(plain, SANDHI_ERR_TIMEOUT, BKF_HALF, BKF_STOP, 0, 0);
+    _bk_whole_one(plain, rc, "...or a gateway that went silent then");
+    rc = _bk_play4(plain, 0 - 1, BKF_HALF, BKF_STOP, 0, 0);
+    _bk_whole_one(plain, rc, "...or one that held the line open for nothing");
+    rc = _bk_play4(plain, SANDHI_OK, BKF_HALF, BKF_STOP, BKF_LEAN, BKF_DONE);
+    _bk_whole_one(plain, rc, "an error behind the finish reason does not cut the reply");
+    rc = _bk_play4(plain, SANDHI_OK, BKF_HALF, BKF_STOP, BKF_ERRWORD, BKF_DONE);
+    _bk_whole_one(plain, rc, "...nor does the word alone");
+    rc = _bk_play4(plain, SANDHI_OK, BKF_HALF, BKF_LENGTH, BKF_LEAN, BKF_DONE);
+    assert_eq(rc, 0, _bk_nm(plain, "...nor behind the output ceiling"));
+    assert_streq(hoosh_finish_known(), "length", _bk_nm(plain, "...which is still what is told"));
+    assert_eq(_ntr_feed_has("reply cut short"), 1, _bk_nm(plain, "...as it is without one"));
+
+    rc = _bk_play4(plain, SANDHI_ERR_CONNECT, BKF_HALF, 0, 0, 0);
+    _bk_cut_one(plain, rc, BK_CUT_GATEWAY, "a connection reset part way cuts the reply");
+    rc = _bk_play4(plain, SANDHI_ERR_TLS, BKF_HALF, 0, 0, 0);
+    _bk_cut_one(plain, rc, BK_CUT_GATEWAY, "...and so does one TLS gave up");
+    rc = _bk_play4(plain, SANDHI_OK, BKF_THINK, 0, 0, 0);
+    _bk_cut_one(plain, rc, BK_CUT_GATEWAY, "a gateway that dies behind a thought alone cuts it too");
+    rc = _bk_play4(plain, SANDHI_ERR_TIMEOUT, BKF_HALF, 0, 0, 0);
+    _bk_cut_one(plain, rc, "the reply was cut off: the gateway went silent", "part of a reply and then not one byte until the deadline");
+    assert_eq(_ui_contains(session_history_content(1), "half an ans\n\n[This reply broke off here: the gateway went silent part way"), 1, _bk_nm(plain, "...and the model is told the same"));
+    rc = _bk_play4(plain, SANDHI_ERR_CONNECT, BKF_HALF, 0, 0, 0);
+    assert_eq(_bk_said(rc, "closed the stream"), 1, _bk_nm(plain, "...which is not said of the next one"));
+    rc = _bk_play4(plain, SANDHI_ERR_TIMEOUT, 0, 0, 0, 0);
+    assert_eq(_bk_said(rc, "unreachable"), 1, _bk_nm(plain, "a gateway that sent nothing at all is unreachable"));
+    assert_eq(hoosh_health(), HOOSH_HEALTH_DOWN, _bk_nm(plain, "...and marked down"));
+    assert_eq(_bk_stderr(rc, "is it up?"), 1, _bk_nm(plain, "...and one-shot asks"));
+    rc = _bk_play4(plain, 0 - 1, BKF_HALF, 0, 0, 0);
+    assert_eq(_bk_said(rc, "the provider has stalled"), 1, _bk_nm(plain, "a provider that went quiet behind a gateway that did not"));
+    assert_eq(_bk_stderr(rc, "is it up?"), 0, _bk_nm(plain, "...is not asked about either"));
+
+    # what the provider's error may look like
+    rc = _bk_play4(plain, SANDHI_OK, BKF_HALF, BKF_LEAN, BKF_DONE, 0);
+    _bk_cut_one(plain, rc, "the reply was cut off by the provider (HTTP 529): Overloaded", "an error frame without `choices`");
+    rc = _bk_play4(plain, SANDHI_OK, BKF_HALF, "{\"error\":\"the model crashed\"}", BKF_DONE, 0);
+    _bk_cut_one(plain, rc, "the reply was cut off by the provider: the model crashed", "an error that is a text keeps it");
+    rc = _bk_play4(plain, SANDHI_OK, BKF_HALF, BKF_ERRWORD, BKF_STOP, BKF_DONE);
+    _bk_cut_one(plain, rc, "the reply was cut off by the provider", "a finish reason `error` with no error beside it");
+    rc = _bk_play4(plain, SANDHI_OK, BKF_HALF, BKF_ERRWORD, BKF_LEAN, BKF_DONE);
+    _bk_cut_one(plain, rc, "the reply was cut off by the provider (HTTP 529): Overloaded", "...whose words come behind it");
+    rc = _bk_play4(plain, SANDHI_OK, BKF_HALF, "{\"error\":{\"code\":529,\"message\":\"Overloaded\"},\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}", BKF_DONE, 0);
+    _bk_cut_one(plain, rc, "the reply was cut off by the provider (HTTP 529): Overloaded", "an error in the frame that says `stop` is not behind it");
+    rc = _bk_play4(plain, SANDHI_OK, "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half an ans\"},\"finish_reason\":\"\"}]}", BKF_LEAN, BKF_DONE, 0);
+    _bk_cut_one(plain, rc, "the reply was cut off by the provider (HTTP 529): Overloaded", "an empty finish reason is none");
+    rc = _bk_play4(plain, SANDHI_OK, BKF_STOP, BKF_LEAN, BKF_DONE, 0);
+    assert_eq(_bk_said(rc, "the request was refused (HTTP 529): Overloaded"), 1, _bk_nm(plain, "a reply that brought nothing still has its reason, also behind a `stop`"));
+
+    # ...and what is none
+    var none = vec_new();
+    vec_push(none, "null"); vec_push(none, "false"); vec_push(none, "\"\""); vec_push(none, "{}"); vec_push(none, "[]");
+    vec_push(none, "{\"code\":null,\"message\":null}"); vec_push(none, "{\"code\":0,\"message\":\"\"}"); vec_push(none, "{\"code\":\"\"}");
+    var i = 0;
+    while (i < vec_len(none)) {
+        var fr = alloc(256);
+        var o = _append_cstr(fr, 0, "{\"error\":");
+        o = _append_cstr(fr, o, vec_get(none, i));
+        o = _append_cstr(fr, o, ",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half an ans\"},\"finish_reason\":null}]}");
+        store8(fr + o, 0);
+        rc = _bk_play4(plain, SANDHI_OK, fr, BKF_STOP, BKF_DONE, 0);
+        assert_eq(rc, 0, _bk_nm(plain, vec_get(none, i)));
+        assert_streq(session_history_content(1), "half an ans", _bk_nm(plain, "...is no error on a frame of a good reply"));
+        i = i + 1;
+    }
+
+    # a thought that no answer followed
+    rc = _bk_play4(plain, SANDHI_OK, BKF_THINK, BKF_LENGTH, BKF_DONE, 0);
+    assert_eq(rc, 0, _bk_nm(plain, "a thought that ran into the output ceiling"));
+    assert_eq(_bk_said(rc, "the reply was cut short before any text"), 1, _bk_nm(plain, "...is called that"));
+    assert_eq(_ntr_feed_has("the model thought and gave no answer"), 0, _bk_nm(plain, "...and not a thought that ended well"));
+    rc = _bk_play4(plain, SANDHI_OK, BKF_THINK, BKF_STOP, BKF_DONE, 0);
+    assert_eq(_ntr_feed_has("the model thought and gave no answer"), 1, _bk_nm(plain, "one that did is named in the terminal"));
+    assert_eq(conv_cost_unpriced(conv_active()), 1, _bk_nm(plain, "...and was paid for, though nobody counted it"));
+
+    # whole responses
+    _cfg_hoosh_stream = 0;
+    rc = _bk_play4(plain, SANDHI_ERR_PROTOCOL, 0, 0, 0, 0);
+    assert_streq(ev_error_text(rc, 0, 0), "hoosh answered, but its response was too long for a non-streaming turn, or malformed", _bk_nm(plain, "a whole response nobody can read is called that"));
+    assert_eq(_ntr_feed_has("unreachable"), 0, _bk_nm(plain, "...and not a gateway that cannot be reached"));
+    assert_eq(_bk_stderr(rc, "hoosh answered, but"), 1, _bk_nm(plain, "...from one-shot too"));
+    assert_eq(_bk_stderr(rc, "is it up?"), 0, _bk_nm(plain, "...which does not ask"));
+    rc = _bk_play4(plain, SANDHI_OK, "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"}}]}", 0, 0, 0);
+    _bk_whole_one(plain, rc, "one with no finish reason is a whole reply");
+    var part = "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"},\"finish_reason\":\"error\"}]}";
+    rc = _bk_play4(plain, SANDHI_OK, part, 0, 0, 0);
+    _bk_cut_one(plain, rc, "the reply was cut off by the provider", "a whole response whose finish reason is `error`");
+    assert_eq(_ui_contains(session_history_content(1), "half an ans\n\n[This reply broke off here: the provider stopped part way"), 1, _bk_nm(plain, "...kept as unfinished"));
+    rc = _bk_play4(plain, SANDHI_OK, "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":\"error\"}],\"error\":{\"code\":529,\"message\":\"Overloaded\"}}", 0, 0, 0);
+    assert_eq(rc, 0, _bk_nm(plain, "...and one with nothing before it is a refusal"));
+    assert_eq(_bk_said(rc, "the request was refused (HTTP 529): Overloaded"), 1, _bk_nm(plain, "...with its reason"));
+    assert_eq(_ntr_feed_has("the request was refused (HTTP 529): Overloaded"), 1, _bk_nm(plain, "...in the terminal too"));
+    rc = _bk_play4(plain, SANDHI_OK, "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"error\"}],\"error\":{\"code\":529,\"message\":\"Overloaded\"}}", 0, 0, 0);
+    assert_eq(_bk_said(rc, "the request was refused (HTTP 529): Overloaded"), 1, _bk_nm(plain, "...and so is one whose text is empty"));
+    assert_eq(_ntr_feed_has("the request was refused (HTTP 529): Overloaded"), 1, _bk_nm(plain, "...which the terminal says as well"));
+    # a refusal thoth answers with a second request, and that one never arrives
+    var sv_cache = _hoosh_cache_refused; var sv_pc = _cfg_hoosh_prompt_cache;
+    _hoosh_cache_refused = 0; _cfg_hoosh_prompt_cache = 1;
+    rc = _bk_play4(plain, SANDHI_ERR_CONNECT, "{\"error\":{\"code\":400,\"message\":\"cache_control: unknown field\"}}", 0, 0, 0);
+    assert_eq(_bk_posts, 2, _bk_nm(plain, "premise: a refusal of the cache field is asked again"));
+    assert_eq(_bk_said(rc, "unreachable"), 1, _bk_nm(plain, "...and the second request found no gateway"));
+    assert_eq(hoosh_health(), HOOSH_HEALTH_DOWN, _bk_nm(plain, "...which the first one's refusal does not hide"));
+    _hoosh_cache_refused = sv_cache; _cfg_hoosh_prompt_cache = sv_pc;
+    _cfg_hoosh_stream = 1;
+    return 0;
+}
+fn test_broken_ends() {
+    test_group("where a reply ends (hoosh.cyr, agent.cyr, oneshot.cyr, 0.63.1)");
+    _bk_ends(0);
+    _bk_ends(1);
+    # a round of calls has the same ends
+    var call = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}";
+    var calls = "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}";
+    var rc = _bk_play4(0, SANDHI_ERR_CONNECT, call, calls, 0, 0);
+    assert_eq(rc, 0, "a line that broke behind a whole round of calls");
+    assert_eq(_bk_streams, 2, "...does not keep them from running");
+    rc = _bk_play4(0, SANDHI_OK, call, calls, BKF_LEAN, BKF_DONE);
+    assert_eq(rc, 0, "...nor does an error behind it");
+    assert_eq(_bk_streams, 2, "...and they run");
+    rc = _bk_play4(0, SANDHI_ERR_TIMEOUT, call, 0, 0, 0);
+    assert_eq(_bk_said(rc, "the gateway went silent"), 1, "a gateway that went silent before its finish reason");
+    assert_eq(_bk_streams, 1, "...does");
+    # what the model reads of a turn that worked and was then refused
+    _bk_agent(BK_THENREFUSED);
+    assert_eq(_bk_streams, 2, "premise: a round of tools, and a refusal");
+    assert_eq(_ui_contains(session_history_content(1), "[This turn stopped before an answer: the provider answered with an error"), 1, "the model reads that the provider refused, not that the gateway sent nothing");
+    # unstreamed calls behind an error, and a delegated child, whose rounds are all unstreamed
+    _cfg_hoosh_stream = 0;
+    var whole = "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"error\"}]}";
+    rc = _bk_play4(0, SANDHI_ERR_CONNECT, whole, 0, 0, 0);
+    assert_eq(_bk_said(rc, "cut off by the provider"), 1, "a whole response with calls and the finish reason `error`");
+    assert_eq(_bk_posts, 1, "...runs none of them");
+    assert_eq(_ntr_feed_has("no tool call of this step was run"), 1, "...and says so");
+    assert_eq(conv_cost_unpriced(conv_active()), 1, "...and what it cost is not known");
+    _cfg_hoosh_stream = 1;
+    _bk_start(BK_FRAMES);
+    assert_eq(_ui_contains(subagent_run("look", 3), "did not complete: the reply was cut off by the provider."), 1, "a child cut so is not an answer to its parent");
+    assert_eq(_bk_posts, 1, "...nor are its calls run");
+    _bk_frames(SANDHI_OK, "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"half an ans\"},\"finish_reason\":\"error\"}]}", 0, 0, 0);
+    _bk_start(BK_FRAMES);
+    assert_eq(_ui_contains(subagent_run("look", 3), "did not complete: the reply was cut off by the provider."), 1, "...nor is half its answer");
+    # the body of a refusal says its error in the same ways
+    var e = "{\"error\":\"model 'x' not found\"}";
+    _ag_err_body(404, e, strlen(e));
+    assert_streq(ev_error_text(404, 0, 0), "hoosh returned an error (HTTP 404): model 'x' not found", "an error that is a text, in a body");
+    var es = hoosh_extract_error(e, strlen(e));
+    assert_eq(str_eq_cstr(es, "model 'x' not found"), 1, "...in the terminal's line too");
+    e = "{\"error\":{\"code\":\"overloaded\"}}";
+    _ag_err_reset();
+    assert_eq(_ag_err_capture(bayan_json_v_parse_buf(e, strlen(e))), 1, "a code that is a word is an error");
+    _ag_err_reset();
+    return 0;
+}
+
+# F4: a call whose arguments had not begun when the reply ran out of room is cut like one that was in the middle of them.
+fn test_broken_args() {
+    test_group("a call that lost all its arguments (agent.cyr, 0.63.1)");
+    _bk_agent(BK_CEILING);
+    assert_eq(_bk_streams, 2, "the model is asked again");
+    assert_eq(_ui_contains(_agent_work, "reached its output ceiling"), 1, "...having been told that the call was cut");
+    _bk_start(BK_CEILING);
+    _hoosh_acc_reset();
+    _agent_iter_stream("m", 0, 0, 0, 0);
+    assert_eq(_ag_refused_n, 1, "a call with no arguments in a reply that hit its ceiling is refused");
+    assert_eq(load8(_ag_refused), AG_REF_CUT, "...as a cut one");
+    _bk_start(BK_NOARGS);
+    _hoosh_acc_reset();
+    _agent_iter_stream("m", 0, 0, 0, 0);
+    assert_eq(_ag_refused_n, 0, "one in a whole reply takes none, and runs");
+    assert_eq(_agent_round_n, 1, "...as the round's one call");
+    # only the last call of a round can have been cut: the next one had begun behind the others
+    _bk_frames(SANDHI_OK, "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"\"}}]}}]}",
+      "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{\\\"path\\\" oops\"}}]}}]}",
+      "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"c3\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a\"}}]}}]}", BKF_LENGTH);
+    _bk_start(BK_FRAMES);
+    _hoosh_acc_reset();
+    _agent_iter_stream("m", 0, 0, 0, 0);
+    assert_eq(_agent_round_n, 3, "premise: three calls, and the output ceiling");
+    assert_eq(load8(_ag_refused), 0, "a call with no arguments, with another behind it, was whole, and runs");
+    assert_eq(load8(_ag_refused + 1), AG_REF_JSON, "one that is no JSON was not cut either");
+    assert_eq(load8(_ag_refused + 2), AG_REF_CUT, "the last one was");
+    return 0;
+}
+
+fn test_broken_cost() {
+    test_group("a cost with a part missing is not told (session.cyr, 0.63.1)");
+    var c = 0;
+    _bk_agent(BK_COUNTED); c = conv_active();
+    assert_eq(_bk_streams, 2, "premise: a round of tools and an answer");
+    assert_eq(conv_cost_known(c), 1, "every round counted: the cost is known");
+    assert_eq(conv_cost_micro(c), 6000, "...and is their sum");
+    _bk_agent(BK_UNCOUNTED); c = conv_active();
+    assert_eq(conv_cost_micro(c), 3000, "premise: the last round was counted");
+    assert_eq(conv_cost_known(c), 0, "the one before it was not, so the sum is a part");
+    _bk_agent(BK_TEXT);
+    assert_eq(conv_cost_unpriced(conv_active()), 1, "part of a reply that was never counted makes it one too");
+    _bk_agent(BK_REFUSED);
+    assert_eq(conv_cost_unpriced(conv_active()), 0, "...and a refusal that brought nothing does not");
+    _bk_plain(BK_TEXT);
+    assert_eq(conv_cost_unpriced(conv_active()), 1, "the same with no tools");
+    var sv = _cfg_hoosh_stream;
+    _cfg_hoosh_stream = 0;
+    _bk_agent(BK_COUNTED); c = conv_active();
+    assert_eq(_bk_posts, 2, "premise: [hoosh].stream = false asks for whole replies");
+    assert_eq(conv_cost_known(c), 1, "...which are counted");
+    _bk_agent(BK_UNCOUNTED); c = conv_active();
+    assert_eq(conv_cost_known(c), 0, "...and one that was not is missed there as well");
+    assert_eq(_bk_agent(BK_THENFAILS), 502, "premise: the second round is refused");
+    assert_eq(conv_cost_known(conv_active()), 1, "...and brought nothing: the round before it is not counted against it");
+    _cfg_hoosh_stream = sv;
+    # a stopped one says nothing of what it used, and is left out
+    _bk_agent(BK_STOPPED);
+    assert_eq(conv_cost_count(conv_active()), 0, "a reply the operator stopped is not in the cost, nor against it");
+    _bk_again();
+    _bk_plain(BK_STOPPED);
+    assert_eq(conv_cost_count(conv_active()), 0, "...with no tools either");
+    _bk_again();
+    # a delegated child spends the session's money
+    _bk_start(BK_COUNTED); c = conv_active();
+    subagent_run("look", 3);
+    assert_eq(_bk_posts, 2, "premise: the child asked twice");
+    assert_eq(conv_cost_known(c), 1, "a child whose rounds were counted");
+    _bk_start(BK_UNCOUNTED); c = conv_active();
+    subagent_run("look", 3);
+    assert_eq(conv_cost_unpriced(c), 1, "...and one whose first was not");
+    _bk_start(BK_THENFAILS); c = conv_active();
+    subagent_run("look", 3);
+    assert_eq(conv_cost_known(c), 1, "...and one whose second was refused");
+    _bk_start(BK_SUMMARY); c = conv_active();
+    assert(hoosh_recap_call("what was said") != 0, "a summary");
+    assert_eq(conv_cost_unpriced(c), 1, "...that came with no counts is a part of the cost nobody knows");
+    return 0;
+}
+
+# An editor has the JSON-RPC error and nothing else.
+fn _bk_acp_turn(text) { return agent_turn(text); }
+# _bk_retry: script `p` in front of /retry, and then of a prompt: both end in the error `why`.
+fn _bk_retry(p, why) {
+    var want = alloc(512);
+    var o = _append_cstr(want, 0, "\"error\":{\"code\":-32603,\"message\":\"");
+    o = _append_cstr(want, o, why);
+    _append_cstr(want, o, "\"}");
+    _bk_play = BK_NULLERR; _bk_streams = 0; _bk_posts = 0;
+    var sv = _cfg_hoosh_stream; _cfg_hoosh_stream = 1;
+    _at_say("go");                                           # an answer to try again
+    _cfg_hoosh_stream = sv;
+    _bk_play = p; _bk_streams = 0; _bk_posts = 0; _at_clear();
+    _at_say("/retry");
+    assert_eq(_at_has(want), 1, why);
+    _bk_streams = 0; _bk_posts = 0; _at_clear();
+    _at_say("go");
+    assert_eq(_at_has(want), 1, "...from a prompt as from /retry");
+    return 0;
+}
+fn test_broken_acp() {
+    test_group("an editor is told why (acp.cyr, 0.63.1)");
+    _at_session();
+    _acp_turn_fn = &_bk_acp_turn;
+    _bk_play = BK_TEXT; _bk_streams = 0; _at_clear();
+    _at_say("go");
+    assert_eq(_at_has("\"id\":7,\"error\":{\"code\":-32603,\"message\":\"the reply was cut off by the provider: Overloaded, try later\"}"), 1, "a reply that was cut off");
+    _bk_play = BK_REFUSED; _bk_streams = 0; _at_clear();
+    _at_say("go");
+    assert_eq(_at_has("\"message\":\"the request was refused (HTTP 402): your credits are depleted\"}"), 1, "a refusal");
+    _bk_play = BK_THOUGHT; _bk_streams = 0; _at_clear();
+    _at_say("go");
+    assert_eq(_at_has("\"message\":\"the model thought and gave no answer\"}"), 1, "a thought without an answer");
+    _bk_play = BK_LONG; _bk_streams = 0; _at_clear();
+    _at_say("go");
+    assert_eq(_at_has("cut off by the provider (HTTP 529): \xc3\xa9\xc3\xa9"), 1, "a long reason");
+    assert(_at_frames() > 0, "...in strict frames");
+    # /retry is a turn: it fails in the words of a prompt that failed so
+    _bk_retry(BK_TEXT, "the reply was cut off by the provider: Overloaded, try later");
+    _bk_retry(BK_DIED, BK_CUT_GATEWAY);
+    _bk_frames(SANDHI_ERR_CONNECT, 0, 0, 0, 0);
+    _bk_retry(BK_FRAMES, "hoosh gateway unreachable (transport error)");
+    _cfg_hoosh_stream = 0;
+    _bk_frames(SANDHI_OK, "{\"error\":{\"message\":\"Overloaded, try later\"}}", 0, 0, 0);
+    _bk_retry(BK_FRAMES, "hoosh returned an error (HTTP 400): Overloaded, try later");
+    _cfg_hoosh_stream = 1;
+    _acp_turn_fn = 0;
+    return 0;
+}
+
+# --events, and --json, which carries the same line.
+fn test_broken_events() {
+    test_group("...and so is a script (events.cyr, 0.63.1)");
+    var rc = _bk_agent(BK_TEXT);
+    events_enable(); events_reset();
+    events_finish_set(hoosh_finish_known());
+    events_error(session_turns(), rc, 0, agent_err_code(), agent_err_msg());
+    assert_eq(_ui_contains(_ev_buf, "\"message\":\"the reply was cut off by the provider: Overloaded, try later\""), 1, "the error event says whose fault it was, and why");
+    rc = _bk_agent(BK_REFUSED);
+    events_finish_set(hoosh_finish_known());
+    events_error(session_turns(), rc, 0, agent_err_code(), agent_err_msg());
+    assert_eq(_ui_contains(_ev_buf, "\"message\":\"the request was refused (HTTP 402): your credits are depleted\",\"upstream_http\":402"), 1, "...and of a refusal");
+    assert_eq(_ui_contains(_ev_buf, "finish_reason"), 0, "...with no finish_reason: the provider gave none, and \"error\" is the gateway's word");
+    assert_streq(ev_error_text(502, 0, 0), "hoosh returned an error (HTTP 502): your credits are depleted", "an HTTP error has its status and reason in the same shape");
+    _ag_err_reset();
+    # the provider's word, when it gave one and there was no answer all the same
+    rc = _bk_agent(BK_EMPTY);
+    events_reset(); events_finish_set(hoosh_finish_known());
+    events_error(session_turns(), rc, 0, 0, 0);
+    assert_eq(_ui_contains(_ev_buf, "\"finish_reason\":\"stop\""), 1, "an empty reply that ended well has the provider's word");
+    events_reset(); events_finish_set("length");
+    events_error(1, 0 - 1, 0, 0, 0);
+    assert_eq(_ui_contains(_ev_buf, "\"finish_reason\":\"length\""), 1, "...and so has one that was cut after it");
+    events_reset(); events_error(1, 502, 0, 0, 0);
+    assert_eq(_ui_contains(_ev_buf, "finish_reason"), 0, "...and an HTTP error has none");
+    events_finish_set(0); events_disable(); events_reset();
+    _ag_err_reset();
+    assert_streq(ev_error_text(0 - 1, 1, 0), hoosh_absent_text(), "with no gateway, that is the reason");
+    return 0;
+}
+
+# --- what a surface with no feed of thoth's own is told (0.63.1) -------------------------------------------------------------------------
+var _bk_so = 0;                    # a script's stdout and stderr
+var _bk_se = 0;
+fn _bk_file(path) {
+    var b = alloc(8192);
+    var n = file_read_all(path, b, 8191);
+    if (n < 0) { n = 0; }
+    store8(b + n, 0);
+    xunlink(path);
+    return b;
+}
+# _bk_script: thoth "go" as a script runs it, in front of script `p`, with --json or without. Its exit code, or -1 where fd 1 and 2 cannot be caught.
+fn _bk_script(p, json) {
+    var t = alloc(8); _append_cstr(t, 0, "go");
+    _bk_start(p);
+    _oneshot_task = t; _oneshot_task_len = 2; _oneshot_argv_len = 2; _oneshot_stdin_at = 0 - 1; _oneshot_json = json;
+    var e = file_open("/tmp/thoth_t_bk_err", O_WRONLY | O_CREAT | O_TRUNC, 0x180);
+    if (e < 0) { return 0 - 1; }
+    if (_t_fd0_eof() != 0) { file_close(e); return 0 - 1; }
+    out_mode_set(OUT_FD1);
+    if (_t_fd1_to("/tmp/thoth_t_bk_out") != 0) { file_close(e); _t_fd0_restore(); out_mode_set(OUT_RING); return 0 - 1; }
+    sys_dup2(2, 202); sys_dup2(e, 2);
+    var rc = one_shot_run();
+    sys_dup2(202, 2); file_close(202); file_close(e);
+    _t_fd1_restore(); _t_fd0_restore();
+    out_mode_set(OUT_RING);
+    _oneshot_task = 0; _oneshot_task_len = 0; _oneshot_argv_len = 0; _oneshot_json = 0;
+    _bk_so = _bk_file("/tmp/thoth_t_bk_out"); _bk_se = _bk_file("/tmp/thoth_t_bk_err");
+    return rc;
+}
+fn test_broken_budget() {
+    test_group("a budget that is not enforced is said where the reader is (budget.cyr, 0.63.1)");
+    var s_bt = _cfg_budget_tokens; var s_bc = _cfg_budget_cost_micro; var s_u = _cfg_hoosh_url;
+    _acp_turn_fn = 0;
+    _cfg_budget_tokens = 0; _cfg_budget_cost_micro = 0;
+    budget_reset_warned();
+    # a script: on stderr, and nowhere else
+    assert_eq(_bk_script(BK_NULLERR, 0), 0, "premise: a script gets its answer");
+    assert_streq(_bk_se, "", "...with no budget, and nothing else");
+    _cfg_budget_tokens = 1000000; budget_reset_warned();
+    assert_eq(_bk_script(BK_NULLERR, 0), 0, "a budget nobody can count against does not fail the turn");
+    assert_streq(_bk_so, "a whole answer\n", "...its output is the answer, as before");
+    assert(cstr_starts_with(_bk_se, "  [budget] is not enforced — no reply so far came with a token count. One that broke off has none.") == 1, "...and stderr says the budget is not enforced");
+    assert_eq(_t_count_sub(_bk_se, strlen(_bk_se), "[budget] is", 11), 1, "...once");
+    budget_reset_warned();
+    _bk_script(BK_NULLERR, 1);
+    assert((cstr_starts_with(_bk_so, "{\"response\":\"a whole answer\"") == 1) && (_ui_contains(_bk_so, "budget") == 0), "--json: the object is what it was");
+    assert_eq(_ui_contains(_bk_se, "[budget] is not enforced"), 1, "...with the same line beside it");
+    budget_reset_warned();
+    assert_eq(_bk_script(BK_TEXT, 0), 1, "premise: a reply that broke off fails the script");
+    assert_eq(_ui_contains(_bk_se, "[budget] is not enforced"), 1, "...which is told all the same");
+    # an editor: in the conversation, once
+    _cfg_budget_tokens = 1000000; budget_reset_warned(); session_reset(); _at_session();
+    _acp_turn_fn = 0;
+    _bk_play = BK_NULLERR; _bk_streams = 0; _at_clear();
+    _at_say("go");
+    assert_eq(_at_has("\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"[budget] is not enforced — no reply so far came with a token count."), 1, "an editor reads it in the conversation");
+    assert(_at_pos("[budget] is not") < _at_pos("\"stopReason\""), "...before the prompt is answered");
+    assert(_at_frames() > 0, "...in strict frames");
+    _bk_streams = 0; _at_clear();
+    _at_say("go");
+    assert_eq(_at_has("[budget]"), 0, "...and not after the next one");
+    budget_reset_warned();
+    _bk_streams = 0; _at_clear();
+    _at_say("/retry");
+    assert_eq(_at_has("[budget] is not enforced"), 1, "/retry is a turn, and says it as well");
+    budget_reset_warned();
+    _bk_play = BK_TEXT; _bk_streams = 0; _at_clear();
+    _at_say("go");
+    assert_eq(_at_has("[budget] is not enforced"), 1, "...and so does one that broke off");
+    assert_eq(_at_has("\"message\":\"the reply was cut off by the provider: Overloaded, try later\"}"), 1, "...beside its error");
+    # no gateway at all: the reason, on both
+    _cfg_hoosh_url = 0;
+    _hoosh_acc_reset();                                      # a reply of a turn before, which no real start without a gateway has
+    _bk_script(BK_NULLERR, 0);
+    var want = alloc(512);
+    _append_cstr(want, _append_cstr(want, _append_cstr(want, 0, "thoth: "), hoosh_absent_text()), "\n");
+    assert_streq(_bk_se, want, "with no gateway a script reads why, and what to do");
+    assert_streq(_bk_so, "", "...and has no answer");
+    _at_session(); _acp_turn_fn = 0;
+    _at_say("go");
+    _append_cstr(want, _append_cstr(want, _append_cstr(want, 0, "\"error\":{\"code\":-32603,\"message\":\""), hoosh_absent_text()), "\"}");
+    assert_eq(_at_has(want), 1, "...an editor the same, and not \"no completion returned\"");
+    session_history_append("user", "q", 1);
+    _at_clear();
+    _at_say("/retry");
+    assert((_at_has("Nothing to retry with (") == 1) && (_at_has(hoosh_absent_text()) == 1) && (_at_has("). The last reply is kept.") == 1), "...also from /retry");
+    _cfg_hoosh_url = s_u;
+    _cfg_budget_tokens = s_bt; _cfg_budget_cost_micro = s_bc; budget_reset_warned();
+    return 0;
+}
+
+fn test_broken() {
+    if (_bk_buf == 0) { _bk_buf = alloc(4096); }
+    var sv_mode = out_mode(); out_mode_set(OUT_RING); feed_init();
+    var sv_url = _cfg_hoosh_url; var sv_h = _hoosh_health; var sv_daimon = _cfg_daimon_url;
+    var sv_ready = _agent_tools_ready; var sv_len = _agent_tools_len; var sv_stream = _cfg_hoosh_stream; var sv_hist = _cfg_hoosh_history;
+    _cfg_hoosh_url = "http://127.0.0.1:9"; _cfg_hoosh_stream = 1; _cfg_hoosh_history = 1;
+    if (_agent_tools_buf == 0) { _agent_tools_buf = alloc(AGENT_TOOLS_CAP); }
+    if (_agent_req == 0) { _agent_req = alloc(AGENT_REQ_CAP); }
+    if (_agent_work == 0) { _agent_work = alloc(AGENT_WORK_CAP); }
+    _agent_tools_ready = 1; _agent_tools_len = 0;
+    var sv_hold = _stream_hold_ms; _stream_hold_ms = clock_now_ms() + 3600000;      # nothing here is painted
+    _nt_arm(0);
+    net_do_set(&_bk_fake);
+    test_broken_agent();
+    test_broken_plain();
+    test_broken_ends();
+    test_broken_args();
+    test_broken_cost();
+    test_broken_acp();
+    test_broken_events();
+    test_broken_budget();
+    _nt_disarm();
+    _stream_hold_ms = sv_hold;
+    _agent_tools_ready = sv_ready; _agent_tools_len = sv_len;
+    _cfg_hoosh_url = sv_url; _cfg_hoosh_stream = sv_stream; _cfg_hoosh_history = sv_hist; _cfg_daimon_url = sv_daimon;
+    session_reset(); session_history_clear(); _conv_store = 0;
+    _ag_err_reset(); _hoosh_acc_reset(); _hoosh_health = sv_h;
+    out_mode_set(sv_mode); feed_init();
+    return 0;
+}

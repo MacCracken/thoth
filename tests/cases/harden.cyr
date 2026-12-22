@@ -183,8 +183,17 @@ fn test_harden_stores() {
     assert(streq(_hd_sh("wc -c < build/.thoth_hd/ok"), before), "...and the next save writes nothing back");
     session_reset();
     _sess_init_failed = 0;
+    _hd_sh("mkdir -p build/.thoth_hd/ro; chmod 500 build/.thoth_hd/ro");
+    if (sess_persist_init("build/.thoth_hd/ro/s") < 0) {      # root writes through chmod 500
+        assert(streq(sess_persist_why(), "session file not writable: build/.thoth_hd/ro/s") == 1, "a store that cannot be written is named by its path (0.63.1)");
+    }
+    _sess_init_failed = 0;
+    if (sess_persist_init("build/.thoth_hd/ro/\x1b[2Js") < 0) {
+        assert(streq(sess_persist_why(), "session file not writable: build/.thoth_hd/ro/?[2Js") == 1, "...with an escape in the path drawn clean");
+    }
+    _sess_init_failed = 0;
     _sess_path = sp;
-    _hd_sh("rm -rf build/.thoth_hd");
+    _hd_sh("chmod 700 build/.thoth_hd/ro; rm -rf build/.thoth_hd");
 
     test_group("a relative path in the global config is the global config's, not the repository's (W-1, config.cyr)");
     var home = getenv("HOME");
@@ -208,8 +217,18 @@ fn test_harden_stores() {
         _cfg_parse_sections("build/.thoth_hd/c.cyml", 0);
         assert_eq(_cfg_parse_refused, 0, "a local one does not");
         assert_eq(_cfg_local_unreadable, 1, "...it is ignored and named");
+        assert(streq(config_bad_at(0), "build/.thoth_hd/c.cyml could not be read") == 1, "...by the file's own name (0.63.1)");
+        assert(streq(config_bad_at(1), "build/.thoth_hd/c.cyml could not be read") == 1, "...either one");
         _cfg_local_unreadable = 0;
+        _cfg_bad_g = 0; _cfg_bad_l = 0;
+        assert_eq(_cfg_there("build/.thoth_hd/c.cyml", "build/.thoth_hd"), 1, "...and the search for it does not pass it over (0.63.1)");
+        _hd_sh("mkdir -p build/.thoth_hd/h/t; printf x > build/.thoth_hd/h/t/c; chmod 000 build/.thoth_hd/h/t");
+        assert_eq(_cfg_there("build/.thoth_hd/h/t/c", "build/.thoth_hd/h/t"), 1, "...nor in a directory that may not be entered");
+        _hd_sh("chmod 000 build/.thoth_hd/h");
+        assert_eq(_cfg_there("build/.thoth_hd/h/t/c", "build/.thoth_hd/h/t"), 0, "...but in a home that may not be entered nothing says that there is one");
+        _hd_sh("chmod 700 build/.thoth_hd/h; chmod 700 build/.thoth_hd/h/t");
     }
+    assert_eq(_cfg_there("build/.thoth_hd/none.cyml", "build/.thoth_hd"), 0, "a file that is not there is not found");
     _cfg_parse_sections("build/.thoth_hd/none.cyml", 1);
     assert_eq(_cfg_parse_refused, 0, "a file that simply is not there is not refused");
     _hd_sh("chmod 600 build/.thoth_hd/c.cyml; rm -rf build/.thoth_hd");
@@ -357,7 +376,7 @@ fn test_harden_rounds() {
     assert_eq(events_count(), 1, "a refused turn tells --events once");
     assert_eq(_ui_contains(_ev_buf, "budget was reached"), 1, "...why");
     assert_eq(_ui_contains(_ev_buf, "\"stopped\":\"budget\""), 1, "...in one word as well");
-    assert_eq(_ui_contains(_ev_buf, "no model backend"), 0, "...and not as a missing backend");
+    assert_eq(_ui_contains(_ev_buf, hoosh_absent_text()), 0, "...and not as a missing gateway");
     events_disable(); events_reset();
     _cfg_budget_tokens = 0;
     agent_stop_set("budget", "an earlier turn's stop");
@@ -383,7 +402,7 @@ fn test_harden_rounds() {
     assert(_ui_contains(str_cstr(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(sv, "stopped_why"))), "max_cost_micro") == 1, "...and which key moves it");
     assert_eq(str_len(bayan_json_v_str(bayan_json_v_obj_get_by_cstr(sv, "response"))), 0, "...with an empty response, not a round's narration");
     assert_eq(_ui_contains(ev_error_text(0, 0, 0), "max_cost_micro"), 1, "--events names the stop too");
-    assert_eq(_ui_contains(ev_error_text(0, 1, 0), "no model backend"), 1, "...and a turn with no backend stays that");
+    assert_eq(_ui_contains(ev_error_text(0, 1, 0), hoosh_absent_text()), 1, "...and a turn with no gateway stays that");
     agent_stop_why_clear();
     assert_eq(_ui_contains(ev_error_text(0, 0, 0), "no completion"), 1, "no stop: the words it always had");
     assert_eq(_ui_contains(ev_error_text(0 - 1, 0, 0), "unreachable"), 1, "...and a transport failure stays one");

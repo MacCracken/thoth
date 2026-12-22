@@ -136,10 +136,98 @@ fn test_results_errors() {
     return 0;
 }
 
+# test_results_memory (0.63.1): mneme's answer to a note, and what became of it. F1: every second fact in one script was refused, because
+# the name it asked for was not its own. F2: a refused one was a tool call that had gone well.
+var _rm_err = 0;
+var _rm_req = 0;
+fn _rm_fake(j) {
+    var a = load64(j + NJ_ARENA);
+    if (_rm_req == 0) { _rm_req = alloc(4096); }
+    var n = load64(j + NJ_LEN);
+    if (n > 4095) { n = 4095; }
+    memcpy(_rm_req, load64(j + NJ_BODY), n); store8(_rm_req + n, 0);
+    var r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 59\r\n\r\n{\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"isError\":false}";
+    if (_rm_err == 1) { r = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 58\r\n\r\n{\"content\":[{\"type\":\"text\",\"text\":\"nope\"}],\"isError\":true}"; }
+    if (_rm_err == 2) { r = "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: 61\r\n\r\n{\"error\":\"upstream MCP call failed\",\"code\":502,\"upstream\":\"\"}"; }
+    var l = strlen(r);
+    var b = alloc_via(a, l + 1);
+    memcpy(b, r, l + 1);
+    return sandhi_http_response_parse_a(a, b, l);
+}
+fn test_results_memory() {
+    test_group("a note mneme refused is not a note saved (memory.cyr, agent.cyr, commands.cyr, 0.63.1)");
+    var svd = _cfg_daimon_url; var svl = _cfg_daimon_url_local; var svp = _daimon_mem_probed; var svc = _daimon_mem_compared; var svm = _cfg_memory_enabled; var svg = _gate_tron; var svo = out_mode();
+    _cfg_daimon_url = "http://127.0.0.1:9"; _cfg_daimon_url_local = 0; daimon_endpoints_reset();
+    _daimon_mem_probed = 1; _daimon_mem_compared = 1; _cfg_memory_enabled = 1;
+    _gate_tron = tron_new(tron_config_default());
+    tron_load_policy(_gate_tron, "[agent.\"thoth\"]\nallow = [\"*\"]\n");
+    if (_agent_work == 0) { _agent_work = alloc(AGENT_WORK_CAP); }
+    out_mode_set(OUT_RING); feed_init();
+    _nt_arm(0);
+    net_do_set(&_rm_fake);
+    var call = "[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"memory_write\",\"arguments\":\"{\\\"text\\\":\\\"Port is 80\\\"}\"}}]";
+    roundlog_reset(); roundlog_open(1, 1);
+    _rm_err = 0;
+    var w = _fl_round(call, 1);
+    assert_eq(_ui_contains(w, "saved to mneme"), 1, "premise: mneme took it");
+    assert_eq(_ui_contains(_rm_req, "\"path\":\"port-is-80-79caf33d4674.md\""), 1, "the note asks for a name of its own");
+    assert_eq(roundlog_call_ok(0, 0), 1, "...and the round holds a call that went well");
+    _rm_err = 1;
+    w = _fl_round(call, 1);
+    assert_eq(_ui_contains(w, "the same text may already be there"), 1, "refused: the model is told what it likely means");
+    assert_eq(roundlog_call_ok(0, 1), 0, "...and the round holds a call that failed");
+    feed_init(); cmd_remember("/remember Port is 80"); feed_flush_pending();
+    assert_eq(_fl_feed_count("not saved - mneme did not take it (the same text may already be there)"), 1, "/remember says so");
+    _rm_err = 2;
+    feed_init(); cmd_remember("/remember Port is 80"); feed_flush_pending();
+    assert_eq(_fl_feed_count("write failed - memory not saved"), 1, "a mneme daimon cannot reach is a write that failed, and the text is not said to be there");
+    _rm_err = 0;
+    feed_init(); cmd_remember("/remember Port is 80"); feed_flush_pending();
+    assert_eq(_fl_feed_count("remembered -> mneme"), 1, "...and a note that was taken is remembered");
+    # a text longer than a note holds: both who asked for it are told how much was kept, and the model can save the rest from there
+    var lt = alloc(MEM_CONTENT_MAX + 128);
+    var o = _append_cstr_cap(lt, 0, 32, "{\"text\":\"");
+    memset(lt + o, 120, MEM_CONTENT_MAX + 40);
+    o = _append_cstr_cap(lt, o + MEM_CONTENT_MAX + 40, MEM_CONTENT_MAX + 128, "\"}");
+    store8(lt + o, 0);
+    assert_eq(_ui_contains(memory_write_tool(lt), "saved, but only the first 8192 bytes"), 1, "the model is told that a note was cut, and where");
+    assert_eq(memory_write_last_ok(), 1, "...which is a note saved");
+    store8(lt + o - 2, 0);
+    session_history_append("assistant", lt + 9, strlen(lt + 9));
+    feed_init(); cmd_bookmark(); feed_flush_pending();
+    session_history_pop_last();
+    assert_eq(_fl_feed_count("bookmarked the last reply -> mneme"), 1, "premise: /bookmark saves a long reply");
+    assert_eq(_fl_feed_count("only its first 8192 bytes are kept"), 1, "...and says how much of it");
+    # what the last call was answered is not this one's answer
+    assert_eq(daimon_invoke_answered(), 1, "premise: that call was answered");
+    _nt_disarm();
+    daimon_invoke("mneme_create_note", "{}");
+    assert_eq(daimon_invoke_answered(), 0, "a call that reached nobody was not");
+    # the same two commands with no mneme: the project's own file
+    var svdc = _mem_dir_c; var svic = _mem_idx_c;
+    _cfg_daimon_url = 0; _daimon_mem_probed = 0;
+    xmkdir("build/.thoth_t_notecut", 0x1c0);
+    _mem_dir_c = "build/.thoth_t_notecut"; _mem_idx_c = "build/.thoth_t_notecut/MEMORY.md";
+    file_write_all(_mem_idx_c, "", 0);
+    session_history_append("assistant", lt + 9, strlen(lt + 9));
+    feed_init(); cmd_bookmark(); feed_flush_pending();
+    session_history_pop_last();
+    assert_eq(_fl_feed_count("bookmarked the last reply -> build/.thoth_t_notecut/MEMORY.md"), 1, "premise: /bookmark into the project's file");
+    assert_eq(_fl_feed_count("only its first 4092 bytes are kept"), 1, "...says how much of it as well");
+    xunlink(_mem_idx_c); xrmdir(_mem_dir_c);
+    _mem_dir_c = svdc; _mem_idx_c = svic;
+    roundlog_reset();
+    _cfg_daimon_url = svd; _cfg_daimon_url_local = svl; _daimon_mem_probed = svp; _daimon_mem_compared = svc; _cfg_memory_enabled = svm; _gate_tron = svg;
+    daimon_endpoints_reset();
+    out_mode_set(svo); feed_init();
+    return 0;
+}
+
 fn test_results() {
     test_results_blocks();
     test_results_tools();
     test_results_shell();
     test_results_errors();
+    test_results_memory();
     return 0;
 }

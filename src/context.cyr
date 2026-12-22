@@ -4,7 +4,8 @@
 # "fix the first bug", "now the second one" reached a model that had read nothing. A turn's WORK (its calls, their results and the text between them) stays
 # on the reply it led to now, as the bytes that were sent, and is sent again as those bytes, so the front of a request does not change from turn to turn.
 #
-# What that needs is a way to run out of room. In this order, the oldest first each time:
+# What that needs is a way to run out of room. In this order, the oldest first each time, and before each of them the thinking of the same rounds, where it is
+# sent (0.63.1):
 #   1. a result becomes a line that says it was cleared. The call stays, so the model knows what it did and can do it again
 #   2. an old turn's calls go, and its question and its answer stay
 #   3. old messages go (the recap stands in for them, when there is one)
@@ -17,14 +18,14 @@
 # HOW MUCH ROOM: the model's window, from the gateway's catalog, in tokens, and no more than CTX_TOKENS of a larger one unless [hoosh].context_tokens says so:
 # every round sends all of it, and some models cost more past a length. Bytes become tokens by a ratio measured on this model's own requests. hoosh has limits too, and
 # goes over them in silence or with an error: it leaves messages out at 80 % of the window by its own estimate, and can part a call from its result
-# there; it refuses more than 256 messages, and a body over 1 MB.
+# there; it refuses more than 256 messages, and before 2.13.2 a body over 1 MB.
 #
 # This file is the pure half, over text and over the stored history. agent.cyr has the turn's own buffer and decides when.
 
 var CTX_TOKENS = 128000;          # of a larger window, or of one nobody knows
 var CTX_MSGS_MAX = 240;           # hoosh takes 256, the system messages among them
 var CTX_MSGS_LOW = 160;
-var CTX_BODY_MAX = 1015808;       # hoosh takes 1 MB, and AGENT_REQ_CAP is that
+var CTX_BODY_MAX = 1015808;       # under AGENT_REQ_CAP, 1 MB: what hoosh took before 2.13.2, and more than most models hold
 var CTX_BODY_MIN = 12288;
 var CTX_SMALL = 400;              # a result this short costs less than what would say it is gone
 var CTX_FRAME = 36;               # {"role":"assistant","content":""},
@@ -148,6 +149,18 @@ fn ctx_round(p, n, back) {
     }
     if (back > 1) { return prev; }
     return last;
+}
+# ctx_rounds: how many rounds the work is.
+fn ctx_rounds(p, n) {
+    var c = 0;
+    var i = 0;
+    while (i < n) {
+        if (_cw_at(p, n, i, CW_ASST) == 1) { c = c + 1; }
+        i = _cw_obj(p, n, i);
+        if (i == 0) { return c; }
+        i = i + 1;
+    }
+    return c;
 }
 # ctx_work_ok: 1 when a provider will take the text: every message is JSON in one of the three forms, it opens with no answer to nothing, and every call has its
 # result, by id, before anything else is said. The session file is read through this, because anyone who can write to it can put anything there.
@@ -373,11 +386,12 @@ fn _ctx_fit_back(s, n, from, max) {
 
 # --- the window ---
 
-var _ctx_model = 0;               # the model the next four are about
+var _ctx_model = 0;               # the model the next five are about
 var _ctx_win = 0;                 # its window in tokens, 0 when nobody said
 var _ctx_asked = 0;               # 1 once the gateway answered for it
 var _ctx_bpt = 30;                # bytes of request to a token, x10: 3.0 until measured
 var _ctx_learned = 0;             # the most bytes a request may be, after the provider said one was too long; else 0
+var _ctx_think = 0;               # 0.63.1: 1 once its provider asked for its thinking back
 var _ctx_sent = 0;                # bytes of the agentic request whose answer is awaited
 var _ctx_fixed = 0;               # bytes of the last one that are neither history nor the turn's work
 var CTX_BPT_FIRST = 30;
@@ -391,6 +405,7 @@ fn ctx_model() {
     store8(_ctx_model + MODEL_BUF_CAP, 0);
     if (strlen(m) < MODEL_BUF_CAP) { store8(_ctx_model + strlen(m), 0); }
     _ctx_win = 0; _ctx_asked = 0; _ctx_bpt = CTX_BPT_FIRST; _ctx_learned = 0; _ctx_sent = 0;
+    _ctx_think = _ctx_think_known(m);
     return 1;
 }
 fn ctx_window() { ctx_model(); return _ctx_win; }
@@ -494,6 +509,133 @@ fn _ctx_says(msg, lit) {                                        # `lit` is in lo
     return 0;
 }
 
+# --- the model's thinking, for a provider that wants it back (0.63.1) ---
+#
+# Some providers refuse a request with tools in it unless every message of the assistant's brings the thinking it was written with, and others refuse one that
+# does. So a model is sent none until its provider has asked for it in so many words, and from then on every message has it, or a word in its place where
+# thoth has none: an older conversation's, another model's, a reply that came without. One whose provider then refuses it is sent none again, for good.
+#
+# A round's thinking is kept beside the work and not in it: the work's bytes and its three forms are what they were, for an older thoth that reads the store
+# as well. It is JSON strings with commas between them, one for each round, "" where there is none, and matched to the rounds from the last one back.
+var CTX_THINK = ",\"reasoning_content\":\"";
+var CTX_NO_THINK = "(not kept)";
+var _ctx_think_by = 0;            # the models that asked, for the life of the process
+var _ctx_think_not = 0;           # ...and those of them that refused it after that
+fn _ctx_think_in(v, m) {
+    if (v == 0) { return 0; }
+    var i = 0;
+    while (i < vec_len(v)) { if (streq(vec_get(v, i), m) == 1) { return 1; } i = i + 1; }
+    return 0;
+}
+fn _ctx_think_known(m) { return _ctx_think_in(_ctx_think_by, m) - _ctx_think_in(_ctx_think_not, m); }
+fn ctx_think() { ctx_model(); return _ctx_think; }
+# ctx_think_on / ctx_think_off: 1 when that changed something. Each once for a model, or one whose provider is content with neither is asked forever.
+fn ctx_think_on() {
+    ctx_model();
+    if (_ctx_think_in(_ctx_think_by, _ctx_model) == 1) { return 0; }
+    if (_ctx_think_by == 0) { _ctx_think_by = vec_new(); }
+    vec_push(_ctx_think_by, ctx_copy(_ctx_model));
+    _ctx_think = 1;
+    return 1;
+}
+fn ctx_think_off() {
+    if (ctx_think() == 0) { return 0; }
+    if (_ctx_think_not == 0) { _ctx_think_not = vec_new(); }
+    vec_push(_ctx_think_not, ctx_copy(_ctx_model));
+    _ctx_think = 0;
+    return 1;
+}
+# ctx_think_asked: 1 when a refusal is for want of it. ctx_think_refused: 1 when it is for having it. Either names the field, in the provider's own words.
+fn _ctx_think_named(msg) {
+    if (msg == 0) { return 0; }
+    if ((_ctx_says(msg, "reasoning_content") == 1) || (_ctx_says(msg, "content[].thinking") == 1)) { return 1; }
+    return 0;
+}
+fn ctx_think_refused(msg) {
+    if (_ctx_think_named(msg) == 0) { return 0; }
+    if ((_ctx_says(msg, "not permitted") == 1) || (_ctx_says(msg, "unsupported") == 1) || (_ctx_says(msg, "not supported") == 1) || (_ctx_says(msg, "unexpected") == 1)) { return 1; }
+    if ((_ctx_says(msg, "not allowed") == 1) || (_ctx_says(msg, "remove") == 1) || (_ctx_says(msg, "unrecognized") == 1)) { return 1; }
+    if ((_ctx_says(msg, "unknown name") == 1) || (_ctx_says(msg, "unknown field") == 1) || (_ctx_says(msg, "unknown parameter") == 1)) { return 1; }     # Google's, xAI's, OpenAI's
+    return 0;
+}
+fn ctx_think_asked(msg) {
+    if ((_ctx_think_named(msg) == 0) || (ctx_think_refused(msg) == 1)) { return 0; }
+    if ((_ctx_says(msg, "passed back") == 1) || (_ctx_says(msg, "missing") == 1)) { return 1; }
+    return 0;
+}
+# ctx_blank: 1 when a text shows nothing, which a provider refuses in a message.
+fn ctx_blank(p, n) {
+    var i = 0;
+    while (i < n) { if ((load8(p + i) & 255) > 32) { return 0; } i = i + 1; }
+    return 1;
+}
+# _ctx_think_from: stand at the thought of the first of the last `rounds` rounds. _ctx_think_next then gives one, or the word in its place, as _ctx_tp and _ctx_tl.
+var _ctx_ti = 0; var _ctx_lack = 0; var _ctx_tp = 0; var _ctx_tl = 0;
+fn _ctx_think_from(t, tn, rounds) {
+    var c = 0;
+    _ctx_ti = 0;
+    while (_ctx_ti < tn) { _ctx_ti = _cw_str(t, tn, _ctx_ti + 1) + 2; c = c + 1; }
+    _ctx_lack = rounds - c;
+    _ctx_ti = 0;
+    while (c > rounds) { _ctx_ti = _cw_str(t, tn, _ctx_ti + 1) + 2; c = c - 1; }
+    return 0;
+}
+fn _ctx_think_next(t, tn) {
+    _ctx_tp = CTX_NO_THINK; _ctx_tl = strlen(CTX_NO_THINK);
+    if (_ctx_lack > 0) { _ctx_lack = _ctx_lack - 1; return 0; }
+    var s = _ctx_ti + 1;
+    var e = _cw_str(t, tn, s);
+    _ctx_ti = e + 2;
+    if (e > s) { _ctx_tp = t + s; _ctx_tl = e - s; }
+    return 0;
+}
+# ctx_think_bytes: what the thinking adds to a request for the last `rounds` rounds.
+fn ctx_think_bytes(t, tn, rounds) {
+    if (ctx_think() == 0) { return 0; }
+    var n = 0;
+    _ctx_think_from(t, tn, rounds);
+    while (rounds > 0) { _ctx_think_next(t, tn); n = n + strlen(CTX_THINK) + _ctx_tl + 1; rounds = rounds - 1; }
+    return n;
+}
+# ctx_work_put: the work p as the model in force is sent it. Every request writes a round through here, or the turn after would not repeat it byte for byte.
+fn ctx_work_put(dst, off, cap, p, n, t, tn) {
+    if (ctx_think() == 0) { return _agent_copy(dst, off, p, n, cap); }
+    _ctx_think_from(t, tn, ctx_rounds(p, n));
+    var from = 0;
+    var i = 0;
+    while (i < n) {
+        if (_cw_at(p, n, i, CW_ASST) == 1) {
+            var at = _cw_calls(p, n, i) - 15;                   # after the content, before the calls
+            if (at > i) {
+                _ctx_think_next(t, tn);
+                off = _agent_copy(dst, off, p + from, at - from, cap);
+                off = _append_cstr_cap(dst, off, cap, CTX_THINK);
+                off = _agent_copy(dst, off, _ctx_tp, _ctx_tl, cap);
+                off = _append_cstr_cap(dst, off, cap, "\"");
+                from = at;
+            }
+        }
+        i = _cw_obj(p, n, i);
+        if (i == 0) { i = n; } else { i = i + 1; }
+    }
+    return _agent_copy(dst, off, p + from, n - from, cap);
+}
+# ctx_think_clear: in place, the oldest thoughts become "" until `want` bytes are free, but not those of the last `back` rounds. Returns the new length.
+fn ctx_think_clear(t, tn, back, want) {
+    _ctx_think_from(t, tn, back);
+    var upto = _ctx_ti;
+    var freed = 0;
+    var i = 0;
+    var w = 0;
+    while (i < tn) {
+        var e = _cw_str(t, tn, i + 1);
+        var gain = e - i - 1 - strlen(CTX_NO_THINK);
+        if ((i < upto) && (freed < want) && (gain > 0)) { freed = freed + gain; store8(t + w, 34); w = w + 1; i = e; }
+        while ((i <= (e + 1)) && (i < tn)) { store8(t + w, load8(t + i)); w = w + 1; i = i + 1; }          # its quote, and the comma
+    }
+    return w;
+}
+
 # --- the stored history ---
 
 # ctx_from: the first message an agentic request sends.
@@ -503,7 +645,67 @@ fn ctx_from() {
     if (s > n) { return n; }
     return s;
 }
-fn ctx_text_bytes(i) { var c = session_history_content(i); return _json_esc_len(c, strlen(c)) + CTX_FRAME + ctx_beside_bytes(i); }
+fn ctx_text_bytes(i) { var c = session_history_content(i); return _json_esc_len(c, strlen(c)) + CTX_FRAME + ctx_beside_bytes(i) + ctx_reply_think_bytes(i); }
+# _ctx_own (0.63.1): 1 when message i's thinking is the model's in force, and still sent. One model is not given another's as its own. A reply that names none is
+# an older thoth's, by the model that was configured then: taken for the one that is configured now.
+fn _ctx_own(i) {
+    ctx_model();
+    if (session_history_think_gone(i) == 1) { return 0; }
+    var m = hoosh_model_or(session_history_model(i));
+    if (strlen(m) == CONV_TITLE_STORE_MAX) { return cstr_starts_with(_ctx_model, m); }              # a longer name is stored cut there
+    return streq(m, _ctx_model);
+}
+# ctx_msg_work_put / ctx_msg_work_bytes: message i's rounds as they are sent, and what that takes, with its comma.
+fn _ctx_msg_think(i) { if (_ctx_own(i) == 1) { return session_history_think_len(i); } return 0; }
+fn ctx_msg_work_put(dst, off, cap, i) {
+    return ctx_work_put(dst, off, cap, session_history_work(i), session_history_work_len(i), session_history_think(i), _ctx_msg_think(i));
+}
+fn ctx_msg_work_bytes(i) {
+    var n = session_history_work_len(i);
+    if (n <= 0) { return 0; }
+    if (ctx_think() == 0) { return n + 1; }
+    var own = _ctx_own(i);
+    var t = session_history_think_size(i, own);
+    if (t == 0) { t = session_history_think_size_set(i, own, ctx_think_bytes(session_history_think(i), _ctx_msg_think(i), ctx_rounds(session_history_work(i), n))); }
+    return n + 1 + t;
+}
+# ctx_reply_think_put / ctx_reply_think_bytes: the same for the reply itself, whose thinking the window shows and the store has had since 0.48.0. It goes in
+# before the message's closing brace.
+fn _ctx_reply_think(i) {
+    if (_ctx_own(i) == 0) { return 0; }
+    return 1 - ctx_blank(session_history_reason(i), session_history_reason_len(i));
+}
+fn ctx_reply_think_put(dst, off, cap, i) {
+    if ((ctx_think() == 0) || (streq(session_history_role(i), "assistant") == 0)) { return off; }
+    off = _append_cstr_cap(dst, off - 1, cap, CTX_THINK);
+    if (_ctx_reply_think(i) == 1) { off = _json_escape_n_into_cap(dst, off, cap, session_history_reason(i), session_history_reason_len(i)); }
+    else { off = _append_cstr_cap(dst, off, cap, CTX_NO_THINK); }
+    return _append_cstr_cap(dst, off, cap, "\"}");
+}
+fn ctx_reply_think_bytes(i) {
+    if ((ctx_think() == 0) || (streq(session_history_role(i), "assistant") == 0)) { return 0; }
+    var n = strlen(CTX_NO_THINK);
+    if (_ctx_reply_think(i) == 1) {
+        n = session_history_think_size(i, 2);
+        if (n == 0) { n = session_history_think_size_set(i, 2, _json_esc_len(session_history_reason(i), session_history_reason_len(i))); }
+    }
+    return n + strlen(CTX_THINK) + 1;
+}
+# ctx_history_unthink: finished turns' thinking goes, the oldest first, until `want` bytes are free: a conversation misses it least. Returns the bytes.
+fn ctx_history_unthink(from, want) {
+    var freed = 0;
+    if (ctx_think() == 0) { return 0; }
+    var i = from;
+    while ((i < session_history_len()) && (freed < want)) {
+        if (_ctx_own(i) == 1) {
+            var was = ctx_msg_work_bytes(i) + ctx_reply_think_bytes(i);
+            session_history_think_drop(i);
+            freed = freed + was - ctx_msg_work_bytes(i) - ctx_reply_think_bytes(i);
+        }
+        i = i + 1;
+    }
+    return freed;
+}
 fn ctx_copy(s) {
     var n = strlen(s);
     var d = alloc(n + 1);
@@ -582,7 +784,7 @@ fn ctx_beside_drop(from) {
 fn ctx_work_total(from) {
     var t = 0;
     var i = from;
-    while (i < session_history_len()) { var w = session_history_work_len(i); if (w > 0) { t = t + w + 1; } i = i + 1; }
+    while (i < session_history_len()) { t = t + ctx_msg_work_bytes(i); i = i + 1; }
     return t;
 }
 fn ctx_history_bytes(from) {
@@ -636,8 +838,8 @@ fn ctx_history_drop(from, want, msgs) {
         var n = session_history_work_len(i);
         if (n > 0) {
             _ctx_dropped_msgs = _ctx_dropped_msgs + ctx_msgs(session_history_work(i), n);
+            freed = freed + ctx_msg_work_bytes(i);
             session_history_work_point(i, 0, 0);
-            freed = freed + n + 1;
         }
         i = i + 1;
     }
@@ -663,7 +865,9 @@ fn ctx_carry() {
     var have = ctx_work_total(from);
     if (have <= most) { return 0; }
     var low = most / 3;
-    var freed = ctx_history_clear(from, have - low, 1);
+    ctx_history_unthink(from, have - low);
+    var freed = have - ctx_work_total(from);
+    freed = freed + ctx_history_clear(from, have - freed - low, 1);
     if ((have - freed) > most) { freed = freed + ctx_history_clear(from, have - freed - most, 0); }
     if ((have - freed) > most) { freed = freed + ctx_history_drop(from, have - freed - low, 0); }
     ctx_beside_drop(from);                                      # the front moves here, so what is only taking room goes with it

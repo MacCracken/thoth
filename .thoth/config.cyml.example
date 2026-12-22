@@ -71,6 +71,12 @@
 # ⚠ The legacy `./thoth.cyml` is still read, and is now the LOCAL layer (so it overrides the global per
 # key like any local file). A legacy load is ANNOUNCED — in the greeting, in `/state`, and by `/reload`.
 #
+# An array that is never closed would take the lines below it with it, and a string its own setting, your
+# guards among them, so thoth names the file and the line. If thoth starts on a damaged global file, it is
+# unconfigured until you repair the file and start thoth again; of a repository's file it uses what can be
+# read. On /reload, a damaged global file leaves everything as it was, and a repository's file leaves what it
+# held before in use, while the global one is read as ever.
+#
 # This is NOT the build manifest (that is cyrius.cyml). It is thoth's own
 # runtime config, read at startup and re-read on /reload (hot keys only — /reload
 # prints which). It is a CYML file: TOML above an
@@ -132,7 +138,7 @@ model = "claude-haiku-5-5"
 # words, its replies, its tool calls and their results, and what thoth adds. Unset, it is
 # the model's own window, which hoosh knows, and at most 128000 tokens of a larger one:
 # every round sends all of it, and some models cost more past a length. When a request comes to that, the oldest tool results are
-# cleared first, then old calls, then old messages. hoosh takes 1 MB, about 300000 tokens.
+# cleared first, then old calls, then old messages. thoth sends 1 MB at most, about 300000 tokens.
 # context_tokens = 200000
 
 # carry_tokens — of that, how much of finished turns' tool work a new turn starts with
@@ -196,13 +202,21 @@ model = "claude-haiku-5-5"
 #   [hoosh]
 #   parallel = false
 #
-# reasoning — reasoning-effort control for models that expose one ("low" |
-#   "medium" | "high" | "xhigh" | "max"). Unset means the gateway's own default.
-#   xhigh and max are the levels Claude 4.7 and later take (xhigh is the
-#   recommended agentic-coding level there); hoosh >= 2.8.0 clamps a level to what
-#   the serving model accepts and asks the provider for its reasoning summary, so
-#   the Ctrl+R thinking fold fills on current Claude models (hoosh <= 2.7.1 read
-#   xhigh/max as "no thinking" and left the fold empty on Opus 4.7 and later).
+# reasoning — how hard the model should think ("low" | "medium" | "high" |
+#   "xhigh" | "max"). Unset asks for nothing, and a model that thinks by itself
+#   still does. xhigh and max are the levels Claude 4.7 and later take (xhigh is
+#   the recommended agentic-coding level there); hoosh >= 2.8.0 turns a level into
+#   the nearest one the serving model has.
+#   hoosh passes it to Claude, Gemini (2.5 and later), OpenAI, Grok, DeepSeek and
+#   Groq's gpt-oss. Another model is told only if its [[models]] block in hoosh's own
+#   config says `reasoning = true`, and one from an Ollama on plain http is never told.
+#   OpenAI's models from gpt-5.4 on do not think while they are offered tools
+#   ([hoosh].tools), whatever the level. gpt-6-astra, gpt-6.1-sol, gpt-6.2-sol,
+#   gpt-6.2-astra and gpt-6.3-astra take no tools at all: use them with tools = false.
+#   What a model thought shows in the window (Ctrl+R or F5 folds it), in an editor
+#   and in /save. Claude and Gemini show it only when a level is set, OpenAI never.
+#   All of this needs hoosh 2.13.2. Before it, Gemini was not told and showed
+#   nothing, nor did a reply that is not streamed ([hoosh].stream = false).
 #   A higher level asks for a higher output ceiling with it (16K up to high, 32K
 #   at xhigh, 64,000 at max — within every current Claude model's ceiling) — see
 #   max_tokens below. A repository's .thoth/config.cyml may only LOWER the level
@@ -212,11 +226,13 @@ model = "claude-haiku-5-5"
 #   reasoning = "medium"
 #
 # max_tokens — the output ceiling every request asks for (tokens; thinking is
-#   drawn from it too). Unset: 4096, raised with [hoosh].reasoning as above. A
-#   reply that reaches it now SAYS so ("reply cut short ...") — hoosh >= 2.8.0
-#   carries the provider's finish reason. Clamped to 1024 .. 128000 (the largest
-#   output any current model takes; providers refuse more with a 400), and
-#   hoosh >= 2.8.1 trims a request to the serving model's own ceiling. A
+#   drawn from it too). Unset: 4096, raised with [hoosh].reasoning as above. Most
+#   Gemini models think without being asked, and hoosh 2.13.2 is the first to pass
+#   the ceiling on to them: raise it if their replies are cut short. A reply that
+#   reaches it, or fills the model's context window, SAYS so ("reply cut short ...")
+#   — hoosh >= 2.8.0 carries the provider's finish reason. Clamped to 1024 .. 128000
+#   (the largest output any current model takes; providers refuse more with a 400),
+#   and hoosh >= 2.8.1 trims a request to the serving model's own ceiling. A
 #   repository's local layer may only LOWER it (below your global value, or the
 #   reasoning level's default when you set none).
 #   [hoosh]
@@ -241,9 +257,9 @@ model = "claude-haiku-5-5"
 #   readable byte. `kill` from another terminal was the only way out.
 #
 #   This is a STALL detector, not a latency budget: a stream that keeps producing
-#   frames resets it on every frame and may run as long as it likes. A reasoning
-#   model thinking for two minutes before its first token is fine as long as hoosh
-#   forwards the thinking, and two minutes of nothing at all is not. The floor is 1000.
+#   frames resets it on every frame and may run as long as it likes. So may a model
+#   that thinks, while its thinking shows (see reasoning, above). One that thinks in
+#   silence for longer, as OpenAI's may, needs a longer deadline. The floor is 1000.
 #
 #   ⚠ Since 0.54.4 a stream counts FRAMES, not bytes. hoosh sends a `: keep-alive`
 #   comment through a silent stream every 15 s, and those reset this deadline, so a
@@ -309,10 +325,13 @@ model = "claude-haiku-5-5"
 #
 # ⚠ THIS IS ONLY AS GOOD AS THE GATEWAY'S USAGE REPORTING, AND thoth SAYS SO.
 # thoth does not meter itself; it folds in whatever `usage` the gateway reports.
-# hoosh >= 2.8.0 reports it on streams and blocking turns alike. With an older one
-# a streamed turn counts nothing and the ceiling can never be reached: thoth says so
-# once per session and marks the `/state` row "NOT ENFORCEABLE". There,
-# `[hoosh].stream = false` makes a token budget live.
+# hoosh passes on the provider's own counts, and a reply that broke off has none. When
+# no reply so far had any, the ceiling cannot be reached, and when some had none it is
+# reached late. thoth says so once per session, and `/state` says NOT ENFORCED, or PARTLY
+# COUNTED with how many replies are missing. Claude, Gemini and Ollama count a streamed
+# reply by themselves, and hoosh asks OpenAI and DeepSeek to. Another server (llama.cpp,
+# vLLM, Groq, Grok, Mistral, OpenRouter), and hoosh before 2.8.0, may count only a reply
+# that is not streamed: there `[hoosh].stream = false` makes a token budget live.
 #
 # ⚠ A COST ceiling needs a price. Cost is tokens x `[pricing.<model>]`, and since
 # 0.54.3 a model with no declared rate takes the gateway's own figure for each
@@ -570,7 +589,8 @@ model = "claude-haiku-5-5"
 # t-ron's cryptographic audit chain (the /audit command). Off unless `file` or
 # `level` is set, so an unconfigured session stays quiet.
 #
-#   file  — append structured events to this path; omit to use stderr.
+#   file  — append structured events to this path; omit to use stderr. A leading `~/` or
+#           `$HOME/` expands to your home directory.
 #   level — minimum severity: off | fatal | error | warn | info | debug | trace
 #           (default info). "off" disables logging even if a file is named. A
 #           repository's .thoth/config.cyml may add detail, never less than yours.
@@ -655,15 +675,15 @@ model = "claude-haiku-5-5"
 # a directory only YOU can write; an unwritable path is announced and the session stays
 # in-memory (degrade-closed). /reset clears it; delete the file to wipe the saved conversation.
 #
-#   file — path to the persistent conversation file. Omit for no resume (the default). Used
-#          VERBATIM (no `~` expansion) — a relative path (from where thoth is launched) or a
-#          full absolute path.
+#   file — path to the persistent conversation file. Omit for no resume (the default). A leading
+#          `~/` or `$HOME/` expands to your home directory. A relative path is taken from where
+#          thoth is launched.
 
 # ⚠ 0.53.3: a store must be 0600 and yours, or thoth refuses it and names why. A relative path is per-project, so it names a
 # file in whichever repository you opened, and a repository that shipped one had it resumed as your own turns. git checks
 # files out 0644 or 0755, so a clone cannot carry one. `chmod 600` a store that really is yours.
 # [session]
-# file = ".thoth_session"             # project-local; or an absolute "/home/you/.thoth_session"
+# file = "~/.thoth_session"           # or project-local ".thoth_session", or an absolute path
 
 # The [ui] table holds interactive turn-completion niceties (0.24.3). bell and elapsed are opt-in (default off) and
 # INTERACTIVE-ONLY — one-shot (`thoth 'task'`) output stays clean. Enable them for a nicer REPL/TUI.

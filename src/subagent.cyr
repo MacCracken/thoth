@@ -49,6 +49,7 @@ var SUB_ANSWER_CAP = 16384;      # the child's returned summary, bounded on the 
 
 var _sub_req = 0;                # the child's request body (never the parent's _agent_req)
 var _sub_work = 0;               # the child's message list (its ENTIRE context)
+var _sub_think = 0;              # and the thinking of its rounds (0.63.1)
 var _sub_acc = 0;                # the child's reply accumulator
 var _sub_acc_cap = 0;            # ...and its size (it grows like the parent's, 0.53.2)
 var _sub_reason = 0;             # the child's reasoning accumulator
@@ -170,6 +171,7 @@ fn _sub_alloc() {
     if (_sub_ready == 1) { return 1; }
     _sub_req = alloc(AGENT_REQ_CAP);
     _sub_work = alloc(AGENT_WORK_CAP);
+    _sub_think = alloc(AGENT_THINK_CAP);
     _sub_acc = alloc(HOOSH_ACC_CAP);
     _sub_acc_cap = HOOSH_ACC_CAP;
     _sub_reason = alloc(REASON_ACC_CAP);
@@ -191,7 +193,7 @@ fn _sub_alloc() {
     # partial OOM did not degrade to the honest "(delegate unavailable)" this function already knows
     # how to return; it wrote through address 0 mid-turn. If you add an alloc above, add its check here.
     if (_sub_req == 0) { return 0; }
-    if (_sub_work == 0) { return 0; }
+    if ((_sub_work == 0) || (_sub_think == 0)) { return 0; }
     if (_sub_acc == 0) { return 0; }
     if (_sub_reason == 0) { return 0; }
     if (_sub_tools == 0) { return 0; }
@@ -214,6 +216,7 @@ fn _sub_alloc() {
 # Plain globals rather than a struct, because depth is 1 by construction and a
 # struct would imply a stack that must never exist.
 var _sv_work = 0; var _sv_work_len = 0;
+var _sv_think = 0; var _sv_think_len = 0;
 var _sv_acc = 0; var _sv_acc_len = 0; var _sv_acc_cap = 0; var _sv_acc_cut = 0;
 var _sv_reason = 0; var _sv_reason_len = 0; var _sv_reason_cap = 0; var _sv_reason_cut = 0;
 var _sv_tools = 0; var _sv_tools_len = 0; var _sv_tools_ready = 0;
@@ -253,6 +256,7 @@ var _sv_finish = 0;         # 0.52.8 (audit A5): how the provider ended the roun
 # EXACT INVERSE of _sub_exit — keep them in the same order so a diff shows a mismatch.
 fn _sub_enter() {
     _sv_work = _agent_work;            _sv_work_len = _agent_work_len;
+    _sv_think = _agent_think;          _sv_think_len = _agent_think_len;            # 0.63.1
     _sv_acc = _hoosh_acc;              _sv_acc_len = _hoosh_acc_len;  _sv_acc_cap = _hoosh_acc_cap;  _sv_acc_cut = _hoosh_acc_cut;
     _sv_reason = _reason_acc;          _sv_reason_len = _reason_acc_len;  _sv_reason_cap = _reason_acc_cap;  _sv_reason_cut = _reason_acc_cut;
     _sv_tools = _agent_tools_buf;      _sv_tools_len = _agent_tools_len;  _sv_tools_ready = _agent_tools_ready;
@@ -279,6 +283,7 @@ fn _sub_enter() {
     _sv_recall = _mem_recall_buf; _sv_recall_on = _mem_recall_on;
 
     _agent_work = _sub_work;           _agent_work_len = 0;  _agent_work_full = 0;
+    _agent_think = _sub_think;         _agent_think_len = 0;
     _hoosh_acc = _sub_acc;             _hoosh_acc_len = 0;  _hoosh_acc_cap = _sub_acc_cap;  _hoosh_acc_cut = 0;
     _reason_acc = _sub_reason;         _reason_acc_len = 0;  _reason_acc_cap = _sub_reason_cap;  _reason_acc_cut = 0;
     _agent_tools_buf = _sub_tools;     _agent_tools_len = 0;  _agent_tools_ready = 0;
@@ -304,6 +309,7 @@ fn _sub_enter() {
 fn _sub_exit() {
     _sub_depth = 0;
     _agent_work = _sv_work;            _agent_work_len = _sv_work_len;
+    _agent_think = _sv_think;          _agent_think_len = _sv_think_len;
     _sub_acc = _hoosh_acc;             _sub_acc_cap = _hoosh_acc_cap;     # 0.53.2: a child's reply may have grown it
     _hoosh_acc = _sv_acc;              _hoosh_acc_len = _sv_acc_len;  _hoosh_acc_cap = _sv_acc_cap;  _hoosh_acc_cut = _sv_acc_cut;
     _sub_reason = _reason_acc;         _sub_reason_cap = _reason_acc_cap;
@@ -322,6 +328,8 @@ fn _sub_exit() {
     _agent_work_full = _sv_work_full;   # 0.44.3 — see _sub_enter
     _ctx_fixed = _sv_ctx_fixed; _agent_calls_left = _sv_calls_left; _ctx_sent = 0;
     _hoosh_finish = _sv_finish;                  # 0.52.8 (A5): the child's last finish never becomes the parent's
+    _ag_err_reset();                             # 0.63.1: nor does its refusal, or a response thoth could not take. The parent's own round had none, or it would not have run a tool
+    _hoosh_resp_mark(SANDHI_OK);
     # editlog needs no swap once the round above is closed: editlog_record keys on
     # (turn, roundlog_cur_round(), ci), and with no round open roundlog_cur_round() answers 0 — which is
     # never a real parent round, since agent_turn increments before opening and so starts at 1. A child
@@ -355,7 +363,7 @@ fn _sub_build_request(dst, model, system, mem, tools_buf, tools_len) {
     if (_hoosh_has_map() == 1) { wrote = 1; }
     if (_agent_work_len > 0) {
         if (wrote == 1) { off = _append_cstr_cap(dst, off, cap, ","); }
-        off = _agent_copy(dst, off, _agent_work, _agent_work_len, AGENT_REQ_CAP);
+        off = ctx_work_put(dst, off, AGENT_REQ_CAP, _agent_work, _agent_work_len, _agent_think, _agent_think_len);
         wrote = 1;
     }
     off = _append_cstr_cap(dst, off, cap, "]");
@@ -389,7 +397,7 @@ fn _sub_iter(model, sys, mem, tools_len) {
     var status = sandhi_http_status(r);
     var body = sandhi_http_body(r);
     var blen = sandhi_http_body_len(r);
-    if ((status < 200) || (status >= 300)) { _agent_round_kind = 3; _agent_round_status = status; return 0; }
+    if ((status < 200) || (status >= 300)) { _ag_err_body(status, body, blen); _agent_round_kind = 3; _agent_round_status = status; return 0; }
     return _sub_iter_parse(body, blen);
 }
 # _sub_iter_parse (0.52.8): a child round's 2xx half — usage, finish, the answer or the tool calls — split from the POST
@@ -400,8 +408,16 @@ fn _sub_iter_parse(body, blen) {
     var bv = bayan_json_v_parse_buf(body, blen);
     _hoosh_account_usage(bv);
     _hoosh_note_finish(bv);                   # 0.52.8 (audit A5): a child cut at its output ceiling must not read as complete
+    _hoosh_take_thought(bv, 0);               # 0.63.1: goes back with its round, and into no fold
     var tcs = agent_tool_calls(body, blen);
     var nc = agent_tc_count(tcs);
+    if (agent_err_seen() == 1) {              # 0.63.1: nor one the provider's error cut, whose calls are not run
+        var part = hoosh_extract_content(body, blen);
+        if (part != 0) { _hoosh_acc_append(str_data(part), str_len(part)); }
+        _ag_max = nc;
+        _agent_round_kind = 3;
+        return 0;
+    }
     if (nc == 0) {
         var content = hoosh_extract_content(body, blen);
         if (content != 0) { _hoosh_acc_append(str_data(content), str_len(content)); }
@@ -483,6 +499,7 @@ fn subagent_run(task, max_iters) {
     var iter = 0;
     var done = 0;
     var round_no = 0;
+    var too_long = 0;
     while ((done == 0) && (iter < max_iters)) {
         # Esc cancels a CHILD too. Without this the user's cancel was swallowed for the whole
         # delegation — up to max_iters further full model round-trips after they asked it to stop —
@@ -495,16 +512,33 @@ fn subagent_run(task, max_iters) {
         # `_sess_cost_micro` are deliberately NOT in the _sub_enter swap set — a delegated round spends
         # the operator's real money, so it must count), which is what makes one ceiling cover both.
         if (budget_block() == 1) { _sub_rounds_last = round_no; return _sub_fail("the session budget was reached"); }
-        _hoosh_acc_len = 0; _hoosh_acc_cut = 0;   # the child's acc (swapped), not the parent's
+        _hoosh_acc_len = 0; _hoosh_acc_cut = 0; _ag_max = 0; _ag_err_reset();   # the child's (swapped), not the parent's
         _agent_ctx_fit(sys, mem, tools_len);      # 0.58.0: its conversation is its work, and has to fit the same window
+        var priced = conv_cost_count(conv_active());
         _sub_iter(model, sys, mem, tools_len);
+        _agent_round_cost(priced);                # 0.63.1
         var k = _agent_round_kind;
         if (k == 4) { _sub_rounds_last = round_no; return _sub_fail("it was interrupted"); }   # 0.54.0: a stop left the child's POST
         # _sub_rounds_last is set on EVERY exit, not just the happy one — otherwise subagent_end and the
         # "returned after N rounds" line report the PREVIOUS delegation's count, which reads as a real
         # measurement and is not one.
-        if (k == 2) { _sub_rounds_last = round_no; return _sub_fail("the gateway was unreachable"); }
-        elif (k == 3) { _sub_rounds_last = round_no; return _sub_fail("the gateway returned an HTTP error"); }
+        if (k == 3) {                             # 0.63.1: refused for what thoth can put right, as in the parent's loop
+            var again = _agent_ask_again(too_long);
+            if (again == 2) { too_long = too_long + 1; }
+            if (again > 0) { k = 5; }
+        }
+        if (k == 5) { iter = iter - 1; }
+        elif (k == 2) {
+            _sub_rounds_last = round_no;
+            if (hoosh_resp_bad() == 1) { return _sub_fail(hoosh_resp_bad_text()); }              # 0.63.1: it had answered
+            return _sub_fail("the gateway was unreachable");
+        }
+        elif (k == 3) {
+            _sub_rounds_last = round_no;
+            if ((agent_err_seen() == 1) && ((_hoosh_acc_len + _ag_max) > 0)) { return _sub_fail(hoosh_cut_text()); }
+            if (agent_err_seen() == 1) { return _sub_fail(hoosh_refused_text()); }
+            return _sub_fail("the gateway returned an HTTP error");
+        }
         elif (k == 1) {
             var raw = _agent_round_raw;
             if (raw == 0) { raw = "[]"; }
@@ -521,6 +555,7 @@ fn subagent_run(task, max_iters) {
                 return _sub_fail("its working set filled before it could finish");
             }
             _hoosh_acc_len = 0;                  # 0.58.0: what it said beside the calls is in its work, and is not its answer
+            _reason_acc_reset();                 # 0.63.1: nor is its thought, which is there too: the next round's would follow it
             round_no = round_no + 1;
             # THE SAME dispatch the parent uses — one gate, one hook, one jail, one audit chain.
             _agent_run_calls(_agent_round_val, _agent_round_n);
@@ -535,6 +570,7 @@ fn subagent_run(task, max_iters) {
         # 0.52.8 (audit A5): and the provider's own reason, when it gave one.
         if (_hoosh_finish == HOOSH_FIN_FILTER) { return _sub_fail("the model declined the delegated task (a provider safety refusal)"); }
         if (_hoosh_finish == HOOSH_FIN_LENGTH) { return _sub_fail("it reached its output ceiling before writing an answer"); }
+        if (hoosh_thought_only() == 1) { return _sub_fail(hoosh_thought_text()); }       # 0.63.1
         if (done == 1) { return _sub_fail("it returned an empty answer"); }
         return _sub_fail("it used all its rounds without reaching an answer");
     }

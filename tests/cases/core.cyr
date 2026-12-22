@@ -12,17 +12,15 @@ fn _t_secs_line(ms, expect) {   # emit _task_emit_secs(ms) to the feed ring; 1 i
     return _t_count_sub(feed_line_ptr(0), feed_line_len(0), expect, strlen(expect));
 }
 
-fn _t_reason_line(expect) {   # emit the /state reason row to the feed ring; occurrences of `expect` in row 0
+fn _t_reason_is(text) {   # 1 when the /state reason row reads exactly so
     feed_init();
     out_mode_set(OUT_RING);
     _state_reason_row();
     feed_flush_pending();
     out_mode_set(OUT_FD1);
-    return _t_count_sub(feed_line_ptr(0), feed_line_len(0), expect, strlen(expect));
+    return _mid_feed_plain_is(0, text);
 }
 
-# /state reason row (0.35.4): the [hoosh].reasoning effort + turns-folded surface. PURE (config + reasonlog only,
-# no network probe) — captured via the OUT_RING feed sink like the elapsed-secs row.
 # _t_map_line: emit the /state map row to the feed ring; occurrences of `expect` in row 0.
 fn _t_map_line(expect) {
     feed_init();
@@ -140,7 +138,7 @@ fn test_help_strings() {
     var _rdt = "build/.thoth_t_help_reload/.thoth";
     var _rg = "build/.thoth_t_help_reload/.thoth/config.cyml";
     xmkdir(_rd, 0x1c0); xmkdir(_rdt, 0x1c0);
-    file_write_all(_rg, "[hoosh]\nurl = \"http://127.0.0.1:8088\"\n", 36);
+    file_write_all(_rg, "[hoosh]\nurl = \"http://127.0.0.1:8088\"\n", 38);   # 0.63.1: 36 left the closing quote out, which is a damaged file now
     var _swd = _cfg_walk_dir;
     _cfg_walk_dir = _rdt;
     feed_init(); out_mode_set(OUT_RING);
@@ -162,35 +160,45 @@ fn test_help_strings() {
         var _hn = file_read_all(_hp, _hb, 8191);
         if (_hn < 0) { _hn = 0; }
         assert_eq(_t_count_sub(_hb, _hn, "thoth gui", 9), 1, "`thoth --help` lists `thoth gui`");
+        store8(_hb + _hn, 0);                         # 0.63.1: what a script is promised of finish_reason
+        assert_eq(_ui_contains(_hb, "response\nand error carry finish_reason when the provider gave one"), 1, "...says which events have a finish_reason, and when");
+        assert_eq(_ui_contains(_hb, "the answer hit its output ceiling, or the\ncontext window was full"), 1, "...and both things \"length\" can mean");
         xunlink(_hp);
     } else { assert(1, "(fd 1 cannot be captured on this target — the --help check is not run here; stated)"); }
     return 0;
 }
 fn test_state_reason_row() {
-    test_group("/state reason row (0.35.4; off the store since 0.48.0)");
+    test_group("/state reason row (0.35.4): true in each of its cases (0.63.1)");
+    var sv_st = _cfg_hoosh_stream; var sv_ra = _reason_acc;
+    _cfg_hoosh_stream = 1; _reason_acc = 0;
     session_reset(); session_history_clear();
-    _cfg_hoosh_reasoning = 0;                  # off
-    assert(_t_reason_line("off") >= 1, "reason row: off shows 'off'");
-    assert(_t_reason_line("low|medium|high") >= 1, "reason row: off gives the enable hint");
-    assert(_t_reason_line("low|medium|high|xhigh|max") >= 1, "reason row: ...naming the 0.52.7 levels too");
-    _cfg_hoosh_reasoning = 2;                  # medium, nothing captured yet (no reasoning text has arrived)
-    assert(_t_reason_line("medium") >= 1, "reason row: shows the effort word");
-    assert(_t_reason_line("returned no reasoning text") >= 1, "reason row: on + no reply with reasoning -> says no reasoning TEXT arrived (0.52.7: hoosh >= 2.8.0 asks for it)");
-    assert_eq(_t_reason_line("with reasoning"), 0, "reason row: no count when nothing captured");
+    _cfg_hoosh_reasoning = 0;
+    assert_eq(_t_reason_is("  reason  : not asked for (set [hoosh].reasoning = low|medium|high|xhigh|max)"), 1, "no level: how to ask for one");
+    _cfg_hoosh_reasoning = 2;
+    assert_eq(_t_reason_is("  reason  : medium effort"), 1, "before the first reply nothing is said of what came");
     session_history_append("user", "q", 1);
+    assert_eq(_t_reason_is("  reason  : medium effort"), 1, "...nor for a question with no answer");
     session_history_append("assistant", "a", 1);
-    reasonlog_record(1, "r", 1);               # two replies with reasoning
+    assert_eq(_t_reason_is("  reason  : medium effort · no reply has any in this conversation. The model may not have thought. OpenAI never shows it; Gemini needs hoosh >= 2.13.2, Claude 2.8.0, the others 2.13.1"), 1, "a reply without: what can be the cause");
+    _reason_acc = "r";
+    assert_eq(_t_reason_is("  reason  : medium effort · no reply has any in this conversation"), 1, "...which is none of those once this gateway has brought some");
+    _cfg_hoosh_stream = 0;
+    assert_eq(_t_reason_is("  reason  : medium effort · no reply has any in this conversation"), 1, "...streamed or not");
+    _reason_acc = 0;
+    assert_eq(_t_reason_is("  reason  : medium effort · no reply has any in this conversation. The model may not have thought. OpenAI never shows it; with [hoosh].stream = false the others need hoosh >= 2.13.2"), 1, "unstreamed: a later gateway is needed, by all of them");
+    _cfg_hoosh_stream = 1;
+    reasonlog_record(1, "r", 1);               # two replies with reasoning, and one without
     session_history_append("user", "q", 1);
     session_history_append("assistant", "a", 1);
     reasonlog_record(2, "r", 1);
     session_history_append("user", "q", 1);
-    session_history_append("assistant", "a", 1);   # ...and one without
-    assert(_t_reason_line("with reasoning") >= 1, "reason row: shows the count once captured");
-    assert(_t_reason_line("2") >= 1, "reason row: reports the 2 replies that carry reasoning (not the one without)");
-    assert_eq(_t_reason_line("3"), 0, "...not three");
+    session_history_append("assistant", "a", 1);
+    assert_eq(_t_reason_is("  reason  : medium effort · 2 reply(ies) with reasoning in this conversation"), 1, "the replies that have it are counted, not the one without");
+    _cfg_hoosh_reasoning = 0;
+    assert_eq(_t_reason_is("  reason  : not asked for (set [hoosh].reasoning = low|medium|high|xhigh|max) · 2 reply(ies) with reasoning in this conversation"), 1, "...also when nobody asked for it");
     session_history_clear();
-    assert(_t_reason_line("returned no reasoning text") >= 1, "reason row: a cleared conversation reads none again (the count is the store's, not a session counter)");
-    _cfg_hoosh_reasoning = 0; session_reset();   # restore defaults
+    assert_eq(_t_reason_is("  reason  : not asked for (set [hoosh].reasoning = low|medium|high|xhigh|max)"), 1, "a cleared conversation has none (the count is the store's)");
+    _cfg_hoosh_stream = sv_st; _reason_acc = sv_ra; session_reset();
     return 0;
 }
 
@@ -656,9 +664,17 @@ fn test_hoosh() {
     assert(rlen <= (HOOSH_REQ_CAP - 1), "build_request: saturated length stays inside the buffer");
     assert_eq(_canary_ok(rbuf + HOOSH_REQ_CAP, 16), 1, "build_request: nothing was written past the cap (16-byte canary intact)");
     assert_eq(load8(rbuf + rlen), 0, "build_request: the returned length points at the NUL terminator");
+    var sv_dryt = _cfg_hoosh_tools; _cfg_hoosh_tools = 0;
     var dlen = hoosh_build_dry(rbuf, "m", "sys", 0, bigp, 0);
     assert(dlen <= (HOOSH_REQ_CAP - 1), "build_dry: saturated length stays inside the buffer");
     assert_eq(_canary_ok(rbuf + HOOSH_REQ_CAP, 16), 1, "build_dry: canary intact");
+    _cfg_hoosh_tools = 1;                        # 0.63.1: with tools the preview is as long as their request may be
+    var hugep = alloc(200001); memset(hugep, 1, 200000); store8(hugep + 200000, 0);
+    var dbuf = hoosh_dry_buf();
+    dlen = hoosh_build_dry(dbuf, "m", "sys", 0, hugep, 0);
+    assert_eq(dlen, HOOSH_DRY_CAP - 1, "build_dry: 1.2 MB with tools stops at the end of its own buffer");
+    assert_eq(load8(dbuf + dlen), 0, "...ended");
+    _cfg_hoosh_tools = sv_dryt;
     var slen = _hoosh_sum_build(rbuf, "m", "sys", bigp);
     assert(slen <= (HOOSH_REQ_CAP - 1), "sum_build: saturated length stays inside its (smaller) buffer");
     assert_eq(_canary_ok(rbuf + HOOSH_REQ_CAP, 16), 1, "sum_build: canary intact");
@@ -862,9 +878,13 @@ fn test_usage() {
     # a normal delta frame has no usage -> -1 (absent, never 0)
     var delta = "{\"choices\":[{\"delta\":{\"content\":\"x\"}}]}";
     assert_eq(hoosh_extract_usage(delta, strlen(delta)), 0 - 1, "delta frame -> -1 (no usage)");
-    # usage object without total_tokens -> -1
-    var notot = "{\"usage\":{\"prompt_tokens\":1}}";
-    assert_eq(hoosh_extract_usage(notot, strlen(notot)), 0 - 1, "usage without total_tokens -> -1");
+    # 0.63.1: without total_tokens it is the sum of its parts
+    var notot = "{\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":6}}";
+    assert_eq(hoosh_extract_usage(notot, strlen(notot)), 17, "usage without total_tokens is its two parts");
+    var ponly = "{\"usage\":{\"prompt_tokens\":11}}"; var conly = "{\"usage\":{\"completion_tokens\":6}}"; var nopart = "{\"usage\":{\"queue_time\":6}}";
+    assert_eq(hoosh_extract_usage(ponly, strlen(ponly)), 11, "...or the one there is");
+    assert_eq(hoosh_extract_usage(conly, strlen(conly)), 6, "...whichever");
+    assert_eq(hoosh_extract_usage(nopart, strlen(nopart)), 0 - 1, "...and with neither there is no count");
     var nojson = "not json";
     assert_eq(hoosh_extract_usage(nojson, strlen(nojson)), 0 - 1, "unparseable body -> -1");
 
@@ -882,6 +902,20 @@ fn test_usage() {
     session_reset();
     assert_eq(session_tokens(), 0, "reset clears the tally");
     assert_eq(session_tokens_seen(), 0, "reset clears the seen-flag");
+    # 0.63.1: the tally takes what hoosh_extract_usage reads
+    _hoosh_account_usage(bayan_json_v_parse_buf(notot, strlen(notot)));
+    assert((session_tokens() == 17) && (session_tokens_seen() == 1), "a response without total_tokens is counted by its parts");
+    session_reset();
+    var nil = "{\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0}}";
+    _hoosh_account_usage(bayan_json_v_parse_buf(nil, strlen(nil)));
+    assert_eq(session_tokens_seen(), 0, "...and parts of zero are no count, as a total of zero is none");
+    var bare = "{\"usage\":{\"total_tokens\":9}}";
+    var had = conv_cost_count(conv_active());
+    _hoosh_account_usage(bayan_json_v_parse_buf(bare, strlen(bare)));
+    hoosh_cost_settle(had, 5);
+    assert((session_tokens() == 9) && (session_uncounted() == 0), "a total alone is counted");
+    assert_eq(session_cost_unpriced_count(), 1, "...and has no price, for a rate goes by the parts");
+    session_reset();
     return 0;
 }
 
@@ -904,7 +938,12 @@ fn test_cost() {
     assert_eq(_sat_add(SAT_MAX - 1, 5), SAT_MAX, "the tallies' add saturates");
     var ubig = "{\"usage\":{\"total_tokens\":9223372036854775000,\"prompt_tokens\":-5,\"completion_tokens\":12}}";
     var uv = bayan_json_v_parse_buf(ubig, strlen(ubig));
-    assert_eq(_hoosh_usage_total(uv), 0 - 1, "a usage figure no response carries (past 2^40) reads as absent");
+    assert_eq(_hoosh_usage_field(uv, "total_tokens"), 0 - 1, "a usage figure no response carries (past 2^40) reads as absent");
+    assert_eq(_hoosh_usage_total(uv), 12, "...so what there is of its parts is the count");
+    var uz = "{\"usage\":{\"total_tokens\":0,\"prompt_tokens\":20,\"completion_tokens\":10}}";
+    assert_eq(_hoosh_usage_total(bayan_json_v_parse_buf(uz, strlen(uz))), 30, "...beside a total of 0 too");
+    uz = "{\"usage\":{\"total_tokens\":0}}";
+    assert_eq(_hoosh_usage_total(bayan_json_v_parse_buf(uz, strlen(uz))), 0, "...and a 0 with no parts is a 0");
     assert_eq(_hoosh_usage_field(uv, "prompt_tokens"), 0 - 1, "...and so does a negative one");
     assert_eq(_hoosh_usage_field(uv, "completion_tokens"), 12, "...an ordinary figure is read as before");
     var sv_tk = _sess_tokens; var sv_ts = _sess_tokens_seen;
@@ -4833,7 +4872,7 @@ fn test_session_persist() {
     assert_eq(sess_persist_active(), 0, "...so nothing is ever written back over the unread tail");
     assert_eq(session_history_len(), 2, "...the leading records were still loaded (read-only)");
     feed_init(); out_mode_set(OUT_RING); sess_persist_greeting(); feed_flush_pending(); out_mode_set(OUT_FD1);
-    assert_eq(_mid_feed_plain_count("session file larger than thoth can load — resume disabled (nothing is written back)"), 1, "...and the REPL's line says so");
+    assert_eq(_mid_feed_plain_count("session file larger than thoth can load: /tmp/thoth_sess_v6big — resume disabled (nothing is written back)"), 1, "...and the REPL's line says so");
     SESS_READ_CAP = _cap0;
     session_reset();
     assert(sess_persist_init("/tmp/thoth_sess_v6") >= 0, "the same-size store binds under the real cap");
@@ -5046,6 +5085,15 @@ fn test_mem_seam() {
     # title derivation for mneme_create_note: first line, verbatim
     assert(streq(_mem_derive_title("hello world"), "hello world"), "title = full short fact");
     assert(streq(_mem_derive_title("line one\nline two"), "line one"), "title stops at the first newline");
+
+    # 0.63.1: the note's file name: mneme's own was the title's [a-z0-9] alone, and it refuses a name it has
+    assert(streq(_mem_note_path("Port is 80", "Port is 80"), "port-is-80-79caf33d4674.md") == 1, "a note's name: its title's slug and 12 hex digits of its text's sha256");
+    assert(streq(_mem_note_path("port is: 80!", "port is: 80!"), "port-is-80-ef9702b5285c.md") == 1, "...one that differs in its marks alone has a name of its own");
+    assert(streq(_mem_note_path("порт", "порт"), "note-8ecbc700ac09.md") == 1, "...and one with no Latin letter or digit");
+    assert(streq(_mem_note_path("--- A/../B ---", "x"), "a-b-2d711642b726.md") == 1, "nothing of a path gets through");
+    var _np = _mem_note_path("0123456789 123456789 123456789 123456789 123456 8 0123456789", "x");
+    assert(streq(_np, "0123456789-123456789-123456789-123456789-123456-2d711642b726.md") == 1, "a long title is cut, with no dash before the dash");
+    assert(_ui_contains(_mem_note_args("Port is 80\nmore"), "{\"title\":\"Port is 80\",\"path\":\"port-is-80-") == 1, "the call to mneme carries it");
 
     # recall gating (0.32.2): memory_context(query) is the injectable memory message. [memory].enabled is the
     # master switch; a query with the seam UNBOUND takes the local reader (0 here — no .thoth/memory in the test
@@ -5436,7 +5484,7 @@ fn test_save_formats() {
     jn = _save_read("/tmp/thoth_t_save.json", &jbuf, 4095);
     assert(_ui_contains(jb, "\"reasoning\":\"think \\\"hard\\\"\\nabout it\"") == 1, "json carries the reasoning under its own key, escaped");
     assert_eq(_t_count_sub(jb, jn, "\"reasoning\"", 11), 1, "...once: the reply without reasoning has no key (omit-until-present)");
-    assert(_ui_contains(jb, "\"content\":\"ok\"}") == 1, "...and that reply's object still closes");
+    assert(_ui_contains(jb, "\"content\":\"ok\",\"model\":\"default\"}") == 1, "...and that reply's object still closes, behind the model its request named (0.63.1: also when none was chosen)");
     var jv = bayan_json_v_parse_buf(jb, jn);
     assert(jv != 0, "the --json export parses as JSON");
     var jm = bayan_json_v_obj_get_by_cstr(jv, "messages");
@@ -5493,7 +5541,10 @@ fn test_shell_bufs_realloc() {
 # project may add denies and can never drop the user's), while `[shell].allow` and `[project].read_roots`
 # GRANT authority, so the local layer may only NARROW them (0.52.6, audits E3 + E4 — through 0.52.5 it replaced them
 # wholesale, which let a clone's list widen or erase the operator's).
-fn _lay_parse(txt) { return bayan_toml_parse(str_new(txt, strlen(txt))); }
+fn _lay_parse(txt) {
+    assert_eq(_cfg_open_at(txt, strlen(txt)), 0 - 1, "a good layer raises no alarm (0.63.1)");
+    return bayan_toml_parse(str_new(txt, strlen(txt)));
+}
 fn _lay_deny_has(pat) {
     var i = 0;
     while (i < config_shell_deny_count()) { if (streq(config_shell_deny_at(i), pat) == 1) { return 1; } i = i + 1; }
@@ -5546,6 +5597,21 @@ fn test_memory_append_symlink() {
     file_write_all("build/.thoth_t_memlink/real/MEMORY.md", "", 0);
     _mem_dir_c = "build/.thoth_t_memlink/real"; _mem_idx_c = "build/.thoth_t_memlink/real/MEMORY.md";
     assert(memory_append("a fact") > 0, "premise: an append into a real directory writes");
+    # 0.63.1: a note longer than one holds says how much of it is kept, and the last character is whole
+    assert_eq(mem_last_cut(), 0, "a note that fits is not cut");
+    var lt = alloc(REMEMBER_CAP + 64);
+    var li = 0;
+    while (li < REMEMBER_CAP) { store8(lt + li, 0xC3); store8(lt + li + 1, 0xA9); li = li + 2; }
+    store8(lt + li, 0);
+    store8(lt, 120);                                              # one byte of its own first, so the limit falls inside a character
+    store8(lt + 1, 120);
+    memcpy(lt + 1, lt + 2, REMEMBER_CAP - 1);
+    assert(memory_append(lt) > 0, "a note that is too long is kept in part");
+    assert_eq(mem_last_cut(), REMEMBER_CAP - 5, "...and its length is known, to the last whole character");
+    _mem_note_args(lt);
+    assert_eq(mem_last_cut(), 0, "...which mneme's larger limit takes whole");
+    assert(memory_append("another") > 0, "the next one fits");
+    assert_eq(mem_last_cut(), 0, "...and is not called cut");
     #ifndef CYRIUS_TARGET_WIN
     if (xsymlink("real", "build/.thoth_t_memlink/link") == 0) {
         _mem_dir_c = "build/.thoth_t_memlink/link"; _mem_idx_c = "build/.thoth_t_memlink/link/MEMORY.md";
@@ -5564,6 +5630,11 @@ fn test_memory_append_symlink() {
         _mem_dir_c = "build/.thoth_t_memlink/real"; _mem_idx_c = "build/.thoth_t_memlink/real/MEMORY.md";
         assert_eq(_daimon_mem_probed, 0, "premise: the local branch (no mneme)");
         assert(_ui_contains(memory_write_tool("{\"text\":\"x\"}"), "saved") == 1, "the model's memory_write goes through the same refusal — into the real dir it saves");
+        assert_eq(memory_write_last_ok(), 1, "...and says so to its caller (0.63.1)");
+        _mem_dir_c = "build/.thoth_t_memlink/none";
+        assert(cstr_starts_with(memory_write_tool("{\"text\":\"x\"}"), "memory_write:") == 1, "with no memory directory it fails");
+        assert_eq(memory_write_last_ok(), 0, "...and its caller can tell, without reading the words");
+        _mem_dir_c = "build/.thoth_t_memlink/real";
     } else { assert(1, "(no symlink on this target — stated)"); }
     #endif
     xunlink("build/.thoth_t_memlink/real/MEMORY.md"); xrmdir(real); xrmdir(d);
@@ -7547,16 +7618,46 @@ fn test_budget() {
     _sess_tokens = 999;
     assert_eq(budget_status(), BUDGET_TOKENS, "with BOTH exceeded, the token ceiling is the one named");
 
-    # THE MEASURABILITY WARNING (rule 3): a ceiling nothing is measuring is not a bound, and thoth says
-    # so once. `session_tokens_seen()` flips only when the gateway actually reported usage — which
-    # hoosh 2.6.4 never does on the streaming path, the DEFAULT path.
-    budget_reset_warned();
-    _sess_tokens = 0; _sess_tokens_seen = 0; _sess_cost_micro = 0; _sess_cost_seen = 0; _sess_cost_unpriced = 0;
+    # THE MEASURABILITY WARNING (rule 3): a ceiling over a tally that does not move is not a bound, and thoth says so, once. 0.63.1: but only when a
+    # reply came with no count. It stood in /state before the first one, and after a turn that never reached the gateway.
+    var sv_st = _cfg_hoosh_stream; _cfg_hoosh_stream = 1;
+    var zeros = "{\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0,\"cost_micro_usd\":0}}";
+    var why = "no reply so far came with a token count. One that broke off has none. Some servers, and hoosh before 2.8.0, count only with [hoosh].stream = false";
+    budget_reset_warned(); session_reset();
     _cfg_budget_tokens = 1000; _cfg_budget_cost_micro = 0 - 1;
-    assert_eq(budget_status(), BUDGET_OK, "an unmeasured budget never fires — which is exactly the hazard");
-    assert_eq(session_tokens_seen(), 0, "...because no usage was ever reported");
+    feed_init(); out_mode_set(OUT_RING);
+    budget_warn_unmeasured(); cmd_state();
+    feed_flush_pending(); out_mode_set(OUT_FD1);
+    assert_eq(_mid_feed_plain_count("[budget]"), 0, "no reply yet: nothing to warn of");
+    assert_eq(_mid_feed_plain_count("  budget  : 0 / 1000 tokens  — nothing counted yet"), 1, "...and /state says that and no more");
+    var priced = conv_cost_count(conv_active());
+    _hoosh_account_usage(bayan_json_v_parse_buf(zeros, strlen(zeros)));
+    hoosh_cost_settle(priced, 5);
+    assert_eq(session_tokens_seen(), 0, "zeros are no count: hoosh writes them where the server gave none");
+    assert_eq(conv_cost_known(conv_active()), 0, "...and no cost");
+    assert_eq(budget_status(), BUDGET_OK, "an uncounted budget never fires, which is the hazard");
+    feed_init(); out_mode_set(OUT_RING);
+    budget_warn_unmeasured(); budget_warn_unmeasured(); cmd_state();
+    feed_flush_pending(); out_mode_set(OUT_FD1);
+    assert_eq(_mid_feed_plain_count("  [budget] is not enforced — "), 1, "a reply without a count: said, once");
+    assert_eq(_mid_feed_plain_count("  budget  : 0 / 1000 tokens  — NOT ENFORCED: "), 1, "...and /state says it");
+    assert_eq(_mid_feed_plain_count(why), 2, "...both with the reasons");
+    _cfg_hoosh_stream = 0;
+    feed_init(); out_mode_set(OUT_RING);
+    cmd_state();
+    feed_flush_pending(); out_mode_set(OUT_FD1);
+    assert_eq(_mid_feed_plain_count("NOT ENFORCED: no reply so far came with a token count"), 1, "unstreamed already: the same");
+    assert_eq(_mid_feed_plain_count("stream = false"), 0, "...without the advice to turn streaming off");
+    _cfg_hoosh_stream = sv_st;
+    session_reset();
+    assert_eq(budget_uncounted(), 0, "a reset starts over");
+    conv_cost_unmeasured();
+    assert_eq(budget_uncounted(), 1, "premise: a reply without a count");
     session_add_tokens(5);
     assert_eq(session_tokens_seen(), 1, "one real usage figure flips _seen and the tally starts moving");
+    assert_eq(budget_uncounted(), 0, "...and a ceiling can be reached");
+    assert_eq(budget_reach(), 1, "...late, because the first reply is not in it");
+    session_reset(); session_add_tokens(5);
 
     # 0.52.6 (audit E6): a priced turn, then a switch to an unpriced model — the cost tally freezes, and it is said once
     budget_reset_warned();
@@ -7574,9 +7675,147 @@ fn test_budget() {
     assert_eq(_mid_feed_plain_count("[budget] this model is unpriced"), 1, "a priced session that meets an unpriced model is told, once (it was silent, 0.52.5)");
     assert(_mid_feed_plain_count("PARTLY UNPRICED") >= 1, "...and /state's budget row says so");
 
-    _sess_tokens = 0; _sess_tokens_seen = 0; _sess_cost_micro = 0; _sess_cost_seen = 0; _sess_cost_unpriced = 0;
+    session_reset();
     _cfg_budget_tokens = 0 - 1; _cfg_budget_cost_micro = 0 - 1;
     budget_reset_warned();
+    return 0;
+}
+
+# test_budget_partly (0.63.1): a ceiling some replies are not counted against. One counted reply used to end every warning, and one with no count was called
+# unpriced, or nothing.
+fn _t_budget_say(rows) {               # what the end of `rows` turns, and /state, put in the feed
+    feed_init(); out_mode_set(OUT_RING);
+    while (rows > 0) { budget_warn_unmeasured(); rows = rows - 1; }
+    cmd_state();
+    feed_flush_pending(); out_mode_set(OUT_FD1);
+    return 0;
+}
+fn test_budget_partly() {
+    test_group("a budget that counts only a part (budget.cyr, commands.cyr, 0.63.1)");
+    var s_bt = _cfg_budget_tokens; var s_bc = _cfg_budget_cost_micro; var s_st = _cfg_hoosh_stream; var s_sa = _cfg_subagent_enabled;
+    var less = ". One that broke off has none. Some servers, and hoosh before 2.8.0, count only with [hoosh].stream = false";
+    _cfg_hoosh_stream = 1; _cfg_subagent_enabled = 1;
+    _cfg_budget_tokens = 1000; _cfg_budget_cost_micro = 0 - 1;
+    budget_reset_warned(); session_reset();
+    session_add_tokens(100);
+    _t_budget_say(1);
+    assert_eq(_mid_feed_plain_count("[budget] is"), 0, "every reply counted: nothing is said");
+    assert_eq(_mid_feed_plain_count("  budget  : 100 / 1000 tokens"), 1, "premise: the row");
+    assert_eq(_mid_feed_plain_count("PARTLY") + _mid_feed_plain_count("uncounted"), 0, "...nor in /state");
+    assert_eq(_mid_feed_plain_count("bounded by [budget])"), 1, "...and a delegate is bounded by it");
+    conv_cost_unmeasured();
+    _t_budget_say(2);
+    assert_eq(_mid_feed_plain_count("  [budget] is only partly enforced — 1 reply came with no token count and is not in it. One that broke off has none."), 1, "a counted reply and then one that was not: said, once");
+    assert_eq(_mid_feed_plain_count("  budget  : 100 / 1000 tokens  — PARTLY COUNTED: 1 reply came with no token count and is not in it"), 1, "...and /state says it");
+    assert_eq(_mid_feed_plain_count(less), 2, "...both with the reasons");
+    assert_eq(_mid_feed_plain_count("  tokens  : 100 total (hoosh usage, this session) — 1 uncounted response(s) omitted"), 1, "the tokens row has the number");
+    assert_eq(_mid_feed_plain_count(" — 1 uncounted response(s) omitted"), 2, "...and so has the cost row");
+    assert_eq(_mid_feed_plain_count("npriced"), 0, "...and nobody calls it unpriced");
+    assert_eq(_mid_feed_plain_count("[budget] counts only a part of it"), 1, "a delegate is not called bounded");
+    assert_eq(_mid_feed_plain_count("bounded by [budget])"), 0, "...at all");
+    conv_cost_unmeasured();
+    _t_budget_say(1);
+    assert_eq(_mid_feed_plain_count("only partly enforced"), 0, "the next one is not said again");
+    assert_eq(_mid_feed_plain_count("PARTLY COUNTED: 2 replies came with no token count and are not in it"), 1, "...but /state counts it");
+    _cfg_budget_tokens = 100;
+    _t_budget_say(0);
+    assert_eq(_mid_feed_plain_count("REACHED; turns stop here"), 1, "a ceiling that was reached says so");
+    assert_eq(_mid_feed_plain_count("PARTLY COUNTED: 2 replies"), 1, "...and that more was spent than it counted");
+    # none counted
+    budget_reset_warned(); session_reset();
+    conv_cost_unmeasured();
+    _t_budget_say(1);
+    assert_eq(_mid_feed_plain_count("[budget] is not enforced, see below"), 1, "with none counted a delegate has no bound");
+    assert_eq(_mid_feed_plain_count("  tokens  : (none reported yet — shows once hoosh returns usage) — 1 uncounted response(s) omitted"), 1, "...and the tokens row says why it is empty");
+    session_add_tokens(1);
+    _t_budget_say(1);
+    assert_eq(_mid_feed_plain_count("PARTLY COUNTED: 1 reply"), 1, "one counted since, as /compact's is on a server that counts whole replies: the rest is still missing");
+    # a cost ceiling, both ways round
+    _cfg_hoosh_stream = 0;
+    _cfg_budget_tokens = 0 - 1; _cfg_budget_cost_micro = 50000;
+    budget_reset_warned(); session_reset();
+    session_add_tokens(100); session_add_cost(10); conv_cost_unmeasured();
+    _t_budget_say(1);
+    assert_eq(_mid_feed_plain_count("  [budget] is only partly enforced — 1 reply came with no token count and is not in it."), 1, "a cost ceiling misses it just the same");
+    assert_eq(_mid_feed_plain_count("PARTLY COUNTED: 1 reply came with no token count and is not in it"), 1, "...and /state says so");
+    assert_eq(_mid_feed_plain_count("npriced") + _mid_feed_plain_count("stream = false"), 0, "...as uncounted, and without the advice it follows already");
+    session_note_unpriced();
+    _t_budget_say(2);
+    assert_eq(_mid_feed_plain_count("  [budget] this model is unpriced"), 1, "a model with no price is another matter, and is said as well");
+    assert_eq(_mid_feed_plain_count("PARTLY COUNTED: 1 reply") + _mid_feed_plain_count("PARTLY UNPRICED: 1 response"), 2, "...and /state names both");
+    budget_reset_warned(); session_reset();
+    session_add_tokens(100); session_note_unpriced();
+    _t_budget_say(1);
+    assert_eq(_mid_feed_plain_count("  [budget] cost cannot be measured for this model"), 1, "premise: no price at all");
+    assert_eq(_mid_feed_plain_count("[budget] is not enforced, see below"), 1, "...so a cost ceiling alone bounds no delegate");
+    conv_cost_unmeasured();
+    _t_budget_say(1);
+    assert_eq(_mid_feed_plain_count("  [budget] is only partly enforced — 1 reply"), 1, "...and that does not keep a missing count from being said");
+    # the words for a surface that shows no stderr
+    budget_reset_warned(); session_reset();
+    session_add_tokens(100); session_note_unpriced(); conv_cost_unmeasured();
+    out_mode_set(OUT_RING); feed_init();
+    budget_warn_unmeasured();
+    assert_eq(_ui_contains(budget_notice(), "[budget] is only partly enforced — 1 reply came with no token count and is not in it. [budget] cost cannot be measured for this model — "), 1, "both at once are one notice");
+    budget_warn_unmeasured();
+    assert_eq(budget_notice(), 0, "...of the turn it happened in");
+    out_mode_set(OUT_FD1); feed_init();
+    session_reset(); budget_reset_warned();
+    _cfg_budget_tokens = s_bt; _cfg_budget_cost_micro = s_bc; _cfg_hoosh_stream = s_st; _cfg_subagent_enabled = s_sa;
+    return 0;
+}
+
+# test_hoosh_absent (0.63.1): one reason, wherever no turn can run for want of a gateway, and the true one: a url that is in the file is not "not set".
+fn _t_absent_all(why, n) {             # every line-tier surface that says it, under one feed: `n` times in all
+    feed_init(); out_mode_set(OUT_RING);
+    _task_dispatch("x");
+    cmd_model("/model"); cmd_model("/model y"); cmd_models("/models"); cmd_reprobe(); cmd_seams();
+    session_history_append("user", "q", 1);
+    cmd_regenerate(); cmd_edit("/edit z");
+    session_history_clear();
+    feed_flush_pending();
+    out_mode_set(OUT_FD1);
+    if (_t_fd1_to("build/.thoth_absent") == 0) { _tui_pick_enter(); _tui_reprobe_note(); _t_fd1_restore(); xunlink("build/.thoth_absent"); } else { n = n - 2; }
+    assert_eq(_mid_feed_plain_count(why), n, why);
+    assert_eq(_mid_feed_plain_count("set [hoosh].url"), 0, "...and nobody has other words for it");
+    assert_streq(ev_error_text(0, 1, 0), hoosh_absent_text(), "...--events the same");
+    return 0;
+}
+fn test_hoosh_absent() {
+    test_group("why no gateway is in use (seams.cyr, 0.63.1)");
+    var s_u = _cfg_hoosh_url; var s_ub = _cfg_unbound; var s_g = _cfg_bad_g; var s_l = _cfg_bad_l; var s_po = _cfg_parse_ok; var s_hn = _cfg_held_n; var s_h = _cfg_held; var s_m = session_model();
+    _cfg_hoosh_url = 0; _cfg_unbound = 0; _cfg_bad_g = 0; _cfg_bad_l = 0; _cfg_parse_ok = 1; _cfg_held_n = 0;
+    var why = "[hoosh].url is not set. Set it in ~/.thoth/config.cyml and start thoth again";
+    _t_absent_all(why, 10);
+    assert_streq(hoosh_absent_short(), why, "beside a config notice: the same, for there is none");
+    feed_init(); out_mode_set(OUT_RING); cmd_state(); feed_flush_pending();
+    assert_eq(_mid_feed_plain_count("  hoosh   : absent — [hoosh].url is not set. Set it in"), 1, "/state's row");
+    feed_init(); cmd_dry("/dry x"); feed_flush_pending();
+    assert_eq(_mid_feed_plain_count("no gateway is in use (/seams says why)"), 1, "/dry does not guess at the reason");
+    assert_eq(_mid_feed_plain_count("[hoosh].url not set"), 0, "...");
+    # a file with a url in it that was not read
+    _cfg_bad_l = ".thoth/config.cyml, line 4: the [ is never closed";
+    out_mode_set(OUT_FD1);
+    _t_absent_all("[hoosh].url is not set, and a config was not read (.thoth/config.cyml, line 4: the [ is never closed). Repair it and start thoth again", 10);
+    # one that a /reload found since
+    _cfg_bad_l = 0;
+    _cfg_held = alloc(CFG_HELD_MAX * 8);
+    _cfg_note_held("[tron].policy"); _cfg_note_held("[hoosh].url (its token stays with the url in use)");
+    _t_absent_all("thoth started without a [hoosh].url, and the config has one now. Start thoth again (for an editor, set it in ~/.thoth/config.cyml)", 10);
+    # thoth started on a damaged config
+    _cfg_unbound = 1; _cfg_parse_ok = 0; _cfg_held_n = 0;
+    _cfg_bad_g = "~/.thoth/config.cyml, line 7: the [ is never closed";
+    _t_absent_all("~/.thoth/config.cyml, line 7: the [ is never closed — thoth is unconfigured until it is repaired and thoth is started again", 10);
+    assert_streq(hoosh_absent_short(), "the turn did not run: thoth was started without its config", "...and short where the file is named already");
+    # ...which was repaired since, with another file damaged by now
+    _cfg_parse_ok = 1; _cfg_bad_g = 0; _cfg_bad_l = ".thoth/config.cyml, line 4: the [ is never closed";
+    _t_absent_all("thoth was started without its config — start thoth again to use it", 10);
+    # ...or taken away
+    _cfg_parse_ok = 0; _cfg_bad_l = 0;
+    assert_streq(hoosh_absent_text(), why, "a damaged file that is gone: what is true without one");
+    out_mode_set(OUT_FD1); feed_init(); project_map_clear();
+    _cfg_hoosh_url = s_u; _cfg_unbound = s_ub; _cfg_bad_g = s_g; _cfg_bad_l = s_l; _cfg_parse_ok = s_po; _cfg_held_n = s_hn; _cfg_held = s_h;
+    session_set_model(s_m); session_reset();
     return 0;
 }
 

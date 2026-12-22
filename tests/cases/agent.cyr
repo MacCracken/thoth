@@ -897,7 +897,7 @@ fn test_upstream_err_sanitise() {
     var eblen = file_read_all(epath, eb, 511);
     assert(eblen > 0, "premise: the one-shot diagnostic was captured from stderr");
     if (eblen > 0) {
-        var want = "upstream HTTP 429: x?[7mERRMARK a?b?c?d\n";
+        var want = "thoth: the request was refused (HTTP 429): x?[7mERRMARK a?b?c?d\n";
         assert_eq(_t_count_sub(eb, eblen, "\x1b[7mERRMARK", strlen("\x1b[7mERRMARK")), 0, "the one-shot stderr line carries no raw escape");
         assert_eq(_t_count_sub(eb, eblen, want, strlen(want)), 1, "...and gives the provider's whole reason, defanged, on ONE line");
     }
@@ -2440,8 +2440,8 @@ fn test_project() {
     # the rc -> cause mapping. ONE source of truth: the `error` event's `message` and the one-shot stderr
     # line both read from here, so the machine channel and the human channel cannot drift into describing
     # the same failure differently.
-    assert(_ui_contains(ev_fail_text(0, 1), "no model backend wired") == 1, "seam absent wins over any rc");
-    assert(_ui_contains(ev_fail_text(502, 1), "no model backend wired") == 1, "...even with an http code present");
+    assert(streq(ev_fail_text(0, 1), hoosh_absent_text()) == 1, "seam absent wins over any rc");
+    assert(streq(ev_fail_text(502, 1), hoosh_absent_text()) == 1, "...even with an http code present");
     assert(_ui_contains(ev_fail_text(0 - 1, 0), "unreachable") == 1, "a negative rc is a transport failure");
     assert(_ui_contains(ev_fail_text(502, 0), "HTTP") == 1, "a positive rc is an HTTP failure");
 

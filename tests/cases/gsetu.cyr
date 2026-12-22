@@ -8,6 +8,8 @@ fn _tsu_clear() {
     gsu_keys_up();
     gsu_gone = 0;
     gsu_cfg_new = 0;
+    gsu_sizing = 0;
+    gsu_sized = 0;
     gsu_owed = 0;
     return 0;
 }
@@ -192,6 +194,25 @@ fn test_gsu_fit() {
     return 0;
 }
 
+fn test_gsu_size_left() {
+    test_group("a dragged edge: the next size waits until the desktop has read the one before (gsetu.cyr, 0.63.1)");
+    _tsu_clear();
+    assert_eq(gsu_size_left(500), 0, "the first size waits for nothing");
+    gsu_sized = 5000;
+    assert_eq(gsu_size_left(5000), GSU_SIZE_MS, "the one after it waits out the whole time");
+    assert_eq(gsu_size_left(5000 + GSU_SIZE_MS - 1), 1, "...to its last millisecond");
+    assert_eq(gsu_size_left(5000 + GSU_SIZE_MS), 0, "...and no longer");
+    assert_eq(gsu_size_left(5000000), 0, "a size that comes after a rest waits for nothing");
+    assert(GSU_SIZE_MS > 170, "the time is longer than the slowest frame of the desktop's that was measured");
+    gsu_sized = clock_now_ms();
+    _tsu_take(SETU_CONFIGURE, 7, 1280, 800);
+    assert_eq(gsu__mask() & GWL_WIN_EV_RESIZE, 0, "a size that has to wait is no event");
+    gsu_sized = clock_now_ms() - GSU_SIZE_MS;
+    assert((gsu__mask() & GWL_WIN_EV_RESIZE) != 0, "...until its time has come");
+    _tsu_clear();
+    return 0;
+}
+
 fn test_gkeys_fn() {
     test_group("the F keys do what the Ctrl chords do, and the hints name the ones that work (ginput.cyr, 0.63.0)");
     var t = gtree_hidden();
@@ -283,6 +304,38 @@ fn test_gsu_socket() {
     gwl_win_resize_apply(1);
     assert((gwl_win_w == 80) && (gwl_win_h == 40) && (gsu_owed == 0), "...and taken, with no frame of the old one sent at it");
     assert_eq(gwl_win_poll_events(1) & GWL_WIN_EV_RESIZE, 0, "...once");
+    # 0.63.1: the next size waits from the frame of this one, and the last one asked for is taken with nothing more said
+    t0 = clock_now_ms();
+    assert(gsu_sized == 0, "a size with no frame yet starts no wait");
+    gwl_win_present_commit(1, 0, 0, 80, 40);
+    assert(gsu_sized >= t0, "...its first frame does");
+    var at = gsu_sized;
+    gwl_win_present_commit(1, 0, 0, 80, 40);
+    assert_eq(gsu_sized, at, "...and the frames after it, in the same buffer, do not start it again");
+    setu_send(peer, setu_configure(7, 90, 45, 0));
+    setu_send(peer, setu_configure(7, 96, 48, 0));
+    t0 = clock_now_ms();
+    gsu_sized = t0;
+    while (((gwl_win_poll_events(1) & GWL_WIN_EV_RESIZE) == 0) && ((clock_now_ms() - t0) < 3000)) { gwl_win_wait(1, 5000); }
+    var dt = clock_now_ms() - t0;
+    assert((dt >= GSU_SIZE_MS) && (dt < 3000), "two sizes right behind it wait, and then wake the wait themselves");
+    gwl_win_resize_apply(1);
+    assert((gwl_win_w == 96) && (gwl_win_h == 48), "...the last of the two is the one taken");
+    # a frame of the new size that could not be written: the old buffer stands, and the wait starts when the frame does go
+    var pb = gsu_buf;
+    gsu_buf = 0;
+    gwl_win_present_commit(1, 0, 0, 96, 48);
+    gsu_buf = pb;
+    assert((gsu_owed == 1) && (gsu_sized == t0), "a new size's frame that did not go is owed, and starts no wait");
+    t0 = clock_now_ms();
+    while ((gsu_owed == 1) && ((clock_now_ms() - t0) < 3000)) { gwl_win_wait(1, 50); }
+    assert((gsu_owed == 0) && (gsu_sized >= t0), "...sent again, it does");
+    # leaving: the size that waits is taken before the last frame, and one that comes after it is nothing
+    setu_send(peer, setu_configure(7, 100, 50, 0));
+    gsu_sized = clock_now_ms();
+    gwl_win_poll_events(1);
+    assert((gwl_win_size_last(1) == 1) && (gwl_win_w == 100) && ((clock_now_ms() - gsu_sized) >= GSU_SIZE_MS), "the last frame has the size asked for last, and waits for it as any other");
+    assert_eq(gwl_win_size_last(1), 0, "...and there is none to take twice");
     sys_close(peer);
     assert_eq(gwl_win_wait(1, 1000), 1, "a compositor that goes wakes the wait");
     assert_eq(gwl_win_poll_events(1), GWL_WIN_EV_CLOSE, "...and closes the window");

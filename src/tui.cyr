@@ -1697,7 +1697,7 @@ fn _tui_pick_apply(id) {
 fn _tui_pick_enter() {
     if (config_hoosh_configured() == 0) {
         out_mode_set(OUT_RING);
-        ui_emit(ROLE_RED, "model picker: "); ui_emit(ROLE_FAINT, "hoosh absent — set [hoosh].url in .thoth/config.cyml");
+        ui_emit(ROLE_RED, "model picker: "); ui_emit(ROLE_FAINT, "hoosh absent — "); ui_emit(ROLE_FAINT, hoosh_absent_text());
         feed_flush_pending(); out_mode_set(OUT_FD1);
         tui_relayout();
         return 0;
@@ -1747,7 +1747,7 @@ fn _tui_greet_show() {
 fn _tui_reprobe_note() {
     _tui_reprobing = 0;
     out_mode_set(OUT_RING);
-    if (config_hoosh_configured() == 0) { ui_emit(ROLE_RED, "hoosh: absent"); ui_emit(ROLE_FAINT, " — set [hoosh].url in .thoth/config.cyml"); }
+    if (config_hoosh_configured() == 0) { ui_emit(ROLE_RED, "hoosh: absent"); ui_emit(ROLE_FAINT, " — "); ui_emit(ROLE_FAINT, hoosh_absent_text()); }
     elif (hoosh_health() == HOOSH_HEALTH_UP) { ui_emit(ROLE_GREEN, "hoosh: reachable"); }
     else { ui_emit(ROLE_RED, "hoosh: unreachable"); ui_emit(ROLE_FAINT, " — "); emit(config_hoosh_url()); }
     feed_flush_pending();
@@ -2252,7 +2252,7 @@ fn _tui_net_poll() {
 # and the shell it left behind took no typing. The floor sets no handlers (lib has signal_ignore and signal_default only), so they
 # are blocked for the session and read from a signalfd, as SIGWINCH and SIGINT are. The event loop sees them at once; a wait
 # sees them through the surface poll, which raises the stop, so a turn ends and the loop leaves through its one teardown. A
-# signal someone ignored (nohup) is discarded by the kernel and never reaches the fd. Exit status 128 + the signal.
+# signal someone ignored before starting thoth reaches the fd too: Linux queues a blocked signal, ignored or not. Exit status 128 + the signal.
 var _sigterm_fd = 0 - 1;
 var _tui_term_sig = 0;            # the signal that ended the session, once read
 var TUI_TERM_MASK = 16385;        # bits 0 and 14: signals 1 (HUP) and 15 (TERM)

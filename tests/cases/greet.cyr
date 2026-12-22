@@ -394,6 +394,16 @@ fn test_greet() {
             assert(streq(greet_span_text(6, 0), "config ") == 1, "...then the config row");
         }
     }
+    # 0.63.1: the address line with no url, and with one that a /reload found after the start
+    var _gu = _cfg_hoosh_url; var _gub = _cfg_unbound; var _gpo = _cfg_parse_ok; var _ghn = _cfg_held_n;
+    _cfg_hoosh_url = 0; _cfg_unbound = 0; _cfg_parse_ok = 1; _cfg_held_n = 0;
+    greet_build(0);
+    assert_streq(greet_span_text(4, 0), "hoosh @ (unset) — no [hoosh].url in ", "no url in the config: the address line says which file lacks it");
+    _cfg_note_held("[hoosh].url (its token stays with the url in use)");
+    greet_build(0);
+    assert_streq(greet_span_text(4, 0), "hoosh @ (unset) — start thoth again to use the url in ", "...and once a /reload found one there, what to do");
+    _cfg_hoosh_url = _gu; _cfg_unbound = _gub; _cfg_parse_ok = _gpo; _cfg_held_n = _ghn;
+    greet_build(0);
     var _cfg_rows = 0;
     var _cr = 4;
     while (_cr < greet_rows()) { if (greet_row_spans(_cr) > 0) { if (streq(greet_span_text(_cr, 0), "config ") == 1) { _cfg_rows = _cfg_rows + 1; } } _cr = _cr + 1; }

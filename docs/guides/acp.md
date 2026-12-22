@@ -19,7 +19,21 @@ Point your editor's custom-agent setting at the binary. In Zed:
 thoth reads the same `~/.thoth/config.cyml` as everywhere else, so `[hoosh]`, `[daimon]` and `[tron]` need no editor settings. A project's
 `.thoth/config.cyml` is read from the session's directory and may only tighten. Its stderr is the editor's log.
 
-**To keep sessions after the editor or thoth restarts,** set `[session].file` to an absolute path in `~/.thoth/config.cyml`, as the terminal
+`[hoosh].url` is taken once, when the editor starts thoth, and before any session names its directory: set it in `~/.thoth/config.cyml`. Without one
+every prompt ends in an error that says so.
+
+A config file with a string or an array that is never closed is named in the conversation at the next prompt, with the line, and so is one of your
+own that thoth may not read. What thoth had loaded before stays in use; of a project's file that was damaged from the first, what can be read is
+used. If your own file is damaged when thoth starts, no prompt can run until you have repaired it and started thoth again: restart the agent in the
+editor.
+
+A session in another directory is refused, and the error says why, when the settings in use are not the ones for that directory:
+
+- Your own file is damaged, and thoth still has the settings of another project, or the new directory has a config file of its own. The error names the
+  damaged file and the line. The project whose settings are in use goes on.
+- There is no config file for the new directory, in `~/.thoth/` neither, and thoth has another project's settings.
+
+**To keep sessions after the editor or thoth restarts,** set `[session].file` to an absolute or `~/` path in `~/.thoth/config.cyml`, as the terminal
 uses it. The editor's sessions go into the same store as your terminal conversations, so a thread started in the editor shows in `/conversations`,
 and one continued in the terminal loads in the editor with what was added. Without the setting, sessions last as long as the process. A relative
 path is refused here, and thoth says so on stderr: this process moves into each session's directory, and would write the store into whichever
@@ -29,7 +43,7 @@ project it was in last ([ADR-0029](../adr/0029-an-editors-session-is-a-conversat
 
 | You do | The editor sees |
 |---|---|
-| Send a prompt | The reply as it streams, and reasoning as thought |
+| Send a prompt | The reply as it streams, and the model's thinking as thought, when its provider sends it |
 | Mention a file in the session's directory | The file attached, as an `@mention` typed in the TUI would be |
 | Let the model use a tool | A tool call with its kind, its location and its arguments, then its result |
 | Reach a gated action | A permission request: allow once, allow for this session, or reject |
@@ -53,8 +67,11 @@ use.
   one unless `[hoosh].context_tokens` says otherwise, and short of a smaller one, to leave room for the answer. So a full gauge means that the oldest work is about to be left out. For a session reopened in a new
   process, the first figure leaves out the instructions and the tools until its first prompt.
 - **The cost** is everything the session has come to, in US dollars: every front end's part in it, summaries and delegates included. It is priced by your `[pricing]` table, or by the gateway's own figure. With
-  `[session].file` it is kept with the session. Only the whole is shown. Once a reply came with no price or no count of its tokens (a local model, for example), or if the session is older than 0.62.5, the cost is
-  sent as unknown and stays so. A reply you stopped is not in the sum, because the gateway does not say what it used.
+  `[session].file` it is kept with the session. Only the whole is shown. Once a reply came with no price or no count of its tokens (a local model, for example, or a reply that was cut off), or if the session is
+  older than 0.62.5, the cost is sent as unknown and stays so. A round of tools inside a turn counts as a reply here. A reply you stopped is not in the sum, because the gateway does not say what it used.
+
+**A budget.** When `[budget]` is set and replies come with no count of their tokens, or with no price for a cost ceiling, the ceiling is not enforced or
+only partly. thoth says which, once, under the first reply it happens on. `/state` says it for as long as it is true.
 
 **Slash commands.** The editor offers thoth's commands after a `/`:
 
@@ -89,12 +106,14 @@ tells the model you did not answer, and it goes on with an assumption it states.
 | Stop reason | Why |
 |---|---|
 | `end_turn` | The model finished |
-| `max_tokens` | The reply hit the output ceiling, or the session's budget ran out; the reason is said in the reply |
+| `max_tokens` | The reply hit the output ceiling or filled the context window, or the session's budget ran out, which the reply then says |
 | `max_turn_requests` | The iteration limit or the work-set limit stopped the loop; the reason is said in the reply |
-| `refusal` | The provider refused |
+| `refusal` | The model declined, or its provider's safety filter ended the reply |
 | `cancelled` | You stopped it |
 
-A turn that failed, or came back with no reply and no reason, is a JSON-RPC error and claims no stop reason.
+A turn that failed is a JSON-RPC error and claims no stop reason. So is one whose reply was cut off part way, was refused with an error, or was
+only a thought. The error's message says what happened, with the provider's own status and reason when it gave them. What had arrived of a reply
+that was cut stays in the session.
 
 ## What it does not do yet
 

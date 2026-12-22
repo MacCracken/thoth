@@ -163,10 +163,52 @@ fn seam_cap_full(id) {
     return "?";
 }
 
+# --- why no gateway is in use (0.63.1) -----------------------------------------------------------------------------------------
+#
+# One place for the words, whichever surface says them: a file can have the url and be damaged, or have got it after thoth started, and "set [hoosh].url"
+# is no help then. The url is taken at the start and kept (config_reload_keep), so every one of them ends in a new start.
+var HOOSH_ABSENT_CAP = 1200;
+var _hoosh_absent_buf = 0;
+# _hoosh_url_late: 1 when the last /reload found a url in the config that this process does not use.
+fn _hoosh_url_late() {
+    var i = 0;
+    while (i < config_held_count()) { if (cstr_starts_with(config_held_at(i), "[hoosh].url") == 1) { return 1; } i = i + 1; }
+    return 0;
+}
+fn hoosh_absent_text() {
+    if (_hoosh_absent_buf == 0) { _hoosh_absent_buf = alloc(HOOSH_ABSENT_CAP); }
+    var b = _hoosh_absent_buf;
+    var o = 0;
+    var i = 2;                                       # repaired since the start, or else the file that is damaged
+    if (config_bad_at(i) == 0) { i = 0; }
+    if (config_bad_at(i) == 0) { i = 1; }
+    var bad = config_bad_at(i);
+    if ((bad != 0) && (config_unbound() == 1)) {
+        o = _append_cstr_cap(b, 0, HOOSH_ABSENT_CAP, bad);
+        o = _append_cstr_cap(b, o, HOOSH_ABSENT_CAP, " — ");
+        o = _append_cstr_cap(b, o, HOOSH_ABSENT_CAP, config_bad_so(i));
+    } elif (bad != 0) {
+        o = _append_cstr_cap(b, 0, HOOSH_ABSENT_CAP, "[hoosh].url is not set, and a config was not read (");
+        o = _append_cstr_cap(b, o, HOOSH_ABSENT_CAP, bad);
+        o = _append_cstr_cap(b, o, HOOSH_ABSENT_CAP, "). Repair it and start thoth again");
+    } elif (_hoosh_url_late() == 1) {
+        o = _append_cstr_cap(b, 0, HOOSH_ABSENT_CAP, "thoth started without a [hoosh].url, and the config has one now. Start thoth again (for an editor, set it in ~/.thoth/config.cyml)");
+    } else {
+        o = _append_cstr_cap(b, 0, HOOSH_ABSENT_CAP, "[hoosh].url is not set. Set it in ~/.thoth/config.cyml and start thoth again");
+    }
+    store8(b + o, 0);
+    return b;
+}
+# hoosh_absent_short: the same where the damaged file is named beside it already: under the window's feed, before an editor's error, above one-shot's.
+fn hoosh_absent_short() {
+    if (config_unbound() == 1) { return "the turn did not run: thoth was started without its config"; }
+    return hoosh_absent_text();
+}
+
 # seam_cap_fallback: what stands in when the seam is NOT at FULL — the honest
 # degraded/absent behaviour. "n/a" for the always-native vendored seams.
 fn seam_cap_fallback(id) {
-    if (id == SEAM_HOOSH) { return "absent: no model turns - local REPL commands only (set [hoosh].url)"; }
+    if (id == SEAM_HOOSH) { return "absent: no model turns - local REPL commands only"; }
     if (id == SEAM_DAIMON) { return "absent: no tools - /tools, /call, the agentic loop report absent"; }
     if (id == SEAM_BOTE) { return "n/a: vendored, native by construction"; }
     if (id == SEAM_TRON) { return "degraded: built-in fail-closed confirm gate (deny/prompt); never silent allow"; }
@@ -225,7 +267,9 @@ fn cmd_seams() {
             ui_emit(ROLE_GREEN, seam_cap_full(i)); oprintln("");
         } else {
             ui_emit(ROLE_FAINT, "      now:      ");
-            ui_emit(ROLE_MUTED, seam_cap_fallback(i)); oprintln("");
+            ui_emit(ROLE_MUTED, seam_cap_fallback(i));
+            if (i == SEAM_HOOSH) { ui_emit(ROLE_MUTED, ": "); ui_emit(ROLE_MUTED, hoosh_absent_text()); }
+            oprintln("");
         }
         i = i + 1;
     }

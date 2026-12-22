@@ -418,6 +418,77 @@ fn test_acp_prompt() {
     _at_say("x");
     assert_eq(_at_has("The 2 MCP server(s)"), 1, "unused MCP servers are said at the first prompt");
     assert_eq(_acp_mcp_unused, 0, "...once");
+    # 0.63.1: a config file that was not used: an editor may show no stderr
+    var cfp = _cfg_parse_ok; var cub = _cfg_unbound;
+    _cfg_bad_g = "/h/.thoth/config.cyml, line 7: the [ is never closed"; _cfg_parse_ok = 0; _cfg_unbound = 0;
+    _at_clear(); _at_say("a");
+    assert_eq(_at_has("line 7: the [ is never closed"), 1, "a damaged config is told in the conversation");
+    assert_eq(_at_has("the config loaded before stays in use"), 1, "...with what follows from it");
+    _at_clear(); _at_say("b");
+    assert_eq(_at_has("never closed"), 0, "...once for each time it was read");
+    _cfg_unbound = 1;
+    _at_clear(); _at_say("c");
+    _at_clear(); _at_say("d");
+    assert((_at_has("line 7: the [ is never closed") == 1) && (_at_has("thoth is unconfigured until it is repaired and thoth is started again") == 1), "...but at every prompt when none can run for it");
+    _cfg_bad_g = 0; _cfg_parse_ok = 1;
+    _at_clear(); _at_say("e");
+    _at_clear(); _at_say("f");
+    assert((_at_has("thoth was started without its config") == 1) && (_at_has("start thoth again to use it") == 1), "...and when it was repaired since");
+    _cfg_parse_ok = cfp; _cfg_unbound = cub;
+    return 0;
+}
+
+# test_acp_config_refused (0.63.1): a directory whose own config could not be read into use is refused, with the reason, by every request that enters one.
+fn _at_enter(method, cwd) {
+    var b = alloc(1024);
+    var o = _append_cstr_cap(b, 0, 1024, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"");
+    o = _append_cstr_cap(b, o, 1024, method);
+    o = _append_cstr_cap(b, o, 1024, "\",\"params\":{\"sessionId\":\"");
+    o = _append_cstr_cap(b, o, 1024, _at_sid());
+    o = _append_cstr_cap(b, o, 1024, "\",\"mcpServers\":[],\"cwd\":\"");
+    o = _append_cstr_cap(b, o, 1024, cwd);
+    o = _append_cstr_cap(b, o, 1024, "\"}}");
+    store8(b + o, 0);
+    _at_clear();
+    acp_test_line(b);
+    return 0;
+}
+fn test_acp_config_refused() {
+    test_group("acp: a directory is not entered on another one's config (acp.cyr, 0.63.1)");
+    _at_session();
+    var sg = _cfg_gpath_c; var sgd = _cfg_gpath_done; var sl = _cfg_lpath_c; var sld = _cfg_lpath_done;
+    var sp = _cfg_parse_ok; var son = _cfg_local_on; var sub = _cfg_unbound;
+    assert(streq(_acp_cwd_why("could not enter cwd"), "could not enter cwd") == 1, "a directory that cannot be entered says so");
+    _cfg_gpath_c = "/h/.thoth/config.cyml"; _cfg_gpath_done = 1; _cfg_lpath_c = 0; _cfg_lpath_done = 1;
+    _cfg_in_dir = "/a"; _cfg_dir = "/tmp"; _cfg_local_on = 1; _cfg_parse_ok = 0; _cfg_unbound = 0;
+    _cfg_bad_g = "~/.thoth/config.cyml, line 7: the [ is never closed";
+    var why = "\"message\":\"~/.thoth/config.cyml, line 7: the [ is never closed\"";
+    _at_enter("session/new", "/usr");
+    assert_eq(_at_has(why), 1, "session/new: refused, and the error names the file and the line");
+    assert_eq(_at_has("sessionId"), 0, "...with no session");
+    _at_enter("session/load", "/usr");
+    assert_eq(_at_has(why), 1, "session/load likewise");
+    _at_enter("session/resume", "/usr");
+    assert_eq(_at_has(why), 1, "session/resume likewise");
+    _at_clear(); _at_say("a");
+    assert_eq(_at_has(why), 1, "a prompt in a session of another directory likewise");
+    _at_clear(); _at_say("b");
+    assert_eq(_at_has(why), 1, "...and the next one: a refused directory was not entered");
+    _cfg_bad_g = 0; _cfg_bad_l = ".thoth/config.cyml, line 2: the [ is never closed";
+    _at_enter("session/new", "/usr");
+    assert_eq(_at_has("\"message\":\".thoth/config.cyml, line 2: the [ is never closed\""), 1, "the project's own file, when that is the damaged one");
+    _cfg_local_on = 0; _cfg_lpath_c = ".thoth/config.cyml"; _cfg_unbound = 1;
+    _at_enter("session/new", "/usr");
+    assert_eq(_at_has("line 2: the [ is never closed; thoth is unconfigured until it is repaired and thoth is started again\""), 1, "...and that a repair is not enough, when thoth was started on it");
+    _cfg_unbound = 0; _cfg_local_on = 1; _cfg_parse_ok = 1;
+    _cfg_gpath_c = 0; _cfg_lpath_c = 0;
+    _at_enter("session/new", "/usr");
+    assert_eq(_at_has("there is no config file for this directory, and the settings in use are another project's"), 1, "no config at all: that is said, and not what was wrong with some other file");
+    _cfg_in_dir = 0; _cfg_dir = 0; _cfg_bad_l = 0;
+    _at_enter("session/new", "/usr");
+    assert_eq(_at_has("sessionId"), 1, "with nothing left over it is opened");
+    _cfg_gpath_c = sg; _cfg_gpath_done = sgd; _cfg_lpath_c = sl; _cfg_lpath_done = sld;
+    _cfg_parse_ok = sp; _cfg_local_on = son; _cfg_unbound = sub;
     return 0;
 }
 
@@ -2193,6 +2264,7 @@ fn test_acp() {
     test_acp_routing();
     test_acp_sessions();
     test_acp_prompt();
+    test_acp_config_refused();
     test_acp_turn();
     test_acp_permission();
     test_acp_seams();

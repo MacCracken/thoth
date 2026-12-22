@@ -591,11 +591,30 @@ fn _acp_enter_cwd(path) {
     if (_acp_tap == 0) {
         project_root_moved(path);                             # the model is told where it is, and the config's depth is measured from here
         persona_sys_invalidate();                             # the system prompt holds that clause
-        config_root_moved();
+        config_root_moved(path);
         memory_invalidate();                                  # AGENTS.md and .thoth/memory are this directory's
         cmd_reload();                                         # OUT_NULL: quiet. The same rules: a project may only tighten
     }
+    # 0.63.1: with no config to read here, the last one stays in use: it may hold the layer of the project just left, or lack this one's guards.
+    if (config_left_over() == 1) { _acp_cwd_now = 0; return 0; }
     return 1;
+}
+# _acp_cwd_why: why a directory was refused. `plain` when it could not be entered; else the damaged file and its line, or that there is none.
+var _acp_why[128];
+fn _acp_cwd_why(plain) {
+    if (config_left_over() == 0) { return plain; }
+    if ((config_global_path() == 0) && (config_local_path() == 0)) {
+        return "there is no config file for this directory, and the settings in use are another project's. Settings for every project go in ~/.thoth/config.cyml";
+    }
+    var i = 0;
+    if (config_bad_at(0) == 0) { i = 1; }
+    if (config_bad_at(i) == 0) { return plain; }
+    if (config_unbound() == 0) { return config_bad_at(i); }
+    var o = _append_cstr_cap(&_acp_why, 0, 1024, config_bad_at(i));           # repairing the file is not enough for this process
+    o = _append_cstr_cap(&_acp_why, o, 1024, "; ");
+    o = _append_cstr_cap(&_acp_why, o, 1024, config_bad_so(i));
+    store8(&_acp_why + o, 0);
+    return &_acp_why;
 }
 # _acp_take_cwd: the session's directory from params, checked as session/new always checked it, or 0 with the error sent. `need_mcp` 1: mcpServers
 # must be there (session/new, session/load); 0: it may be left out (session/resume). Offered servers are counted, to be said once.
@@ -617,7 +636,7 @@ fn _acp_take_cwd(params, need_mcp, what) {
 fn _acp_session_new(params) {
     var cwd = _acp_take_cwd(params, 1, "session/new needs a cwd");
     if (cwd == 0) { return 0; }
-    if (_acp_enter_cwd(cwd) == 0) { _acp_error(ACP_E_INTERNAL, "could not enter cwd"); return 0; }
+    if (_acp_enter_cwd(cwd) == 0) { _acp_error(ACP_E_INTERNAL, _acp_cwd_why("could not enter cwd")); return 0; }
     var ci = conv_new();
     conv_set_cwd(ci, cwd);
     var id = conv_uid_of(ci);                                 # the conversation's own id, which the store keeps
@@ -988,8 +1007,9 @@ fn _acp_say_fenced(p, n) {
     _acp_chunk("agent_message_chunk", &fb, f);
     return 0;
 }
-# _acp_run_cmd: command `ci` on its line (NUL-terminated, the prompt's first line). Returns the stop reason, or 0 when a turn it ran failed.
-fn _acp_run_cmd(ci, line, rest) {
+# _acp_run_cmd: command `ci` on its line (NUL-terminated, the prompt's first line). Returns the stop reason, or 0 when a turn it ran failed, with that
+# turn's rc at `prc`: the reason told is the one a prompt that failed so would get (0.63.1).
+fn _acp_run_cmd(ci, line, rest, prc) {
     var arg = arg_after(line);
     if ((ci == 8) && (arg != 0)) {
         if ((strlen(arg) >= 5) && (memeq(arg, "trust", 5) == 1)) {
@@ -1005,9 +1025,10 @@ fn _acp_run_cmd(ci, line, rest) {
     }
     if (ci == 3) {                                                # /retry: a turn, streamed as one
         if (session_last_user_index() < 0) { _acp_say("Nothing to retry: nothing has been said in this session yet."); return "end_turn"; }
-        if (seam_status(SEAM_HOOSH) == SEAM_ABSENT) { _acp_say("No model is wired ([hoosh].url), so there is nothing to retry with. The last reply is kept."); return "end_turn"; }
+        if (seam_status(SEAM_HOOSH) == SEAM_ABSENT) { _acp_say("Nothing to retry with ("); _acp_say(hoosh_absent_short()); _acp_say("). The last reply is kept."); return "end_turn"; }
         agent_stop_why_clear();
         var rc = cmd_regenerate();
+        store64(prc, rc);
         var stop = _acp_stop_reason(rc);
         var why = agent_stop_why();
         if ((stop != 0) && (why != 0) && (streq(stop, "cancelled") == 0)) { _acp_say("\n\n"); _acp_say(why); }
@@ -1431,7 +1452,7 @@ fn _acp_session_open(params, replay) {
     if (cwd == 0) { return 0; }
     var ci = _acp_conv_find(sf);
     if (ci < 0) { return _acp_no_session(sf); }
-    if (_acp_enter_cwd(cwd) == 0) { _acp_error(ACP_E_INTERNAL, "could not enter cwd"); return 0; }
+    if (_acp_enter_cwd(cwd) == 0) { _acp_error(ACP_E_INTERNAL, _acp_cwd_why("could not enter cwd")); return 0; }
     ci = _acp_conv_of(sf);                                    # entering re-reads the config, which moves nothing in the store; asked again all the same
     if (ci < 0) { return _acp_no_session(sf); }
     conv_switch(ci);
@@ -1765,6 +1786,19 @@ fn _acp_run_turn(text) {
     if (_acp_turn_fn != 0) { return fncall1(_acp_turn_fn, text); }
     return cmd_task(text);
 }
+# _acp_say_config (0.63.1): a config file that was not used, once for each time it was read: the editor may show no stderr. At every prompt when
+# none can run for it, or the prompt's own error is all there is.
+var _acp_bad_said[3];                # pointers: a load that finds a fault again makes a new string
+fn _acp_say_config() {
+    var i = 0;
+    while (i < CFG_BAD_N) {
+        var s = config_bad_at(i);
+        if ((s != 0) && ((s != load64(&_acp_bad_said + i * 8)) || (config_unbound() == 1))) { _acp_say("("); _acp_say(s); _acp_say("; "); _acp_say(config_bad_so(i)); _acp_say(".)\n\n"); }
+        store64(&_acp_bad_said + i * 8, s);
+        i = i + 1;
+    }
+    return 0;
+}
 fn _acp_prompt(params) {
     var sf = _acp_str_field(params, "sessionId");
     var si = _acp_conv_find(sf);
@@ -1775,7 +1809,7 @@ fn _acp_prompt(params) {
     if (_acp_prompt_text(blocks) == 0) { return 0; }
     var cwd = _fs_root_from(conv_cwd(si));                    # the store is a door too: the directory it names is checked as a client's is
     if ((cwd == 0) || (is_dir(str_from(cwd)) == 0)) { _acp_error(ACP_E_INTERNAL, "the session's directory is gone"); return 0; }
-    if (_acp_enter_cwd(cwd) == 0) { _acp_error(ACP_E_INTERNAL, "could not enter the session's cwd"); return 0; }
+    if (_acp_enter_cwd(cwd) == 0) { _acp_error(ACP_E_INTERNAL, _acp_cwd_why("could not enter the session's cwd")); return 0; }
     si = _acp_conv_of(sf);
     if (si < 0) { return _acp_no_session(sf); }
     # The id is copied already, and the prompt text is in its own buffer: the turn reads other messages through the turn arena from here on.
@@ -1795,6 +1829,7 @@ fn _acp_prompt(params) {
         _acp_chunk("agent_message_chunk", &m, o);
         _acp_mcp_unused = 0;
     }
+    _acp_say_config();
     # The id register outlives the turn: a message read meanwhile that needs an answer of its own goes through _acp_refuse, which puts it back.
     var rc = 0;
     var stop = 0;
@@ -1808,7 +1843,7 @@ fn _acp_prompt(params) {
         store8(_acp_ptext + fl, 0);
         var e = fl;
         while ((e > 0) && ((load8(_acp_ptext + e - 1) == 32) || (load8(_acp_ptext + e - 1) == 9))) { e = e - 1; store8(_acp_ptext + e, 0); }
-        stop = _acp_run_cmd(cmd, _acp_ptext, rest);
+        stop = _acp_run_cmd(cmd, _acp_ptext, rest, &rc);
     } else {
         rc = _acp_run_turn(_acp_ptext);
         var why = agent_stop_why();
@@ -1818,6 +1853,7 @@ fn _acp_prompt(params) {
             _acp_say(why);
         }
     }
+    if (budget_notice() != 0) { _acp_say("\n\n("); _acp_say(budget_notice()); _acp_say(")"); budget_notice_clear(); }      # 0.63.1: the editor may show no stderr
     if ((sess_persist_active() == 1) && (conv_cost_unsaved(conv_active()) == 1)) {              # 0.62.5: a recap, or a turn that failed, was paid for after the save
         if (vec_len(conv_msgs(conv_active())) > 0) { sess_persist_save(); }
     }
@@ -1827,6 +1863,7 @@ fn _acp_prompt(params) {
     _acp_busy = 0;
     _acp_sid = 0;
     if (stop == 0) {
+        if (seam_status(SEAM_HOOSH) == SEAM_ABSENT) { _acp_error(ACP_E_INTERNAL, hoosh_absent_short()); return 0; }      # 0.63.1: read "no completion returned"
         _acp_error(ACP_E_INTERNAL, ev_error_text(rc, 0, hoosh_finish_known()));
         return 0;
     }
@@ -2187,7 +2224,7 @@ fn acp_run() {
     if ((sp != 0) && (load8(sp) != 47)) {
         # A relative store names one per project, from wherever the process stands, and this process moves into every session's directory: it
         # would write every project's conversations into whichever repository it was last in.
-        emit_err("thoth acp: a relative [session].file is not used here: this process moves between projects, and would write one project's store into another. Give it an absolute path to keep sessions\n");
+        emit_err("thoth acp: a relative [session].file is not used here: this process moves between projects, and would write one project's store into another. Give it an absolute or ~/ path to keep sessions\n");
         sp = 0;
     }
     if (sp != 0) {

@@ -252,11 +252,17 @@ fn greet_build(up) {
             _greet_row();
             _greet_span(ROLE_RED, "hoosh @ "); _greet_span_clean(ROLE_RED, config_hoosh_url()); _greet_span(ROLE_RED, " (not found)");
         }
-    } elif (config_parse_ok() == 1) {
+    } elif ((config_parse_ok() == 1) && (config_unbound() == 0)) {
         _greet_span(ROLE_RED, "hoosh absent");
         _greet_row();
-        _greet_span(ROLE_RED, "hoosh @ (unset) — no [hoosh].url in "); _greet_span_clean(ROLE_RED, config_path_display(config_path()));
+        if (_hoosh_url_late() == 1) { _greet_span(ROLE_RED, "hoosh @ (unset) — start thoth again to use the url in "); }      # 0.63.1: set, and read by a /reload
+        else { _greet_span(ROLE_RED, "hoosh @ (unset) — no [hoosh].url in "); }
+        _greet_span_clean(ROLE_RED, config_path_display(config_path_used()));
         if (up == 1) { _greet_span(ROLE_MUTED, "  [default "); _greet_span_clean(ROLE_MUTED, config_hoosh_url()); _greet_span(ROLE_MUTED, " is reachable]"); }
+    } elif ((config_bad_any() == 1) || (config_unbound() == 1)) {   # 0.63.1: there is one, and it was not read: the row below says why
+        _greet_span(ROLE_RED, "config not read");
+        _greet_row();
+        _greet_span(ROLE_RED, "hoosh @ (unset)");
     } else {
         _greet_span(ROLE_RED, "no config");
         _greet_row();
@@ -280,12 +286,18 @@ fn greet_build(up) {
     if (config_parse_ok() == 1) {
         _greet_row();
         _greet_row();
-        _greet_span(ROLE_FAINT, "config "); _greet_span_clean(ROLE_FG, config_path_display(config_path()));
-        if (config_global_path() != 0) { if (config_local_path() != 0) {
+        _greet_span(ROLE_FAINT, "config "); _greet_span_clean(ROLE_FG, config_path_display(config_path_used()));
+        if (config_global_path() != 0) { if ((config_local_path() != 0) && (config_bad_at(1) == 0)) {
                 _greet_span(ROLE_FAINT, " + "); _greet_span_clean(ROLE_FG, config_path_display(config_global_path()));
                 _greet_row();                                # 0.49.0: the rule on its own row, so the box never wraps mid-parenthesis
                 _greet_span(ROLE_FAINT, "local wins per key; /state shows both");
             } }
+    }
+    elif (config_bad_any() == 1) { _greet_row(); }
+    var bi = 0;
+    while (bi < CFG_BAD_N) {
+        if (config_bad_at(bi) != 0) { _greet_row(); _greet_span(ROLE_RED, config_bad_at(bi)); _greet_span(ROLE_FAINT, " — "); _greet_span(ROLE_FAINT, config_bad_so(bi)); }
+        bi = bi + 1;
     }
     if (config_source() == 3) {                     # 0.43.2: a session on the LEGACY ./thoth.cyml says so
         _greet_row();

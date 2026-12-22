@@ -11,5 +11,7 @@ So, when adding to it:
 - **`_hoosh_emit_msg_at` is the one writer of a stored message.** All three builders use it. A second one that differs by a space is a second front.
 - **Stored text is not edited.** Clearing it is the pruning's business, which takes more than it needs so that the front holds afterwards.
 - **No clock, count or path that varies goes into the persona or a tool's description.**
+- **A provider that asks for the model's thinking moves the front once** (0.63.1). It is put into every message already sent and stays there for that model, so the next request is the last one with more at its end again. A round goes
+  through `ctx_work_put` while its turn runs and after it, and a thought that thoth has not kept is the same few words each time.
 
 `tests/cases/cache.cyr` compares every request of a long conversation with the one before it, and `scripts/live/cache-front.py` does it through a real hoosh. `/context` shows the share the provider read from its cache in the session at hand.

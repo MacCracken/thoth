@@ -173,6 +173,7 @@ fn gturn_begin(text) {
     _gturn_note = 0;
     _gturn_orphan = 0;
     agent_stop_why_clear();
+    budget_notice_clear();
     _hoosh_acc_reset();   # 0.53.3 (G-3): the live partial is THIS turn's. Until the first frame the feed drew the last reply under the new prompt, as its answer
     intr_reset();         # 0.34.3: clean interrupt flag before the turn, so the post-turn stop-vs-fail decision
     # reads ONLY this turn's Esc (never a stale flag) even on a path that skips agent_turn's reset
@@ -182,7 +183,7 @@ fn gturn_end() { _gturn_active = 0; return 0; }
 # gturn_notices_clear (0.52.8): an operator's command card supersedes the last turn's transient notice. The feed draws the
 # notices after every card, so a refusal, a failure or "- stopped -" stood under the NEXT command's card and read as that
 # command's verdict (seen live: the gate refused `/d2`, and "the model declined this request" sat beneath its card).
-fn gturn_notices_clear() { _gturn_failed = 0; _gturn_stopped = 0; _gturn_note = 0; _gturn_orphan = 0; return 0; }
+fn gturn_notices_clear() { _gturn_failed = 0; _gturn_stopped = 0; _gturn_note = 0; _gturn_orphan = 0; budget_notice_clear(); return 0; }
 # gturn_fail: the just-run turn produced no assistant reply (unreachable hoosh, transport/http error, empty
 # completion). The window renders only session_history, so error chrome never reaches it — this transient flag
 # lets the feed show an honest "didn't complete" notice instead of silently swallowing the message.
@@ -206,8 +207,10 @@ fn gturn_settle() {
         elif (hoosh_resp_bad() == 1) { gturn_note_set(1, hoosh_resp_bad_text()); }
         elif (net_stalled() == 1) { gturn_note_set(1, net_stall_text()); }
         elif (hoosh_stream_was_cut() == 1) { gturn_note_set(1, hoosh_cut_text()); }
-        elif (agent_err_msg() != 0) { gturn_note_set(1, gturn_note_join("the request was refused: ", agent_err_msg(), "")); }   # 0.56.3: "is hoosh reachable?" stood under a provider's own reason
+        elif (agent_err_seen() == 1) { gturn_note_set(1, hoosh_refused_text()); }   # 0.56.3: "is hoosh reachable?" stood under a provider's own reason
         elif (agent_stop_why() != 0) { gturn_note_set(1, agent_stop_why()); }   # 0.53.3 (W-8): a budget or a full working set, not "is hoosh reachable?"
+        elif (hoosh_thought_only() == 1) { gturn_note_set(1, hoosh_thought_text()); }   # 0.63.1
+        elif (config_hoosh_configured() == 0) { gturn_note_set(1, hoosh_absent_short()); }   # 0.63.1: /reprobe helps nothing. A damaged config has a notice under it
         else { gturn_fail(); }
     } elif ((shortk == 2) || (hoosh_reply_cut() == 1)) { gturn_note_set(3, hoosh_finish_sentence()); }
     return 0;
@@ -245,6 +248,56 @@ var _gclose_req = 0;
 fn gclose_requested() { return _gclose_req; }
 fn gclose_request() { _gclose_req = 1; intr_signal(); return 0; }
 fn gclose_reset() { _gclose_req = 0; return 0; }        # tests only — the window never un-closes
+
+# --- SIGHUP, SIGINT and SIGTERM (0.63.1) ---------------------------------------------------------------------------
+# A Ctrl-C in the terminal that started the window, that terminal closing, or a kill ended it on the spot: over setu its shared buffer
+# stayed in /dev/shm until a reboot, and on Wayland too the session_end hook and the session's last write never ran. As in the TUI
+# (src/tui.cyr, 0.54.1) they are blocked and read from a signalfd, at each look the window takes at its events, and are a close request.
+# The first one lifts the block, so a second ends the process at once. A child starts with none blocked (_exec_child_signals_reset).
+var _gsig_fd = 0 - 1;
+var _gsig_mask = 0;
+var _gsig_got = 0;                # the signal that closed the window: the exit status is 128 more, as the TUI's
+# gsig_hold: from here on they are read. One that was ignored when thoth started stays so (`nohup thoth gui`): blocked, it would be queued.
+fn gsig_hold() {
+    #ifdef CYRIUS_TARGET_LINUX
+    var nr = 13;                                          # rt_sigaction
+    #ifdef CYRIUS_ARCH_AARCH64
+    nr = 134;
+    #endif
+    var i = 0;
+    while (i < 3) {
+        var sig = load8("\x01\x02\x0f" + i);
+        var act[32];                                      # N BYTES: the kernel's struct, whose first word is the handler; 1 is SIG_IGN
+        store64(&act, 1);
+        syscall(nr, sig, 0, &act, 8);
+        if (load64(&act) != 1) { _gsig_mask = _gsig_mask | (1 << (sig - 1)); }
+        i = i + 1;
+    }
+    if (_gsig_mask != 0) { _gsig_fd = term_open_signalfd(_gsig_mask); }
+    #endif
+    return 0;
+}
+# gsig_release: what has come is read, and SIGINT and SIGTERM have their default action back, so that a second one ends thoth at once. SIGHUP does not: a terminal
+# that closes sends one, and its shell's end sends another, which may be a while after.
+fn gsig_release() {
+    if (_gsig_fd < 0) { return 0; }
+    var info[128];                                        # N BYTES: one signalfd_siginfo
+    while (fd_wait_ready(_gsig_fd, 0, 0) == 1) {
+        if (sys_read(_gsig_fd, &info, 128) != 128) { break; }
+        _gsig_got = load32(&info);
+    }
+    term_close_signalfd(_gsig_fd, _gsig_mask & 0x4002);
+    _gsig_fd = 0 - 1;
+    return 0;
+}
+# gsig_look: one that came closes the window.
+fn gsig_look() {
+    if (_gsig_fd < 0) { return 0; }
+    if (fd_wait_ready(_gsig_fd, 0, 0) != 1) { return 0; }
+    gsig_release();
+    gclose_request();
+    return 0;
+}
 
 # gturn_reply_landed: did the just-run turn leave a fresh assistant reply? True iff the LAST history row is an
 # assistant tagged with the CURRENT turn (0.30.19). This replaces gpresent's old net-growth check

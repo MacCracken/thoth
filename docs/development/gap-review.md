@@ -208,7 +208,7 @@ Its composer has no cursor movement, newline, paste, copy, `@` completion or pic
 
 ### 22 · Reasoning across tool rounds — **confirmed-missing** (medium, mostly hoosh)
 
-A Claude model keeps its reasoning only if the client [sends its thinking blocks back](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking). hoosh drops them and thoth never sees them, so with `[hoosh].reasoning` on, each round starts its thinking again.
+A Claude model keeps its reasoning only if the client [sends its thinking blocks back](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking). hoosh drops them and thoth never sees them, so with `[hoosh].reasoning` on, each round starts its thinking again. Other models return their thinking as plain text, which hoosh passes on in both directions since 2.13.1. thoth sends it back to a model that refuses a request without it, as DeepSeek's do, and to no other: the providers that only advise it (Z.ai, MiniMax, OpenRouter) go without until hoosh sends it in each one's own form.
 
 ### 23 · The bhava mood loop — **confirmed-missing** (medium, after question 6)
 

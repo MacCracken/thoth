@@ -20,6 +20,7 @@ var _sess_model = 0;     # 0 = none; else a cstring model id
 # is told. Streaming carries usage only when stream_options:{include_usage} is sent.
 var _sess_tokens = 0;
 var _sess_tokens_seen = 0;
+var _sess_uncounted = 0;      # 0.63.1: responses that came with no count at all
 
 # Cost accounting (0.10.3): the running session spend in integer micro-USD (1e-6
 # USD), priced AT ACCUMULATE — each turn's prompt/completion tokens are multiplied
@@ -35,7 +36,7 @@ var _sess_cost_seen = 0;
 var _sess_cost_unpriced = 0;
 
 # Conversation history (0.5.1, multi-turn): a vec of message structs so the
-# backing model sees prior turns. Each message is alloc(MSG_SZ) (fields +0..+112 below — keep this in sync with the
+# backing model sees prior turns. Each message is alloc(MSG_SZ) (fields +0..+160 below — keep this in sync with the
 # alloc site; a doc/code drift here is exactly what preceded the 0.36.4 conv-struct OOB): +0 role (a stable
 # string literal "user"/"assistant"), +8 content (a STABLE COPY — the prompt
 # aliases the reused input line and the streamed reply lives in a scratch buffer,
@@ -51,7 +52,9 @@ var _sess_cost_unpriced = 0;
 # {len@0, bytes@8.. NUL} arena holding the chain-of-thought the reply streamed, or 0; persisted as a trailing RSN frame, so a resumed
 # conversation keeps its thinking folds — the message is the ONE store of a reply's reasoning: reasonlog.cyr's ring
 # retired at 0.48.0), +88 the tool rounds that led to the reply, as the JSON the turn sent, and +96 their length, or 0 (0.58.0, context.cyr; persisted
-# as a trailing WORK frame), +104 the project map and +112 the recalled notes sent just before a question, or 0 (0.59.0; not persisted). Two sites make
+# as a trailing WORK frame), +104 the project map and +112 the recalled notes sent just before a question, or 0 (0.59.0; not persisted), +120 the thinking of
+# those rounds as JSON strings and +128 its length, or 0 (0.63.1, context.cyr; persisted as a trailing THK frame), +136 1 once its thinking is no longer sent,
+# +144, +152 and +160 what its thinking takes in a request, 0 until it is counted (ctx_msg_work_bytes, ctx_reply_think_bytes). Two sites make
 # one: append and conv_fork,
 # which is honest since its rounds belong to a prior session's roundlog). Capped at SESS_HIST_MAX messages (the oldest SESS_HIST_STEP dropped together) to
 # bound the never-freeing bump heap; the request builder byte-budgets what it
@@ -75,7 +78,7 @@ var _conv_next_id = 1;       # monotonic conversation id
 var SESS_HIST_MAX = 60;      # max messages kept per conversation
 var SESS_HIST_STEP = 20;     # 0.59.0: how many of the oldest go when there are more
 var CONV_SZ = 200;
-var MSG_SZ = 120;            # bytes in a message record
+var MSG_SZ = 168;            # bytes in a message record
 
 fn _conv_alloc(title) {
     var c = alloc(CONV_SZ);
@@ -168,7 +171,7 @@ fn _conv_cost_add(off, n) {
     return 0;
 }
 # conv_cost_unmeasured: an answer came and the gateway said nothing of what it used.
-fn conv_cost_unmeasured() { return _conv_cost_add(168, 1); }
+fn conv_cost_unmeasured() { _sess_uncounted = _sess_uncounted + 1; return _conv_cost_add(168, 1); }
 # _conv_cost_take: the store's figures (`t`), with what was spent here since the store was last read or written. Two processes that go on with one conversation
 # both spend on it, so neither sum replaces the other.
 fn _conv_cost_take(o, t) {
@@ -411,6 +414,7 @@ fn session_reset() {
     _sess_rewind_snap = 0;   # 0.34.0: drop any pending /retry-/edit rewind snapshot
     _sess_tokens = 0;
     _sess_tokens_seen = 0;
+    _sess_uncounted = 0;
     _sess_input = 0; _sess_cached = 0; _sess_cache_written = 0; _sess_input_last = 0; _sess_cached_last = 0;
     hoosh_compact_mark_clear();
     _sess_cost_micro = 0;
@@ -426,6 +430,7 @@ fn session_reset() {
 # reports usage. The status surface reads _seen to decide whether to show the field.
 fn session_tokens() { return _sess_tokens; }
 fn session_tokens_seen() { return _sess_tokens_seen; }
+fn session_uncounted() { return _sess_uncounted; }
 fn session_add_tokens(n) {
     if (n < 0) { return 0; }
     _sess_tokens = _sat_add(_sess_tokens, n);             # 0.52.6 (audit E8): saturates, never wraps below a ceiling
@@ -528,8 +533,8 @@ fn session_history_fold_set(i, w, h) {
 # GUI feed renders a turn's tool cards above ITS reply. 0 for a resumed/pre-session message (no roundlog rounds).
 fn session_history_turn(i)    { return load64(vec_get(_sess_hist_vec(), i) + 16); }
 # session_history_model(i): the model id that produced message i (0.33.3), a stable cstr, or 0 (user/system
-# messages, a pre-0.33.3 resumed message, or no model set). Persisted, so a resumed conversation keeps its
-# per-reply model attribution.
+# messages, and a reply an older thoth stored: before 0.63.1 one by the configured model named none). Persisted, so
+# a resumed conversation keeps its per-reply model attribution.
 fn session_history_model(i)   { return load64(vec_get(_sess_hist_vec(), i) + 24); }
 
 # --- per-message citations (0.33.4): the recalled-source TITLES a reply cited -------------------------------
@@ -654,7 +659,7 @@ fn session_history_tool_name(i, j) { var e = _sess_tool_entry(i, j); if (e == 0)
 fn session_history_tool_args(i, j) { var e = _sess_tool_entry(i, j); if (e == 0) { return 0; } return load64(e + 24); }
 
 # session_history_append: record (role, content[0..clen)) as a turn, copying the content to stable storage. An
-# ASSISTANT reply is auto-tagged with the CURRENT session model (the one that produced it); user/system messages
+# ASSISTANT reply is auto-tagged with the model in force (the one that produced it); user/system messages
 # carry no model. The loader calls _session_history_append_ex directly with the model parsed from the file (which
 # is the model at save time, not the live one). Past SESS_HIST_MAX the oldest go (_sess_hist_trim).
 # --- per-message reasoning (0.48.0, F3): the chain-of-thought a reply streamed --------------------------------
@@ -683,6 +688,7 @@ fn _msg_reason_last() {
 fn session_history_reason_last_set(text, len) {
     var m = _msg_reason_last();
     if (m == 0) { return 0; }
+    store64(m + 160, 0);
     if ((text == 0) || (len <= 0)) { store64(m + 48, 0); return 0; }
     var n = len;
     if (n > (MSG_REASON_CAP - 1)) { n = MSG_REASON_CAP - 1; }
@@ -723,6 +729,7 @@ fn session_history_work_last_set(text, len) {
     var m = _msg_reason_last();
     if (m == 0) { return 0; }
     store64(m + 88, 0); store64(m + 96, 0);
+    _msg_think_point(m, 0, 0);
     if ((text == 0) || (len <= 0)) { return 0; }
     var b = alloc(len + 1);
     if (b == 0) { return 0; }
@@ -735,7 +742,36 @@ fn session_history_work_last_set(text, len) {
 }
 fn session_history_work(i)     { return load64(vec_get(_sess_hist_vec(), i) + 88); }
 fn session_history_work_len(i) { return load64(vec_get(_sess_hist_vec(), i) + 96); }
-fn session_history_work_point(i, text, len) { var m = vec_get(_sess_hist_vec(), i); store64(m + 88, text); store64(m + 96, len); return 0; }
+fn session_history_work_point(i, text, len) {
+    var m = vec_get(_sess_hist_vec(), i);
+    store64(m + 88, text); store64(m + 96, len);
+    if (text == 0) { _msg_think_point(m, 0, 0); }                              # else they are the same rounds, with less in them
+    return 0;
+}
+# session_history_think_last_set (0.63.1): the thinking of the rounds the last message was just given. Anyone who can write to the store can put anything there,
+# so a text in another form is not kept. Returns 1 when it was.
+fn session_history_think_last_set(text, len) {
+    var m = _msg_reason_last();
+    if (m == 0) { return 0; }
+    _msg_think_point(m, 0, 0);
+    if ((text == 0) || (load64(m + 96) == 0)) { return 0; }
+    if (json_is_strings(text, len) == 0) { return 0; }
+    var b = alloc(len + 1);
+    if (b == 0) { return 0; }
+    memcpy(b, text, len);
+    store8(b + len, 0);
+    _msg_think_point(m, b, len);
+    return 1;
+}
+fn _msg_think_point(m, text, len) { store64(m + 120, text); store64(m + 128, len); store64(m + 144, 0); store64(m + 152, 0); return 0; }
+fn session_history_think(i)      { return load64(vec_get(_sess_hist_vec(), i) + 120); }
+fn session_history_think_len(i)  { return load64(vec_get(_sess_hist_vec(), i) + 128); }
+fn session_history_think_gone(i) { return load64(vec_get(_sess_hist_vec(), i) + 136); }
+fn session_history_think_drop(i) { var m = vec_get(_sess_hist_vec(), i); _msg_think_point(m, 0, 0); store64(m + 136, 1); return 0; }
+# session_history_think_size (0.63.1): what one of these takes in a request, kept because the status bar asks at every paint: k 0, the rounds with a word in place
+# of each thought; 1, with their own; 2, the reply's own. 0 when it has not been counted since the last change.
+fn session_history_think_size(i, k) { return load64(vec_get(_sess_hist_vec(), i) + 144 + k * 8); }
+fn session_history_think_size_set(i, k, n) { store64(vec_get(_sess_hist_vec(), i) + 144 + k * 8, n); return n; }
 
 # --- what thoth put beside a question (0.59.0, context.cyr ctx_beside) ---
 fn session_history_map(i)         { return load64(vec_get(_sess_hist_vec(), i) + 104); }
@@ -758,7 +794,8 @@ fn _sess_hist_trim(v) {
 
 fn session_history_append(role, content, clen) {
     var model = 0;
-    if (streq(role, "assistant") == 1) { model = session_model(); }   # attribute the reply to its producing model
+    # 0.63.1: by name also when it is the configured one, which may be another when the conversation is next read
+    if (streq(role, "assistant") == 1) { model = hoosh_model_or(session_model()); }   # attribute the reply to its producing model
     return _session_history_append_ex(role, content, clen, model);
 }
 
@@ -787,6 +824,12 @@ fn _session_history_append_ex(role, content, clen, model) {
     store64(m + 96, 0);
     store64(m + 104, 0);                     # 0.59.0: the project map sent before it
     store64(m + 112, 0);                     # ...and the recalled notes
+    store64(m + 120, 0);                     # 0.63.1: its rounds' thinking
+    store64(m + 128, 0);
+    store64(m + 136, 0);
+    store64(m + 144, 0);                     # ...and what they take
+    store64(m + 152, 0);
+    store64(m + 160, 0);
     var v = _sess_hist_vec();
     vec_push(v, m);
     # 0.36.4: the cap is DESTRUCTIVE — the oldest message is freed from the conversation for good (gone from the
@@ -1229,6 +1272,7 @@ fn _sess_write_file(path) {
             var ra = load64(m + 48);                  # 0.48.0: a trailing RSN frame for this reply's reasoning
             if (ra != 0) { if (_sess_write_reason(fd, ra + 8, load64(ra)) < 0) { ok = 0 - 1; } }
             if (load64(m + 96) > 0) { if (_sess_write_frame(fd, "WORK", load64(m + 88), load64(m + 96)) < 0) { ok = 0 - 1; } }   # 0.58.0: its tool rounds
+            if (load64(m + 128) > 0) { if (_sess_write_frame(fd, "THK", load64(m + 120), load64(m + 128)) < 0) { ok = 0 - 1; } }   # 0.63.1: and their thinking, which an older thoth skips
             mi = mi + 1;
         }
         # 0.62.0: when it was last used. After its messages, because loading each one touches the conversation's time.
@@ -1773,7 +1817,7 @@ fn _sess_load_v2(mend, total) {
                         if ((p >= total) || (load8(_sess_read_buf + p) != 10)) { parsing = 0; }
                         # 0.52.6: cleaned at the store like the CONV / CITE / RSN / TOOL frames beside it — the model token
                         # was the one frame field that was not, and /save wrote it raw into its `## <role> (<model>)` header
-                        # (a live reply takes session_model(), already clean; only a file could carry an escape)
+                        # (a live reply takes the model in force, already clean; only a file could carry an escape)
                         else { var mlen = p - mstart; if (mlen > 0) { model_ptr = _sess_dup_bytes(_sess_read_buf + mstart, mlen); clean_line_n(model_ptr, strlen(model_ptr)); } }
                     } else { if (sep != 10) { parsing = 0; } }   # neither '\t' nor '\n' -> malformed
                     if (parsing == 1) {
@@ -1801,6 +1845,8 @@ fn _sess_load_v2(mend, total) {
                                             if (num > 0) { session_history_reason_last_set(_sess_read_buf + p, num); var rl = _msg_reason_last(); if (rl != 0) { var rla = load64(rl + 48); if (rla != 0) { clean_text_n(rla + 8, load64(rla)); } } }
                                         } else { if ((tlen == 4) && (_sess_eqn(_sess_read_buf + tstart, "WORK", 4) == 1)) {
                                             session_history_work_last_set(_sess_read_buf + p, num);      # 0.58.0: the reply's tool rounds, if that is what they are
+                                        } else { if ((tlen == 3) && (_sess_eqn(_sess_read_buf + tstart, "THK", 3) == 1)) {
+                                            session_history_think_last_set(_sess_read_buf + p, num);     # 0.63.1: and the thinking of each
                                         } else { if ((tlen == 3) && (_sess_eqn(_sess_read_buf + tstart, "CWD", 3) == 1)) {
                                             _sess_load_cwd(p, num);                # 0.62.0: an editor's session's directory
                                         } else { if ((tlen == 3) && (_sess_eqn(_sess_read_buf + tstart, "MDL", 3) == 1)) {
@@ -1815,7 +1861,7 @@ fn _sess_load_v2(mend, total) {
                                                 if (conv_count() == 0) { conv_load_add(0); }   # a record before any CONV -> default conv
                                                 _session_history_append_ex(_sess_role_literal(_sess_read_buf + tstart, tlen), _sess_read_buf + p, num, model_ptr);
                                                 loaded = loaded + 1;
-                                            } } } } } } } } } } } }
+                                            } } } } } } } } } } } } }
                             # 0.48.0: any other token is a frame this thoth does not know — a NEWER thoth's — and is
                             # SKIPPED with its payload, never loaded as a message. (Before this an unknown token read
                             # as a "user" record: a file with one new frame would have replayed that frame's bytes
@@ -1848,6 +1894,23 @@ fn _sess_probe_writable(path) {
 # the history, then NON-DESTRUCTIVELY probes writability. Returns the number of messages resumed (>=0), or -1
 # if the path is set but unwritable (resume stays OFF; the session still works in-memory). Interactive-only.
 fn sess_persist_init(path) {
+    var r = _sess_bind(path);
+    _sess_why = 0;
+    if (r < 0) {                                         # 0.63.1: the words name the file; made once, for a frame that redraws them
+        var what = sess_persist_why();
+        var name = config_path_display(path);
+        var cap = strlen(what) + strlen(name) + 3;
+        var w = alloc(cap);
+        if (w != 0) {
+            store8(w + _append_cstr_cap(w, _append_cstr_cap(w, _append_cstr_cap(w, 0, cap, what), cap, ": "), cap, name), 0);
+            clean_line_n(w, cap - 1);
+            _sess_why = w;
+            _sess_why_of = _sess_init_failed;
+        }
+    }
+    return r;
+}
+fn _sess_bind(path) {
     _sess_path = 0;
     _sess_broke = 0;
     _sess_init_failed = 0;
@@ -1896,7 +1959,10 @@ fn sess_persist_active() { if (_sess_path != 0) { return 1; } return 0; }
 fn sess_persist_path() { return _sess_path; }                       # the bound file, or 0 (0.48.0: the greeting's session row)
 fn sess_persist_init_failed() { return _sess_init_failed; }
 # sess_persist_why: what the greeting says about a store that was not bound, or 0: the lead (red) and the rest (faint).
+var _sess_why = 0;                   # the words with the file's name (0.63.1), and the _sess_init_failed they are for
+var _sess_why_of = 0;
 fn sess_persist_why() {
+    if ((_sess_init_failed != 0) && (_sess_why != 0) && (_sess_why_of == _sess_init_failed)) { return _sess_why; }
     if (_sess_init_failed == 2) { return "session file larger than thoth can load"; }
     if (_sess_init_failed == SESS_BAD_LINK) { return "session file is a symlink"; }
     if (_sess_init_failed == SESS_BAD_READ) { return "session file damaged or not thoth's"; }

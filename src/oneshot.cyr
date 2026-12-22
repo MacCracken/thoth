@@ -361,16 +361,18 @@ fn oneshot_print_help() {
     emit_raw("first, and the results keep their order), then response or error, then\n");
     emit_raw("turn_end LAST. A tool_pinned or tool_withheld line can come after turn_start. When no\n");
     emit_raw("turn starts (no gateway set, a [budget] already met) error is the only line. response\n");
-    emit_raw("carries finish_reason when the gateway sent one, and reply_cut when thoth kept part.\n");
+    emit_raw("and error carry finish_reason when the provider gave one; response carries reply_cut\n");
+    emit_raw("when thoth kept part.\n");
     emit_raw("Unlike --json (one object at the END) it lets a caller show progress or act on tool\n");
     emit_raw("use while an agentic turn is still going. stdout is PURE NDJSON: the answer arrives\n");
     emit_raw("as the response event, not as bare text (-o still receives the plain reply).\n");
     emit_raw("--json (or -j) prints {response, model, turns, tokens?, cost?, finish_reason?,\n");
     emit_raw("reply_cut?, elapsed_ms} per turn instead of the plain answer; the ones marked ? appear\n");
-    emit_raw("only when known, and finish_reason \"length\" means the answer was cut. A turn\n");
-    emit_raw("thoth stopped itself (a [budget] ceiling, the iteration cap, a full working set)\n");
-    emit_raw("prints the object too, with stopped and stopped_why, and exits nonzero. On any other\n");
-    emit_raw("failure nothing goes to stdout (diagnostic on stderr, nonzero exit).\n\n");
+    emit_raw("only when known; finish_reason \"length\": the answer hit its output ceiling, or the\n");
+    emit_raw("context window was full. A turn thoth stopped itself (a [budget] ceiling, the\n");
+    emit_raw("iteration cap, a full working set) prints the object too, with stopped and\n");
+    emit_raw("stopped_why, and exits nonzero. On any other failure nothing goes to stdout\n");
+    emit_raw("(diagnostic on stderr, nonzero exit).\n\n");
     emit_raw("--logs <file> APPENDS a session log for this run, bound before the config is even\n");
     emit_raw("read, so a session that crashes, hangs or is killed still leaves a record: the task,\n");
     emit_raw("each agentic round, every tool call with its authorization verdict and result size,\n");
@@ -480,39 +482,21 @@ fn _completion_zsh() {
 }
 
 # _oneshot_report_error: a concise stderr diagnostic when a one-shot turn produced no answer. The CAUSE
-# text comes from `ev_fail_text` — the same string the `error` event carries — so the human channel and
+# text comes from `ev_error_text` — the same string the `error` event carries — so the human channel and
 # the machine channel can never disagree about one failure; only the actionable hint differs.
 #
 # ⚠ The hint used to read "run interactively or set [hoosh].stream=false to see the body". The
 # [hoosh].stream half was wrong: one-shot runs the turn under OUT_NULL, so the gateway body is discarded
 # by the SINK regardless of streaming mode. A live 502 with stream already false printed that advice and
 # following it changed nothing. Interactive is the only place the body actually surfaces.
+#
+# 0.45.0: the message is the PROVIDER's text and this line is the operator's terminal. A plain emit_err is safe only because
+# `_ag_err_capture` cleans the copy where it enters; before that, an escape in it reached the terminal from here, raw.
 fn _oneshot_report_error(rc) {
-    if ((rc < 0) && (hoosh_resp_bad() == 1)) { emit_err("thoth: "); emit_err(hoosh_resp_bad_text()); emit_err("\n"); return 0; }
-    var absent = 0;
-    if (seam_status(SEAM_HOOSH) == SEAM_ABSENT) { absent = 1; }
-    emit_err("thoth: "); emit_err(ev_error_text(rc, absent, hoosh_finish_known()));   # 0.52.8 (A2): a refusal / cut named; 0.54.4: a stall or a stop thoth made
-    if (absent == 1) { emit_err(" — set [hoosh].url in .thoth/config.cyml (degraded, not faked)\n"); return 0; }
-    if ((rc < 0) && (net_stalled() == 1)) { emit_err("\n"); return 0; }
-    if (rc < 0) { emit_err(" — is it up?\n"); return 0; }
-    if (rc > 0) {
-        emit_err(" "); emit_err_int(rc);
-        if (agent_err_msg() != 0) { emit_err(": "); emit_err(agent_err_msg()); }   # 0.56.3: the reason, which a script saw nowhere
-        emit_err("\n");
-        return 0;
-    }
-    # 0.44.4: rc == 0 with no answer is the "empty stream" case, and it is exactly where the PROVIDER's
-    # reason is most useful — "no completion returned" is the least actionable sentence thoth prints.
-    # hoosh 2.6.5+ forwards status + message in-stream; if one arrived, say it here too. Without this the
-    # fix would land on the interactive surface only and one-shot would keep throwing the reason away.
-    # 0.45.0: the message is the PROVIDER's text and this line is the operator's terminal. A plain emit_err
-    # is safe only because `_ag_err_capture` cleans the copy where it enters; before that, an escape in the
-    # provider's message reached the terminal from here, raw.
-    if (agent_err_seen() == 1) {
-        emit_err(" — upstream");
-        if (agent_err_code() > 0) { emit_err(" HTTP "); emit_err_int(agent_err_code()); }
-        if (agent_err_msg() != 0) { emit_err(": "); emit_err(agent_err_msg()); }
-    }
+    emit_err("thoth: ");
+    if (seam_status(SEAM_HOOSH) == SEAM_ABSENT) { emit_err(hoosh_absent_short()); emit_err("\n"); return 0; }     # 0.63.1: a damaged config had its line at the start
+    emit_err(ev_error_text(rc, 0, hoosh_finish_known()));   # 0.52.8 (A2): a refusal / cut named; 0.54.4: a stall or a stop thoth made
+    if ((rc < 0) && (hoosh_resp_bad() == 0) && (net_stalled() == 0) && (hoosh_stream_was_cut() == 0)) { emit_err(" — is it up?"); }
     emit_err("\n");
     return 0;
 }

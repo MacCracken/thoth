@@ -408,6 +408,11 @@ def watched(word):
             last = line.split()[-1]
     return last == '1'
 
+def thoughts():
+    """What thinking each request of a model that wants it back has brought (stubhoosh's STUB_THINK), and how many requests were refused."""
+    log = open(LAB + '/stub.log', errors='replace').read()
+    return [json.loads(l[9:]) for l in log.splitlines() if l.startswith('THOUGHTS ')], log.count('REFUSE ')
+
 def text_of(updates, kind='agent_message_chunk'):
     return ''.join(u['content']['text'] for u in updates if u['sessionUpdate'] == kind)
 
@@ -450,7 +455,7 @@ def selected(name):
 def main():
     env = lab()
     stublog = open(LAB + '/stub.log', 'w')
-    stubenv = dict(os.environ, STUB_CATALOG=LAB + '/catalog.json', STUB_WATCH='agents-note-of-one,' + LAB + '/one,' + LAB + '/two')
+    stubenv = dict(os.environ, STUB_THINK='deep-model', STUB_CATALOG=LAB + '/catalog.json', STUB_WATCH='agents-note-of-one,' + LAB + '/one,' + LAB + '/two')
     stub = subprocess.Popen([sys.executable, '-I', HERE + '/stubhoosh.py', str(PORT)], stdout=stublog, stderr=subprocess.STDOUT, env=stubenv)
     daimonp = None
     if DAIMON:
@@ -512,6 +517,28 @@ def run(env):
     check('a reply cut at the ceiling is max_tokens', stop_of(rsp) == 'max_tokens', rsp)
     rsp, up, _ = c.turn(sid, 'refuse')
     check("a provider's refusal is refusal", stop_of(rsp) == 'refusal', rsp)
+    # 0.63.1: a turn that failed says why. An editor has the error's message and nothing else.
+    def why_of(r):
+        e = (r or {}).get('error', {})
+        return e.get('message') if e.get('code') == -32603 else None
+    cut = 'the reply was cut off by the provider (HTTP 529): Overloaded, try later'
+    rsp, up, _ = c.turn(sid, 'broke: tides')
+    check("a reply the provider's error cut off is an error that says so", why_of(rsp) == cut and 'partial answer about tides' in text_of(up), rsp)
+    rsp, up, _ = c.turn(sid, '/retry')
+    check('...and /retry of it fails in the same words', why_of(rsp) == cut, rsp)
+    closed = 'the reply was cut off: the gateway closed the stream before its end'
+    rsp, up, _ = c.turn(sid, 'died: tides')
+    check('a reply the gateway closed the stream on', why_of(rsp) == closed, rsp)
+    rsp, up, _ = c.turn(sid, '/retry')
+    check('...and /retry of that', why_of(rsp) == closed, rsp)
+    rsp, up, _ = c.turn(sid, 'ended: tides')
+    check('a line reset behind the finish reason is a whole reply', stop_of(rsp) == 'end_turn' and text_of(up) == 'answer about tides', (rsp, text_of(up)))
+    rsp, up, _ = c.turn(sid, 'callbroke: [["read_file", {"path": "only-in-one.txt"}]]')
+    check('...and so is one cut behind a whole call, which is not run', why_of(rsp) == cut and not [u for u in up if u['sessionUpdate'].startswith('tool_call')], (rsp, up))
+    rsp, up, _ = c.turn(sid, 'thinkbroke: moons')
+    check('an error behind a thought is told with its status and reason', why_of(rsp) == 'the provider stopped before an answer (HTTP 529): Overloaded, try later', rsp)
+    rsp, up, _ = c.turn(sid, 'thought: stars')
+    check('a thought alone is told as one', why_of(rsp) == 'the model thought and gave no answer', rsp)
     rsp, up, _ = c.turn(sid, 'md')
     check('markdown reaches the editor as written, unpainted', '# ' in text_of(up) and '\x1b' not in text_of(up), up)
     rsp, up, _ = c.turn(sid, 'big: 300000', secs=60)
@@ -785,6 +812,70 @@ def run(env):
     check('...still clean JSON-RPC', c.violations == [], c.violations[:3])
     check('...and exits cleanly', c.close() == 0)
 
+    # --- a config file that is damaged (0.63.1) ---------------------------------------------------------------------------------------
+    for d in ('home8/.thoth', 'plain', 'guarded/.thoth', 'layered/.thoth', 'alone/.thoth', 'home9'):
+        os.makedirs(LAB + '/' + d, exist_ok=True)
+    mine = LAB + '/home8/.thoth/config.cyml'
+    good = '[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "stub-model"\n[shell]\nenabled = true\n' % PORT
+    bad = good + '[hooks]\npre_tool = "exit 1\n'
+    told = '~/.thoth/config.cyml, line 7: the " is never closed'
+    def put(path, text):
+        open(path, 'w').write(text)
+    def enter(c, cwd):
+        return c.request('session/new', {'cwd': cwd, 'mcpServers': []})
+    put(LAB + '/guarded/.thoth/config.cyml', '[shell]\ndeny = ["*marker-guarded*"]\n')
+    put(LAB + '/layered/.thoth/config.cyml', '[shell]\ndeny = ["*marker-layered*"]\n')
+    e8 = dict(HOME=LAB + '/home8', PATH='/usr/bin:/bin', PWD=LAB + '/launch')
+    # thoth started on it
+    put(mine, bad)
+    c = Client(e8, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    c.pump(0.2)
+    off = told + '; thoth is unconfigured until it is repaired and thoth is started again'
+    check('a config damaged at the start is on stderr with its line', c.err.decode() == 'thoth: ' + off + '\n', c.err)
+    s = c.new_session(LAB + '/plain')
+    for n in ('a prompt says so in the conversation', '...the next one too'):
+        rsp, up, _ = c.turn(s, 'hello')
+        check(n, text_of(up) == '(' + off + '.)\n\n' and 'error' in rsp, (rsp, text_of(up)))
+    check('...and a project with a config of its own is refused for it', why_of(enter(c, LAB + '/guarded')) == off, c.frames[-1])
+    put(mine, good)
+    s = c.new_session(LAB + '/guarded')
+    for n in ('repaired, a prompt says that thoth has to be started again', '...the next one too'):
+        rsp, up, _ = c.turn(s, 'hello')
+        check(n, text_of(up) == '(thoth was started without its config; start thoth again to use it.)\n\n' and 'error' in rsp, (rsp, text_of(up)))
+    check('...all in clean JSON-RPC', c.violations == [] and c.close() == 0, c.violations[:3])
+    # damaged while thoth runs
+    c = Client(e8, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    plain = c.new_session(LAB + '/plain')
+    put(mine, bad)
+    check("a project's own guards are not dropped for the damage: it is refused, with the file and the line", why_of(enter(c, LAB + '/guarded')) == told, c.frames[-1])
+    check('...which stderr has, with what stays', c.err.decode() == 'thoth: ' + told + '; the config loaded before stays in use\n', c.err)
+    rsp, up, _ = c.turn(plain, 'hello')
+    check('...while the session that was open goes on, and says it once', stop_of(rsp) == 'end_turn' and text_of(up).startswith('(' + told + '; the config loaded before stays in use.)\n\nhello from stub'), text_of(up))
+    put(mine, good)
+    s = c.new_session(LAB + '/guarded')
+    rsp, up, _ = c.turn(s, 'run: touch marker-guarded', answer='once')
+    check('repaired, it opens, and its guards hold', stop_of(rsp) == 'end_turn' and not os.path.exists(LAB + '/guarded/marker-guarded'), text_of(up))
+    layered = c.new_session(LAB + '/layered')
+    put(mine, bad)
+    check("another project's settings do not go into a new directory", why_of(enter(c, LAB + '/plain')) == told, c.frames[-1])
+    rsp, up, _ = c.turn(layered, 'run: touch marker-layered', answer='once')
+    check('...and the project they belong to goes on with them', stop_of(rsp) == 'end_turn' and not os.path.exists(LAB + '/layered/marker-layered'), rsp)
+    check('...all in clean JSON-RPC', c.violations == [] and c.close() == 0, c.violations[:3])
+    # no global file at all
+    put(LAB + '/alone/.thoth/config.cyml', good)
+    c = Client(dict(e8, HOME=LAB + '/home9', PWD=LAB + '/alone'), LAB + '/alone')
+    c.request('initialize', {'protocolVersion': 1})
+    s = c.new_session(LAB + '/alone')
+    r = why_of(enter(c, LAB + '/plain')) or ''
+    check("a directory with no config at all does not get another project's", r.startswith("there is no config file for this directory, and the settings in use are another project's"), r)
+    rsp, up, _ = c.turn(s, 'hello')
+    check('...which is still in use where it belongs', stop_of(rsp) == 'end_turn' and text_of(up) == 'hello from stub', (rsp, text_of(up)))
+    put(LAB + '/guarded/.thoth/config.cyml', '[shell]\ndeny = ["*marker-guarded*"\n[ui]\nbell = true\n')
+    check('...and a project whose own file is the damaged one is refused by that name', why_of(enter(c, LAB + '/guarded')) == '.thoth/config.cyml, line 2: the [ is never closed', c.frames[-1])
+    check('...in clean JSON-RPC, to the end', c.violations == [] and c.close() == 0, c.violations[:3])
+
     # --- a gateway that does not stream ---------------------------------------------------------------------------------------------
     os.makedirs(LAB + '/home2/.thoth', exist_ok=True)
     open(LAB + '/home2/.thoth/config.cyml', 'w').write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "stub-model"\nstream = false\ntimeout_ms = 20000\n---\n' % PORT)
@@ -794,6 +885,39 @@ def run(env):
     rsp, up, _ = c.turn(s, 'hello')
     check('a blocking reply arrives once', text_of(up).count('hello from stub') == 1, up)
     check('...and ends end_turn', stop_of(rsp) == 'end_turn', rsp)
+    rsp, up, _ = c.turn(s, 'broke: tides')
+    check('...and a gateway that answers with an error gives its status and reason', why_of(rsp) == 'hoosh returned an error (HTTP 502): Overloaded, try later', rsp)
+    c.close()
+    open(LAB + '/home2/.thoth/config.cyml', 'w').write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "stub-model"\ntimeout_ms = 1500\n---\n' % PORT)
+    c = Client(dict(HOME=LAB + '/home2', PATH='/usr/bin:/bin', PWD=LAB + '/launch'), LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    s = c.new_session(one)
+    rsp, up, _ = c.turn(s, 'stall: 6')
+    check('a provider gone quiet is told as that', 'the provider has stalled' in (why_of(rsp) or ''), rsp)
+    rsp, up, _ = c.turn(s, 'hush: 4')
+    check('...and a gateway gone quiet as that', why_of(rsp) == 'the reply was cut off: the gateway went silent', rsp)
+    c.close()
+
+    # --- a provider that wants the model's thinking back (0.63.1) ---------------------------------------------------------------------
+    open(LAB + '/home2/.thoth/config.cyml', 'w').write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "deep-model"\ntimeout_ms = 20000\n---\n' % PORT)
+    c = Client(dict(HOME=LAB + '/home2', PATH='/usr/bin:/bin', PWD=LAB + '/launch'), LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    s = c.new_session(one)
+    had, refused = thoughts()
+    rsp, up, _ = c.turn(s, 'read: only-in-one.txt')
+    got, no = thoughts()
+    check('a turn its provider refuses for want of the thinking ends well', stop_of(rsp) == 'end_turn' and 'done' in text_of(up), (rsp, text_of(up)))
+    check('...having been refused once', no - refused == 2 and len(got) - len(had) == 2 and got[-1] and got[-1][0].startswith('thought'), (no - refused, got[len(had):]))
+    check('...and the editor is told of no error', 'HTTP' not in text_of(up) and 'passed back' not in text_of(up), text_of(up))
+    first = got[-1]
+    c.request('session/set_config_option', {'sessionId': s, 'configId': 'model', 'value': 'stub-model'})
+    rsp, up, _ = c.turn(s, 'hello')
+    check('another model is sent none of it', stop_of(rsp) == 'end_turn' and thoughts() == (got, no), rsp)
+    c.request('session/set_config_option', {'sessionId': s, 'configId': 'model', 'value': 'deep-model'})
+    rsp, up, _ = c.turn(s, 'hello')
+    got, again = thoughts()
+    check('...and the first has its own again, and a word for the other\'s', stop_of(rsp) == 'end_turn' and again == no and got[-1][:1] == first and got[-1][1].startswith('thought') and got[-1][2:] == ['(not kept)'], got[-1])
+    check('...all in clean JSON-RPC', c.violations == [], c.violations[:3])
     c.close()
 
     # --- sessions that outlast the process (0.62.0) ---------------------------------------------------------------------------------
@@ -1100,6 +1224,21 @@ def run(env):
     rsp, up, _ = c.turn(s4, 'uncounted')
     got = usages(up)
     check('...nor does anyone know it after an answer that came with no counts', len(got) == 1 and 'cost' in got[0] and got[0]['cost'] is None, got)
+    # 0.63.1: a round that came with no counts is a part of the cost nobody knows, wherever in the turn it was
+    s5 = c.new_session(one)
+    rsp, up, _ = c.turn(s5, 'uncounted round: [["read_file", {"path": "only-in-one.txt"}]]')
+    got = usages(up)
+    check('...nor after a round of tools with none, though the reply behind it had them', stop_of(rsp) == 'end_turn' and got and 'cost' in got[-1] and got[-1]['cost'] is None, got)
+    s6 = c.new_session(one)
+    rsp, up, _ = c.turn(s6, 'round: [["delegate", {"task": "uncounted round: [[\\"read_file\\", {\\"path\\": \\"only-in-one.txt\\"}]]"}]]', answer='once')
+    got = usages(up)
+    check("...nor when it was a delegate's", stop_of(rsp) == 'end_turn' and got and 'cost' in got[-1] and got[-1]['cost'] is None, got)
+    s7 = c.new_session(one)
+    c.turn(s7, 'hello')
+    c.turn(s7, 'thinkbroke: moons')
+    rsp, up, _ = c.turn(s7, 'hello')
+    got = usages(up)
+    check('...nor after a thought that broke off', got and 'cost' in got[-1] and got[-1]['cost'] is None, got)
     s3 = c.new_session(one)
     for _ in range(3):
         rsp, up, _ = c.turn(s3, 'some words ' * 300)
@@ -1118,7 +1257,7 @@ def run(env):
     c = Client(env7, LAB + '/launch')
     c.request('initialize', {'protocolVersion': 1})
     got = opened(c, 'session/resume', s2, two)
-    check('the store keeps each conversation its cost', kept == 4, kept)
+    check('the store keeps each conversation its cost', kept == 7, kept)
     check('...and one it was not kept for has a cost nobody knows', len(got) == 1 and 'cost' in got[0] and got[0]['cost'] is None, got)
     check('...in clean JSON-RPC, to the end', c.close() == 0 and c.violations == [], c.violations[:3])
     os.unlink(LAB + '/catalog.json')

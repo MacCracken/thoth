@@ -652,7 +652,7 @@ fn _gfeed_splash_row(cmds, x, py, w, i) {
 # 0.35.2 reasoning fold: the collapse preference for the live "thinking" block (the model's chain-of-thought,
 # reasoning_content -> _reason_acc in hoosh.cyr). Default expanded (0). Ctrl+R toggles it (gkey -> greason_toggle).
 # The preference persists across turns (fold it away once, it stays away); the reasoning text itself is transient,
-# reset per turn/round with the reply. Empty when no reasoning text arrives (hoosh <= 2.7.1 on Claude 4.7+; see _reason_acc).
+# reset per turn/round with the reply. Empty when no reasoning text arrives (see _reason_acc).
 var _greason_collapsed = 0;
 fn greason_collapsed() { return _greason_collapsed; }
 fn greason_toggle() { if (_greason_collapsed == 0) { _greason_collapsed = 1; } else { _greason_collapsed = 0; } return 0; }
@@ -760,6 +760,14 @@ fn _gfeed_prompt(cmds, xbase, cy, avail) {
     cy = _gfeed_para(cmds, xbase + 40, cy, avail - 40, _gfeed_ink(ROLE_FG), gturn_text());
     return cy + GFEED_GAP;
 }
+# _gfeed_tools_unlanded (0.63.1): the cards of a turn that left no reply, above the notice that says why. A turn that ran a tool is kept since
+# 0.56.2, broken or not, and its row in the history has drawn them.
+fn _gfeed_tools_unlanded(cmds, xbase, cy, avail) {
+    if (gturn_reply_landed() == 1) { return cy; }
+    var ty = gtool_build(cmds, xbase, cy, avail);
+    if (ty > cy) { return ty + GFEED_GAP; }
+    return cy;
+}
 fn _gfeed_flow(cmds, xbase, cy0, avail, n) {
     var cy = cy0;
     var i = 0;
@@ -844,27 +852,29 @@ fn _gfeed_flow(cmds, xbase, cy0, avail, n) {
     # a turn that appended no assistant reply (0.30.4): an honest transient notice — the window renders only
     # session_history, so a failed turn (unreachable hoosh, transport/http error) would otherwise vanish silently.
     if (gturn_failed() == 1) {
-        var fcy = gtool_build(cmds, xbase, cy, avail);            # 0.30.16: what the failed turn attempted (if it ran tools)
-        if (fcy > cy) { cy = fcy + GFEED_GAP; }
-        cy = _gfeed_para(cmds, xbase, cy, avail, _ui_rgb(ROLE_RED), "the turn did not complete - is hoosh reachable? try /reprobe");
+        cy = _gfeed_tools_unlanded(cmds, xbase, cy, avail);       # 0.30.16: what the failed turn attempted (if it ran tools)
+        var fw = "the turn did not complete - is hoosh reachable? try /reprobe";
+        if (hoosh_health() == HOOSH_HEALTH_UP) { fw = "the turn did not complete"; }      # 0.63.1: it answered
+        cy = _gfeed_para(cmds, xbase, cy, avail, _ui_rgb(ROLE_RED), fw);
         cy = cy + GFEED_GAP;
     }
     # 0.52.8 (audit A1): the provider ENDED the turn short — a refusal, or the output ceiling — and the notice says which,
     # in the words the TUI prints (hoosh_finish_sentence). With no reply landed, the tools the turn ran draw first, as a
     # failed turn's do; a landed reply that was cut gets the notice beneath it.
     if (gturn_note() != 0) {
-        if (gturn_note() != 3) {
-            var ncy = gtool_build(cmds, xbase, cy, avail);
-            if (ncy > cy) { cy = ncy + GFEED_GAP; }
-        }
+        cy = _gfeed_tools_unlanded(cmds, xbase, cy, avail);
         cy = _gfeed_para(cmds, xbase, cy, avail, _ui_rgb(ROLE_RED), gturn_note_text());
         cy = cy + GFEED_GAP;
     }
     # 0.34.3: an Esc-INTERRUPTED turn that kept no partial — a neutral "stopped" notice, not the red failure one.
     if (gturn_stopped() == 1) {
-        var scy = gtool_build(cmds, xbase, cy, avail);            # tools the stopped turn had run before Esc (if any)
-        if (scy > cy) { cy = scy + GFEED_GAP; }
+        cy = _gfeed_tools_unlanded(cmds, xbase, cy, avail);       # tools the stopped turn had run before Esc (if any)
         cy = _gfeed_para(cmds, xbase, cy, avail, _ui_rgb(ROLE_MUTED), "- stopped -");
+        cy = cy + GFEED_GAP;
+    }
+    # 0.63.1: a budget the last turn's replies were not all counted against. Said once a session, and on stderr nobody at the window reads it.
+    if ((gturn_active() == 0) && (budget_notice() != 0)) {
+        cy = _gfeed_para(cmds, xbase, cy, avail, _ui_rgb(ROLE_RED), budget_notice());
         cy = cy + GFEED_GAP;
     }
     # 0.48.0: a conversation-file save that failed mid-session disabled resume (degraded closed, never faked). The
@@ -874,6 +884,15 @@ fn _gfeed_flow(cmds, xbase, cy0, avail, n) {
     # messages hides the greeting — so the flow carries the same fact whenever the greeting is not drawn.
     cy = _gfeed_broke_notices(cmds, xbase, cy, avail);
     if (_gfeed_greeting_on(n) == 0) {
+        var bi = 0;                                                    # 0.63.1: a config file that was not used
+        while (bi < CFG_BAD_N) {
+            if (config_bad_at(bi) != 0) {
+                cy = _gfeed_para(cmds, xbase, cy, avail, _ui_rgb(ROLE_RED), config_bad_at(bi));
+                cy = _gfeed_para(cmds, xbase, cy, avail, _ui_rgb(ROLE_FAINT), config_bad_so(bi));
+                cy = cy + GFEED_GAP;
+            }
+            bi = bi + 1;
+        }
         if (sess_persist_why() != 0) {
             var swhy = gturn_note_join(sess_persist_why(), " - ", sess_persist_why_rest());
             cy = _gfeed_para(cmds, xbase, cy, avail, _ui_rgb(ROLE_RED), swhy);

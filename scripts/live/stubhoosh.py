@@ -21,24 +21,37 @@ GET /v1/models (one model: stub-model) and GET /v1/health. The LAST user message
   md             a markdown reply (heading, bold, inline code, a list, a fenced block, a table, a quote)
   cut: <x>       content "partial answer about <x>", then finish_reason "length" (the output ceiling)
   thinkcut: <x>  reasoning_content only, then finish_reason "length" with no content (cut while thinking)
+  broke: <x>     content "partial answer about <x>", then the provider's error (ERROR below), as hoosh passes one on: a frame with a top-level
+                 `error` and finish_reason "error", an ordinary "stop" behind it, and no usage. Unstreamed, an HTTP 502
+  thinkbroke: <x> the same after reasoning_content only
+  callbroke: <json> the same after a whole round of calls, written as round: has them
+  died: <x>      content "partial answer about <x>", and the connection closes: no finish reason, no [DONE], no usage
+  ended: <x>     content "answer about <x>" and an ordinary "stop", and then the connection is reset: no [DONE], no usage
+  thought: <x>   reasoning_content only, then an ordinary "stop": a model that thought and said nothing
   refuse         no content, finish_reason "content_filter" (a provider's safety refusal, as hoosh 2.8.0 maps it)
   big: <n>       about n bytes of numbered 64-byte lines ending in a line "END-OF-REPLY", in small deltas
   bigchunked: <n> the same, sent with Transfer-Encoding: chunked (what a real gateway does)
   bigthink: <n>  about n bytes of the same lines as reasoning_content, then content "answer after thinking"
   uncounted      "hello from stub", with no usage: a gateway that does not say what a reply used
+  uncounted round: <json> the same as round:, with no usage for the calls and one for the "done" after them
   anything else  "hello from stub"
 Each request is logged to stdout: path, stream, message count, the chosen reply, and what a strict provider would refuse in it: `REFUSE <why>` for a call
-with no result, a result with no call, an id used twice, over 256 messages or over 1 MB (hoosh's own limits). STUB_WINDOW is a window in tokens: a request
+with no result, a result with no call, an id used twice, over 256 messages (hoosh's limit) or over 1 MB (thoth's, and hoosh's before 2.13.2). STUB_WINDOW is a window in tokens: a request
 over it, at three bytes a token, is refused as Anthropic would, and GET /v1/models says STUB_SAYS_WINDOW, or nothing. STUB_WATCH, a comma-separated list, adds a
 `WATCH word 0|1` line for each word: whether that request carried it. STUB_COUNTS makes the usage in the replies real, four bytes to a token, with what a
 request that asks for the cache has in common with the one before it as cached tokens; without it every reply says 10 and 5.
+STUB_THINK is a comma-separated list of models whose provider wants their thinking back, as DeepSeek's does: a request of one of them that has tools is
+refused unless every message of the assistant's has a reasoning_content that is not blank, each reply of theirs has a thought ("thought 7."),
+and what came back is logged as `THOUGHTS <json list>`. Every other model's provider refuses the field, as Mistral's does.
 STUB_CATALOG names a JSON file, read at each request while it is there: {"data": [...], "providers": [...], "wait": seconds, "status": code}, what
 GET /v1/models/catalog and /v1/health/providers say. Every chat request is also logged as `SIZE <bytes>` and `AS <model> | <the first 200 characters of its system message>`.
 """
 import http.server
 import json
 import os
+import socket
 import socketserver
+import struct
 import sys
 import time
 
@@ -52,6 +65,9 @@ def bigtext(n):
     return "".join(lines) + "END-OF-REPLY\n"
 
 
+ERROR = {"type": "upstream_error", "code": 529, "message": "Overloaded, try later"}
+THINK = set(filter(None, os.environ.get("STUB_THINK", "").split(",")))
+THOUGHTS = [0]
 LOOPS = {}
 LAST = [b""]
 
@@ -76,7 +92,12 @@ def refuse(body, size):
     window = int(os.environ.get("STUB_WINDOW", "0"))
     if window and size // 3 > window:
         return "prompt is too long: %d tokens > %d maximum" % (size // 3, window)
-    for m in msgs:
+    wants = body.get("model") in THINK
+    for k, m in enumerate(msgs):
+        if m.get("role") == "assistant" and wants and body.get("tools") and not str(m.get("reasoning_content") or "").strip():
+            return "The `reasoning_content` in the thinking mode must be passed back to the API."
+        if "reasoning_content" in m and not wants:
+            return "messages.%d.reasoning_content: Extra inputs are not permitted" % k
         if m.get("role") == "tool":
             if m.get("tool_call_id") not in owed:
                 return "a result with no call before it: %r" % m.get("tool_call_id")
@@ -118,6 +139,18 @@ def plan(msgs):
         return "text", None, "done"
     if text.strip() == "curly":  # a command the kit cannot type: the confirm card must draw these bytes, not ASCII
         return "tool", None, "echo \u201cquoted\u201d \u2014 done"
+    if "thinkbroke:" in text:
+        return "broke", "pondering %s when the provider fails" % text.split("thinkbroke:", 1)[1].strip(), ""
+    if "callbroke:" in text:
+        return "callbroke", None, json.loads(text.split("callbroke:", 1)[1])
+    if "broke:" in text:
+        return "broke", None, "partial answer about " + text.split("broke:", 1)[1].strip()
+    if "died:" in text:
+        return "died", None, "partial answer about " + text.split("died:", 1)[1].strip()
+    if "ended:" in text:
+        return "ended", None, "answer about " + text.split("ended:", 1)[1].strip()
+    if "thought:" in text:
+        return "text", "pondering %s, and nothing comes of it" % text.split("thought:", 1)[1].strip(), ""
     if "round:" in text:
         return "round", None, json.loads(text.split("round:", 1)[1])
     if "slowcall:" in text:
@@ -200,9 +233,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         msgs = body.get("messages", [])
         stream = bool(body.get("stream"))
         kind, reasoning, arg = plan(msgs)
+        if body.get("model") in THINK:
+            print("THOUGHTS", json.dumps([m.get("reasoning_content") for m in msgs if m.get("role") == "assistant"]), flush=True)
+            if not reasoning:                            # in an unstreamed reply too, as from hoosh 2.13.2
+                THOUGHTS[0] += 1
+                reasoning = "thought %d." % THOUGHTS[0]
         counts = usage(body)
         said = [m.get("content") for m in msgs if m.get("role") == "user" and isinstance(m.get("content"), str)]
-        if said and said[-1].startswith("uncounted"):
+        if (said and said[-1].startswith("uncounted") and (kind == "round" or "round:" not in said[-1])) or kind in ("broke", "callbroke"):
             counts = None
         print("POST", self.path, "stream", stream, "msgs", len(msgs), "reply", kind, flush=True)
         system = next((m.get("content") for m in msgs if m.get("role") == "system" and isinstance(m.get("content"), str)), "")
@@ -216,13 +254,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if kind in ("slowtool", "slowcalltool"):
             time.sleep(2)
             kind = kind[4:]
+        broke = kind in ("broke", "callbroke")
+        if broke and not stream:
+            return self._json(502, {"error": ERROR})
         tool_name, tool_args = "shell", {"command": arg}
         if kind == "readtool":
             kind, tool_name, tool_args = "tool", "read_file", {"path": arg}
         if kind == "calltool":
             kind, tool_name, tool_args = "tool", arg, {}
         calls = [[tool_name, tool_args]]
-        if kind == "round":
+        if kind in ("round", "callbroke"):
             kind, calls = "tool", arg
         finish_word = {"cut": "length", "refuse": "content_filter"}.get(kind, "stop")
         if not stream:
@@ -233,8 +274,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 msg = {"role": "assistant", "content": "slow reply (not streamed)" if kind == "slow" else arg}
                 finish = finish_word
-                if reasoning:
-                    msg["reasoning_content"] = reasoning
+            if reasoning:
+                msg["reasoning_content"] = reasoning
             return self._json(200, {"id": "c1", "object": "chat.completion", "model": "stub-model",
                                     "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
                                     **({"usage": counts} if counts else {})})
@@ -255,12 +296,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(raw)
 
         def event(delta, finish=None):
+            if finish and broke:
+                failed = {"id": "c1", "object": "chat.completion.chunk", "model": "stub-model", "error": ERROR,
+                          "choices": [{"index": 0, "delta": {}, "finish_reason": "error"}]}
+                send(b"data: " + json.dumps(failed).encode() + b"\n\n")
+                finish = "stop"
             chunk = {"id": "c1", "object": "chat.completion.chunk", "model": "stub-model",
                      "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
             send(b"data: " + json.dumps(chunk).encode() + b"\n\n")
             self.wfile.flush()
         try:
             if kind == "tool":
+                if reasoning:
+                    event({"role": "assistant", "content": None, "reasoning_content": reasoning})
                 for k, c in enumerate(calls):
                     event({"role": "assistant", "tool_calls": [{"index": k, "id": "call_%d" % (k + 1), "type": "function",
                                                                 "function": {"name": c[0], "arguments": ""}}]})
@@ -294,7 +342,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     event({"content": arg[k:k + 16]})
                     if not kind.startswith("big"):
                         time.sleep(0.02)
-                event({}, finish_word)
+                if kind != "died":
+                    event({}, finish_word)
+            if kind in ("died", "ended"):
+                if kind == "ended":
+                    time.sleep(0.3)                         # a reset throws away what the client has not read
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.connection.close()
+                self.close_connection = True
+                return
             if counts and (body.get("stream_options") or {}).get("include_usage"):
                 send(b"data: " + json.dumps({"id": "c1", "object": "chat.completion.chunk", "model": "stub-model", "choices": [],
                                              "usage": counts}).encode() + b"\n\n")

@@ -84,10 +84,13 @@ source <(thoth --completion bash)                          # tab-complete thoth'
 ```
 
 The `--json` envelope is `{response, model, turns, tokens?, cost?, finish_reason?, reply_cut?, elapsed_ms}`. The marked
-fields appear only when known, never faked: `finish_reason` is the gateway's word (`"length"` means the answer was cut), and
+fields appear only when known, never faked: `finish_reason` is the provider's word (`"length"` means the reply hit its output ceiling, or that the
+model's context window was full), and
 `reply_cut` says thoth kept only part of a very long one. A turn thoth
 stopped itself prints the same object with an empty `response`, plus `stopped` (`budget`, `iterations`
-or `work_set`) and `stopped_why`, and still exits 1. Any other failure prints nothing to stdout.
+or `work_set`) and `stopped_why`, and still exits 1. Any other failure, a reply that broke off part way
+included, prints nothing to stdout, writes no `-o` file and says why on stderr. With `--events` the `error` line says why too, and
+has a `finish_reason` only when the provider gave one.
 
 ## 4b. Capturing a session that crashes, hangs, or is killed
 

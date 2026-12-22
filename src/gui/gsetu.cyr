@@ -12,7 +12,8 @@
 #     Every Ctrl chord is the compositor's: the F keys do in this window what the chords do elsewhere (ginput.cyr).
 #   - A channel on AGNOS holds 64 records and drops the OLDEST when it is full, so a release can be lost.
 #   - The largest buffer depends on the machine: 32 MiB with graphics memory, 2 MiB without (QEMU).
-#   - A client that ends keeps its window, showing its last frame, until the operator closes it.
+#   - A client that ends keeps its window until the operator closes it or a new client needs the room. Its title then ends in "(gone)";
+#     its last frame shows only where the desktop draws without a GPU.
 
 var GSU_OPEN_W = 960;            # 960 x 540 is 2,073,600 bytes: the usual 960 x 600 does not fit in 2 MiB
 var GSU_OPEN_H = 540;
@@ -21,6 +22,7 @@ var GSU_BUF_SURE = 2097152;      # what every machine gives one buffer
 var GSU_RING = 64;               # the records an AGNOS channel holds
 var GSU_DRAIN_MAX = 512;         # records one look takes, so a flood never holds the loop
 var GSU_RETRY_MS = 100;          # a present that failed is made again after this long
+var GSU_SIZE_MS = 200;           # 0.63.1: the least time between two sizes (gsu_size_left)
 var GSU_LEAVE_MS = 1000;         # how long the last frame's buffer outlives the loop
 var GSU_NOTCH_PX = 15;           # one wheel notch, in the pixels a Wayland compositor sends for one
 
@@ -32,6 +34,8 @@ var gsu_gone = 0;                # 1 once the compositor closed the window or we
 var gsu_cfg_w = 0;               # the size last asked for
 var gsu_cfg_h = 0;
 var gsu_cfg_new = 0;             # 1 until it is adopted
+var gsu_sizing = 0;              # 1 from a size's adoption until a frame of it has gone
+var gsu_sized = 0;               # the clock of that frame; 0 while the window has the size it opened at
 var gsu_owed = 0;                # 1 while the frame in gsu_buf has not reached the compositor
 var gsu_tried = 0;               # the clock of the last present
 var gsu_err = 0;                 # why the open failed (GsuErr), with setu's code beside it
@@ -224,9 +228,14 @@ fn gsu__pixels(w, h): i64 {
 fn gsu_present(): i64 {
     if ((gsu_gone == 1) || (gsu_c == 0)) { return 0; }
     gsu_tried = clock_now_ms();
+    # 0.63.1: a desktop that hangs reads nothing, and once the socket is full the call below waits for it for good, where no signal is looked at.
+    #ifdef CYRIUS_TARGET_LINUX
+    if (fd_wait_ready(setu_client_fd(gsu_c), 1, 0) == 0) { gsu_owed = 1; gsu_rc = 0 - 11; return gsu_rc; }
+    #endif
     gsu_rc = setu_client_present(gsu_c, gsu_buf, gwl_win_w, gwl_win_h);
     gsu_owed = 0;
     if (gsu_rc != 0) { gsu_owed = 1; }
+    elif (gsu_sizing == 1) { gsu_sizing = 0; gsu_sized = clock_now_ms(); }     # after the call: writing 32 MiB takes its time
     return gsu_rc;
 }
 
@@ -240,6 +249,8 @@ fn gsu__open_failed(why, rc): i64 {
 fn gsu_open(): i64 {
     gsu_gone = 0;
     gsu_cfg_new = 0;
+    gsu_sizing = 0;
+    gsu_sized = 0;
     gsu_err = GSU_ERR_NONE;
     gsu_keys_up();
     #ifdef CYRIUS_TARGET_AGNOS
@@ -292,22 +303,40 @@ fn gsu__drain(): i64 {
     #endif
     return n;
 }
+# gsu_size_left (0.63.1): how many ms from `now` the next size has to wait. PURE.
+# A frame of a new size goes in a new buffer, and setu removes the old one between the two records that name the new one. The desktop
+# takes the records and reads the buffer once a frame. If it looks just then, with the old size's frame still unread, the buffer it was
+# told of is gone, and on Linux that ends the client: a dragged edge closed the window within a second. So the next size waits until the
+# frame of this one was surely read. Nothing says that it was, so it is a time, and longer than any desktop frame that was measured:
+# 22 ms on Linux, 170 ms on AGNOS. Behind a slower one, about one size in 1500 still met it.
+# The first size never waits: it is asked of a window that is on the screen, so the buffer it opened with was read.
+fn gsu_size_left(now): i64 {
+    var left = gsu_sized + GSU_SIZE_MS - now;
+    if (left < 0) { return 0; }
+    return left;
+}
 fn gsu__mask(): i64 {
     if (gsu_gone == 1) { return GWL_WIN_EV_CLOSE; }
     var m = GWL_WIN_EV_FRAME;
     if (gwl_wl_key_pending() == 1) { m = m | GWL_WIN_EV_KEY; }
     if (gwl_wl_ptr_pending() == 1) { m = m | GWL_WIN_EV_POINTER; }
-    if (gsu_cfg_new == 1) { m = m | GWL_WIN_EV_RESIZE; }
+    if ((gsu_cfg_new == 1) && (gsu_size_left(clock_now_ms()) == 0)) { m = m | GWL_WIN_EV_RESIZE; }
     return m;
 }
 fn gsu_poll_events(): i64 { gsu__drain(); return gsu__mask(); }
 
-# gsu_wait: gwl_win_wait's contract over the client's fd, after the frame that is owed.
+# gsu_wait: gwl_win_wait's contract over the client's fd, after the frame that is owed. A size whose time has come is an event too: the
+# last one of a drag has nothing behind it to wake the wait.
 fn gsu_wait(ms): i64 {
     if (gsu_gone == 1) { return 1; }
     if (gsu_owed == 1) {
         if ((clock_now_ms() - gsu_tried) >= GSU_RETRY_MS) { gsu_present(); }
         if ((gsu_owed == 1) && (ms > GSU_RETRY_MS)) { ms = GSU_RETRY_MS; }
+    }
+    if (gsu_cfg_new == 1) {
+        var left = gsu_size_left(clock_now_ms());
+        if (left == 0) { return 1; }
+        if (ms > left) { ms = left; }
     }
     var r = fd_wait_ready(setu_client_fd(gsu_c), 0, ms);
     #ifdef CYRIUS_TARGET_AGNOS
@@ -341,7 +370,16 @@ fn gsu_resize_apply(): i64 {
     gwl_win_w = load64(&sz);
     gwl_win_h = load64(&sz + 8);
     gsu_owed = 0;                                                    # the pixels are the old size's: the caller draws them again
+    gsu_sizing = 1;
     return 0;
+}
+
+# gsu_size_last (0.63.1): before the frame that stays, a size that is still waiting is waited for and adopted. 1 when there was one.
+fn gsu_size_last(): i64 {
+    if (gsu_cfg_new == 0) { return 0; }
+    sleep_ms(gsu_size_left(clock_now_ms()));
+    gsu_resize_apply();
+    return 1;
 }
 
 # gsu_close: leave. The compositor reads a frame at its own next one, and nothing says when it has: aethersafha took 170 ms a frame
@@ -351,6 +389,7 @@ fn gsu_close(): i64 {
     if (gsu_c == 0) { return 0; }
     var end = clock_now_ms() + GSU_LEAVE_MS;
     while (gsu_gone == 0) {
+        gsu_cfg_new = 0;                                             # 0.63.1: nobody adopts a size now, and gsu_wait must not return at once for one
         var left = end - clock_now_ms();
         if (left <= 0) { break; }
         if (left > GSU_RETRY_MS) { left = GSU_RETRY_MS; }

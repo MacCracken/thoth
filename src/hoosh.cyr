@@ -123,13 +123,11 @@ fn agent_stop_set(word, why) { _agent_stop_word = word; _agent_stop_why = why; r
 # Reasoning accumulator (0.35.2): when a model exposes its chain-of-thought,
 # hoosh translates the provider's native thinking stream into `reasoning_content`
 # SSE deltas; both turn paths collect them here so the GUI can render a
-# collapsible "thinking" fold above the answer. Empty when no reasoning TEXT arrives —
-# which, measured 2026-10-09, was every Claude 4.7+ turn through hoosh <= 2.7.1: those
-# models return EMPTY thinking text unless the request asks `display: "summarized"`,
-# and hoosh 2.8.0 is the first to ask. Reset per round, alongside _hoosh_acc. Mirrors
-# the accumulator directly above.
-# 0.53.3: it grows like the reply, to REASON_ACC_MAX. Reasoning reaches no machine channel and no request, so the cut is
-# marked in the text itself: the fold, /save and the session file all carry that line with no field of their own.
+# collapsible "thinking" fold above the answer. Empty when no reasoning TEXT arrives: a Claude's
+# before hoosh 2.8.0, every other provider's before 2.13.1, any reply that is not streamed before
+# 2.13.2, and OpenAI's always. Reset per round, alongside _hoosh_acc. Mirrors the accumulator above.
+# 0.53.3: it grows like the reply, to REASON_ACC_MAX. No machine channel has a field for a cut in it, so the cut is marked in the text itself: the fold,
+# /save, the session file and, for a provider that wants it back (0.63.1, context.cyr), the next request all carry that line.
 var _reason_acc = 0;
 var _reason_acc_len = 0;
 var _reason_acc_cap = 0;           # bytes allocated at _reason_acc
@@ -418,8 +416,8 @@ fn _append_int_cap(dst, off, cap, n) {
 # original single-user-message shape, preserved). `stream` (1/0) sets the
 # _append_reasoning_effort: emit the top-level "reasoning_effort" field when
 # [hoosh].reasoning is set (0.35.2). hoosh maps it to the provider's native
-# effort control (Anthropic adaptive thinking output_config.effort); providers
-# that don't expose reasoning ignore it. Off -> nothing appended. Shared by both
+# effort control (Anthropic adaptive thinking output_config.effort), and leaves it out
+# for a model or a provider that takes none. Off -> nothing appended. Shared by both
 # request builders (hoosh_build_request and agent_build_request).
 # _hoosh_max_tokens: the output budget to send with a request. Thinking tokens are drawn from the SAME
 # budget as the answer, so a turn that emits reasoning_effort asks for the larger ceiling; off -> the
@@ -514,11 +512,8 @@ fn hoosh_build_request(dst, model, system, mem, prompt, stream) {
     off = _append_cstr_cap(dst, off, cap, "\"}],\"max_tokens\":");
     off = _append_int_cap(dst, off, cap, _hoosh_max_tokens());   # 0.38.2: the reasoning ceiling when effort is on
     off = _append_reasoning_effort(dst, off, cap);   # 0.35.2: reasoning_effort when [hoosh].reasoning set
-    # stream_options:{include_usage} asks the gateway to append a final usage frame to the SSE stream (0.10.2).
-    # hoosh does not send one yet (re-checked at 2.6.10: it meters a stream by the reservation and names this
-    # decode as its follow-up), so a streamed turn still carries no token count — [budget] announces that it
-    # cannot be enforced on this path. The option STAYS (0.45.5): it is what hoosh's follow-up will honour, and
-    # _agent_sse_cb / hoosh_extract_usage already read the frame, so nothing here changes when it lands.
+    # stream_options:{include_usage} asks the gateway for a last frame with the token counts (0.10.2), as the provider gave them. hoosh sends it from
+    # 2.8.0 on, and none when it has not both counts: a reply that was cut, a server that gave none ([budget] says so, budget.cyr).
     if (stream == 1) { off = _append_cstr_cap(dst, off, cap, ",\"stream\":true,\"stream_options\":{\"include_usage\":true}}"); }
     else { off = _append_cstr_cap(dst, off, cap, ",\"stream\":false}"); }
     if (off > (cap - 1)) { off = cap - 1; }   # 0.39.0 (A-6): the returned length is a POST body
@@ -691,8 +686,10 @@ fn hoosh_recap_call(span) {
     if ((status < 200) || (status >= 300)) { _hoosh_sum_err = HOOSH_SUM_HTTP; return 0; }
     var content = hoosh_extract_content(body, blen);
     if (content == 0) { _hoosh_sum_err = HOOSH_SUM_EMPTY; return 0; }
+    var priced = conv_cost_count(conv_active());
     _hoosh_account_usage(bayan_json_v_parse_buf(body, blen));   # honest: this call spent the user's tokens
     var n = str_len(content);
+    hoosh_cost_settle(priced, n);
     if (n <= 0) { _hoosh_sum_err = HOOSH_SUM_EMPTY; return 0; }
     var out = alloc(n + 1);
     memcpy(out, str_data(content), n);
@@ -914,10 +911,12 @@ fn _hoosh_emit_msg_at(dst, off, cap, i, wrote, work) {
     }
     # 0.58.0: the rounds that led to a reply go before it, byte for byte as the turn sent them. Not without tools: a provider refuses calls to none.
     if ((work == 1) && (session_history_work_len(i) > 0)) {
-        off = _agent_copy(dst, off, session_history_work(i), session_history_work_len(i), cap);
+        off = ctx_msg_work_put(dst, off, cap, i);
         off = _append_cstr_cap(dst, off, cap, ",");
     }
-    return _hoosh_emit_msg_cap(dst, off, cap, session_history_role(i), session_history_content(i));
+    off = _hoosh_emit_msg_cap(dst, off, cap, session_history_role(i), session_history_content(i));
+    if (work == 1) { off = ctx_reply_think_put(dst, off, cap, i); }      # 0.63.1: nor its thinking, which is asked for with the tools
+    return off;
 }
 # _hoosh_emit_lead: a conversation whose first message sent is a reply (/compact can leave one) opens with a line of the user's, because a provider wants one there.
 # The map was always first, and stood in for it.
@@ -989,17 +988,20 @@ fn hoosh_build_messages(dst, model, system, mem, stream) {
 #
 # 0.38.4: the max_tokens/reasoning_effort pair is emitted here too. Those two fields are derived
 # from config, not from the message envelope, so they are IDENTICAL across all three live builders —
-# which makes the preview faithful on the agentic path as well, where /dry still shows the plain
-# envelope and merely annotates the `tools` array it does not compose.
+# which makes the preview faithful on the agentic path as well, where /dry only annotates the `tools` array it does not compose.
+# 0.63.1: and that path's messages: every one since the last compaction, with the tool rounds before a reply and, for a model that wants it, the thinking.
 #
 # KNOWN second-order edge (acceptable for a preview): `_hoosh_history_start` budgets the
 # history tail over the CURRENT history (without `prompt`'s bytes), whereas the live turn
 # appends `prompt` first so its budget includes them. At a ~32 KiB-of-history boundary the
 # preview can include one more old message than the live turn would (the prompt is bounded
 # by the 4 KiB input line, so the skew is small). Faithful for any normal conversation.
+var HOOSH_DRY_CAP = 1048576;     # AGENT_REQ_CAP; dst holds this many bytes
 fn hoosh_build_dry(dst, model, system, mem, prompt, stream) {
-    var cap = HOOSH_REQ_CAP;
-    var start = _hoosh_history_start(HOOSH_REQ_CAP);
+    var cap = HOOSH_DRY_CAP;
+    var agentic = config_hoosh_tools();
+    var start = 0;
+    if (agentic == 1) { start = ctx_from(); } else { cap = HOOSH_REQ_CAP; start = _hoosh_history_start(cap); }
     var total = session_history_len();
     var off = 0;
     off = _append_cstr_cap(dst, off, cap, "{\"model\":\"");
@@ -1020,7 +1022,7 @@ fn hoosh_build_dry(dst, model, system, mem, prompt, stream) {
     off = _hoosh_emit_lead(dst, off, cap, start, wrote);
     if (_hoosh_has_lead(start) == 1) { wrote = 1; }
     var i = start;
-    while (i < total) { off = _hoosh_emit_msg_at(dst, off, cap, i, wrote, 0); wrote = 1; i = i + 1; }
+    while (i < total) { off = _hoosh_emit_msg_at(dst, off, cap, i, wrote, agentic); wrote = 1; i = i + 1; }
     if (ctx_map_due(start) == 1) { off = _hoosh_emit_map(dst, off, cap, wrote); wrote = 1; }   # what the turn would put beside the question
     if (wrote == 1) { off = _append_cstr_cap(dst, off, cap, ","); }   # the pending user turn
     off = _hoosh_emit_msg_cap(dst, off, cap, "user", prompt);
@@ -1040,12 +1042,11 @@ fn hoosh_build_dry(dst, model, system, mem, prompt, stream) {
 # hoosh routing). A public accessor so /dry can't drift from the real path.
 fn hoosh_model_cur() { return _hoosh_model(); }
 
-# hoosh_dry_buf: the shared request buffer (lazily allocated). /dry composes into the
-# SAME buffer a real turn uses — harmless (it is overwritten by the next turn) and keeps
-# the preview byte-for-byte what the turn would build.
+# hoosh_dry_buf: /dry's buffer, as long as the longest request a turn builds. Lazily allocated.
+var _hoosh_dry = 0;
 fn hoosh_dry_buf() {
-    if (_hoosh_req == 0) { _hoosh_req = alloc(HOOSH_REQ_CAP); }
-    return _hoosh_req;
+    if (_hoosh_dry == 0) { _hoosh_dry = alloc(HOOSH_DRY_CAP); }
+    return _hoosh_dry;
 }
 
 # _hoosh_clean_text (0.45.0): the Str of JSON string value `v` with the TEXT policy applied IN PLACE (clean_text_n),
@@ -1098,6 +1099,23 @@ fn hoosh_extract_content(body, body_len) {
     var content = bayan_json_v_obj_get_by_cstr(msg, "content");
     if (content == 0) { return 0; }
     return _hoosh_clean_text(content);
+}
+
+# _hoosh_take_thought (0.63.1): the thinking in a parsed response body, which hoosh sends since 2.13.2, into the accumulator a stream's goes to. `show` 1 hands
+# it to the surface as well; a delegated child's is not the turn's to show. Returns its bytes.
+fn _hoosh_take_thought(v, show) {
+    if (v == 0) { return 0; }
+    var ch = bayan_json_v_obj_get_by_cstr(v, "choices");
+    if (ch == 0) { return 0; }
+    var c0 = bayan_json_v_arr_get(ch, 0);
+    if (c0 == 0) { return 0; }
+    var msg = bayan_json_v_obj_get_by_cstr(c0, "message");
+    if (msg == 0) { return 0; }
+    var s = _hoosh_clean_text(bayan_json_v_obj_get_by_cstr(msg, "reasoning_content"));
+    if (s == 0) { return 0; }
+    var n = str_len(s);
+    if (n > 0) { _reason_acc_append(str_data(s), n); if (show == 1) { _reason_chunk(str_data(s), n); } }
+    return n;
 }
 
 # hoosh_extract_delta: pull choices[0].delta.content out of ONE OpenAI SSE
@@ -1168,8 +1186,17 @@ fn _ag_err_body(status, body, blen) {
     if ((_ag_err_seen == 1) && (_ag_err_code == 0)) { _ag_err_code = status; }
     return 0;
 }
-# _ag_err_capture: pull a top-level `error` object out of an already-parsed frame. Returns 1 if one
-# was found. Keeps the FIRST error of a round — the provider's initiating fault, not a later echo.
+# _ag_err_words (0.63.1): what an `error` says, a Str, or 0: its message, or the error itself where it is a text.
+fn _ag_err_words(err) {
+    var m = err;
+    if (bayan_json_v_tag(err) != JTAG_STR) { m = bayan_json_v_obj_get_by_cstr(err, "message"); }
+    var s = bayan_json_v_str(m);
+    if (s == 0) { return 0; }
+    if (str_len(s) == 0) { return 0; }
+    return s;
+}
+# _ag_err_capture: pull a top-level `error` out of an already-parsed frame. Returns 1 if one
+# was found. Keeps the FIRST error of a round that says anything — the provider's initiating fault, not a later echo.
 #
 # ⚠ 0.45.0 — THE MESSAGE IS CLEANED IN THE COPY, where the provider's bytes enter thoth. A JSON unicode
 # escape decodes to a real ESC, and this copy was byte for byte: the interactive landing drew it through
@@ -1181,38 +1208,36 @@ fn _ag_err_body(status, body, blen) {
 fn _ag_err_capture(v) {
     var err = bayan_json_v_obj_get_by_cstr(v, "error");
     if (err == 0) { return 0; }
-    if (_ag_err_seen == 1) { return 1; }
-    _ag_err_seen = 1;
+    # 0.63.1: one that says nothing is none: `null`, `{}` or `""` on an ordinary frame, or a code of 0 with no message. It was harmless while an
+    # error was only asked for behind an empty stream.
+    var ms = _ag_err_words(err);
     var c = bayan_json_v_obj_get_by_cstr(err, "code");
-    if (c != 0) { _ag_err_code = bayan_json_v_int(c); }
-    var m = bayan_json_v_obj_get_by_cstr(err, "message");
-    if (m != 0) {
-        var ms = bayan_json_v_str(m);
-        if (ms != 0) {
-            if (_ag_err_msg == 0) { _ag_err_msg = alloc(AG_ERRMSG_CAP); }
-            if (_ag_err_msg != 0) {
-                var n = str_len(ms);
-                if (n > (AG_ERRMSG_CAP - 1)) { n = AG_ERRMSG_CAP - 1; }
-                var d = str_data(ms);
-                var i = 0;
-                while (i < n) { store8(_ag_err_msg + i, _clean_at(d, i, n, 0)); i = i + 1; }   # 0.52.8 (audit F2): the C1-aware policy — one-shot's stderr prints this copy raw
-                store8(_ag_err_msg + i, 0);
-            }
+    var code = bayan_json_v_int(c);
+    var named = bayan_json_v_str(c);                       # OpenAI's codes are words
+    if ((ms == 0) && (code == 0)) { if (named == 0) { return 0; } if (str_len(named) == 0) { return 0; } }
+    if ((_ag_err_code != 0) || (agent_err_msg() != 0)) { return 1; }
+    _ag_err_seen = 1;
+    _ag_err_code = code;
+    if (ms != 0) {
+        if (_ag_err_msg == 0) { _ag_err_msg = alloc(AG_ERRMSG_CAP); }
+        if (_ag_err_msg != 0) {
+            var n = str_len(ms);
+            var d = str_data(ms);
+            if (n > (AG_ERRMSG_CAP - 1)) { n = _acc_fit(d, AG_ERRMSG_CAP - 1); }      # 0.63.1: never inside a character
+            var i = 0;
+            while (i < n) { store8(_ag_err_msg + i, _clean_at(d, i, n, 0)); i = i + 1; }   # 0.52.8 (audit F2): the C1-aware policy — one-shot's stderr prints this copy raw
+            store8(_ag_err_msg + i, 0);
         }
     }
     return 1;
 }
 
-# hoosh_extract_error: pull error.message out of an error response body as a
+# hoosh_extract_error: pull what the error says out of an error response body as a
 # Str, or 0 if not present. Pure — unit-tested.
 fn hoosh_extract_error(body, body_len) {
     var v = bayan_json_v_parse_buf(body, body_len);
     if (v == 0) { return 0; }
-    var err = bayan_json_v_obj_get_by_cstr(v, "error");
-    if (err == 0) { return 0; }
-    var m = bayan_json_v_obj_get_by_cstr(err, "message");
-    if (m == 0) { return 0; }
-    return bayan_json_v_str(m);
+    return _ag_err_words(bayan_json_v_obj_get_by_cstr(v, "error"));
 }
 
 # hoosh_extract_models: parse an OpenAI /v1/models list body and return the
@@ -1263,8 +1288,17 @@ fn _hoosh_cache_field(v, key, most) {
 }
 var HOOSH_USAGE_MAX = 1099511627776;   # 2^40 tokens in one response: implausible, and small enough that no product below overflows
 
-# _hoosh_usage_total: usage.total_tokens, or -1 when absent. Pure.
-fn _hoosh_usage_total(v) { return _hoosh_usage_field(v, "total_tokens"); }
+# _hoosh_usage_total: usage.total_tokens, or -1 when absent. Pure. 0.63.1: without one, or with a 0, the sum of its two parts, one of which may be missing too.
+fn _hoosh_usage_total(v) {
+    var t = _hoosh_usage_field(v, "total_tokens");
+    if (t > 0) { return t; }
+    var p = _hoosh_usage_field(v, "prompt_tokens");
+    var c = _hoosh_usage_field(v, "completion_tokens");
+    if ((p < 0) && (c < 0)) { return t; }
+    if (p < 0) { return c; }
+    if (c < 0) { return p; }
+    return p + c;
+}
 
 # hoosh_cost_micro: the micro-USD cost of (prompt, completion) tokens at the given
 # input/output rates (each micro-USD per 1000 tokens). Integer division truncates the
@@ -1285,7 +1319,7 @@ fn hoosh_cost_cached(prompt, read, written, completion, in_rate, out_rate, cr_ra
 }
 
 # _hoosh_account_usage: fold one response's usage (from an already-parsed value) into
-# the session token + cost tallies (0.10.2/0.10.3). Tokens come from total_tokens; cost
+# the session token + cost tallies (0.10.2/0.10.3). Tokens are _hoosh_usage_total's; cost
 # is priced AT ACCUMULATE — prompt/completion tokens times the ACTIVE model's
 # [pricing.<model>] rate, so a mid-session switch prices each turn correctly. A frame
 # with no usage is a no-op; usage present but the model unpriced is recorded honestly
@@ -1305,12 +1339,16 @@ fn _hoosh_gateway_cost(v) {
 }
 fn _hoosh_account_usage(v) {
     if (v == 0) { return 0; }
-    var tot = _hoosh_usage_field(v, "total_tokens");
-    if (tot >= 0) { session_add_tokens(tot); }
+    var tot = _hoosh_usage_total(v);
+    if (tot == 0) { return 0; }               # 0.63.1: what hoosh writes in an unstreamed reply its server did not count
+    if (tot > 0) { session_add_tokens(tot); }
     var p = _hoosh_usage_field(v, "prompt_tokens");
     if (p > 0) { ctx_note_usage(p); }         # 0.58.0: what a token of this model's is in bytes
     var c = _hoosh_usage_field(v, "completion_tokens");
-    if ((p < 0) && (c < 0)) { return 0; }     # no token breakdown -> nothing to price
+    if ((p < 0) && (c < 0)) {                 # no token breakdown -> nothing to price
+        if (tot > 0) { session_note_unpriced(); }                          # 0.63.1: but it was counted
+        return 0;
+    }
     if (p < 0) { p = 0; }
     if (c < 0) { c = 0; }
     # 0.59.0: what the provider's cache had of the prompt, and what it was given: both inside prompt_tokens, and never more than it.
@@ -1348,20 +1386,29 @@ var HOOSH_FIN_STOP = 1;
 var HOOSH_FIN_LENGTH = 2;
 var HOOSH_FIN_TOOLS = 3;
 var HOOSH_FIN_FILTER = 4;
+var HOOSH_FIN_ERROR = 5;           # 0.63.1: the provider's stream was cut or erred. hoosh sends it with the `error` object
 var _hoosh_finish = 0;
 
 fn hoosh_finish() { return _hoosh_finish; }
+# hoosh_finished (0.63.1): 1 once the provider has said how the reply ended. It is whole then, whatever becomes of the stream behind it.
+fn hoosh_finished() {
+    if ((_hoosh_finish == HOOSH_FIN_NONE) || (_hoosh_finish == HOOSH_FIN_ERROR)) { return 0; }
+    return 1;
+}
 
 fn hoosh_finish_word(f) {
     if (f == HOOSH_FIN_STOP) { return "stop"; }
     if (f == HOOSH_FIN_LENGTH) { return "length"; }
     if (f == HOOSH_FIN_TOOLS) { return "tool_calls"; }
     if (f == HOOSH_FIN_FILTER) { return "content_filter"; }
+    if (f == HOOSH_FIN_ERROR) { return "error"; }
     return "none";
 }
 
 # _hoosh_note_finish: fold choices[0].finish_reason of one parsed frame / response into _hoosh_finish. A frame
 # without one (every delta but the last) leaves it alone; an unknown word reads as stop. Pure but for the global.
+# 0.63.1: hoosh ends every stream with an ordinary "stop", also behind an "error", which stands. That word is the provider's error, with or without
+# an `error` object to say more; behind another reason it changes nothing. An empty one is none: some servers put it on every frame.
 fn _hoosh_note_finish(v) {
     if (v == 0) { return 0; }
     var ch = bayan_json_v_obj_get_by_cstr(v, "choices");
@@ -1369,11 +1416,22 @@ fn _hoosh_note_finish(v) {
     var c0 = bayan_json_v_arr_get(ch, 0);
     if (c0 == 0) { return 0; }
     var fr = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(c0, "finish_reason"));
-    if (fr == 0) { return 0; }
-    if (str_eq_cstr(fr, "length") == 1) { _hoosh_finish = HOOSH_FIN_LENGTH; }
+    if ((fr == 0) || (_hoosh_finish == HOOSH_FIN_ERROR)) { return 0; }
+    if (str_len(fr) == 0) { return 0; }
+    if (str_eq_cstr(fr, "error") == 1) {
+        if (hoosh_finished() == 0) { _hoosh_finish = HOOSH_FIN_ERROR; _ag_err_capture(v); _ag_err_seen = 1; }
+    }
+    elif (str_eq_cstr(fr, "length") == 1) { _hoosh_finish = HOOSH_FIN_LENGTH; }
     elif (str_eq_cstr(fr, "content_filter") == 1) { _hoosh_finish = HOOSH_FIN_FILTER; }
     elif (str_eq_cstr(fr, "tool_calls") == 1) { _hoosh_finish = HOOSH_FIN_TOOLS; }
     else { _hoosh_finish = HOOSH_FIN_STOP; }
+    return 0;
+}
+# _hoosh_note_end (0.63.1): what one frame says of how the reply ended: the provider's error, then the finish reason. `calls` is how many tool calls have
+# begun to arrive. An error behind the finish reason of a reply that brought something is not that reply's.
+fn _hoosh_note_end(v, calls) {
+    if ((hoosh_finished() == 0) || ((_hoosh_acc_len + calls) == 0)) { _ag_err_capture(v); }
+    _hoosh_note_finish(v);
     return 0;
 }
 
@@ -1445,7 +1503,7 @@ fn hoosh_finish_known() {
     return hoosh_finish_word(_hoosh_finish);
 }
 
-# hoosh_extract_usage: pull usage.total_tokens out of a response body (the blocking
+# hoosh_extract_usage: pull the usage total out of a response body (the blocking
 # completion, or a streaming usage frame when stream_options:{include_usage} was
 # sent) as an int, or -1 when absent. Pure — unit-tested. hoosh owns the count;
 # thoth only reads what it's told (ADR-0010: omit-until-present, never faked).
@@ -1485,10 +1543,14 @@ fn hoosh_health() { return _hoosh_health; }
 fn hoosh_health_mark_up() { _hoosh_health = HOOSH_HEALTH_UP; return 0; }
 fn hoosh_health_mark_down() { _hoosh_health = HOOSH_HEALTH_DOWN; return 0; }
 
-# hoosh_health_note: record a turn's transport result — rc < 0 is a connection failure (the gateway did not
-# answer -> DOWN); rc >= 0 means it answered (200 or a non-2xx status -> reachable, UP).
+# hoosh_health_note: record what a round or a plain turn says of the gateway. rc < 0 is a failure (the gateway did not
+# answer -> DOWN); rc >= 0 means it answered (200 or a non-2xx status -> reachable, UP). A failure behind a gateway that did answer is
+# not its own: a stream ended on the stall clock (0.54.4) or broken off part way (0.56.2) says nothing, and one that brought the
+# provider's error came through a gateway that is up. 0.63.1: one rule for both turn paths; the plain one marked all of them DOWN. A
+# response thoth could not take, too long or malformed, was an answer too.
 fn hoosh_health_note(rc) {
-    if (rc < 0) { _hoosh_health = HOOSH_HEALTH_DOWN; } else { _hoosh_health = HOOSH_HEALTH_UP; }
+    if ((rc >= 0) || (agent_err_seen() == 1) || (hoosh_resp_bad() == 1)) { hoosh_health_mark_up(); }
+    elif ((net_stalled() == 0) && (hoosh_stream_was_cut() == 0)) { hoosh_health_mark_down(); }
     return 0;
 }
 
@@ -2396,8 +2458,9 @@ fn _hoosh_provider_models_show(provider, body, blen) {
 
 # _hoosh_model: the model for this turn — session override, else config default,
 # else "default" (let hoosh route by its own provider config).
-fn _hoosh_model() {
-    var m = session_model();
+fn _hoosh_model() { return hoosh_model_or(session_model()); }
+# hoosh_model_or (0.63.1): the model `m` names, where 0 is the configuration's: how a choice is held, and what a stored reply says of who wrote it.
+fn hoosh_model_or(m) {
     if (m != 0) { return m; }
     m = config_hoosh_model();
     if (m != 0) { return m; }
@@ -2685,7 +2748,7 @@ fn _hoosh_sse_cb(ctx, ev) {
     var v = _hoosh_frame_parse(data);
     if (v == 0) { return 1; }
     _hoosh_account_usage(v);
-    _hoosh_note_finish(v);                   # 0.52.7: the provider's reason the reply ended (hoosh >= 2.8.0)
+    _hoosh_note_end(v, 0);                   # 0.52.7: the provider's reason the reply ended (hoosh >= 2.8.0); 0.63.1: and its error, before the `choices` guard
     var choices = bayan_json_v_obj_get_by_cstr(v, "choices");
     if (choices == 0) { return 1; }
     var first = bayan_json_v_arr_get(choices, 0);
@@ -2738,7 +2801,7 @@ fn _hoosh_stream_turn(url, h, len, model) {
         intr_note();                                  # the "— interrupted" marker (feed-only)
         return 0;                                     # rc==0 -> hoosh_send appends the partial (consistent pair)
     }
-    if (net_stalled() == 1) {                         # 0.54.4: the gateway answered and the provider went quiet: not "is the gateway up?"
+    if ((net_stalled() == 1) && (hoosh_finished() == 0)) {     # 0.54.4: the gateway answered and the provider went quiet: not "is the gateway up?"
         if (emitted > 0) { oprintln(""); }
         emit("  "); oprintln(net_stall_text());
         log_begin("stream_stalled"); log_kv_int("timeout_ms", config_hoosh_timeout_ms()); log_commit(SK_WARN);
@@ -2748,9 +2811,10 @@ fn _hoosh_stream_turn(url, h, len, model) {
     # gateway up?" and the second try below never happened.
     var status = sandhi_stream_status(sr);
     if (status >= 400) { return status; }            # 0.54.1: hoosh_send asks once more without streaming, for the body
-    if (serr != SANDHI_OK) {
-        if (emitted > 0) { oprintln(""); }
-        if (hoosh_stream_cut_note(serr, emitted) == 1) { return 0 - 1; }
+    if (emitted > 0) { oprintln(""); }
+    if (hoosh_stream_cut_note(sr, 0) == 1) { return 0 - 1; }
+    if (agent_err_seen() == 1) { hoosh_refused_say(); return 0; }     # 0.63.1: the gateway passed a refusal on: an answer, as below
+    if ((serr != SANDHI_OK) && (hoosh_finished() == 0)) {
         var ename = sandhi_err_kind_name(serr);
         emit("  hoosh stream error: "); oprintln(ename);
         emit("  endpoint "); emit(url);
@@ -2763,25 +2827,111 @@ fn _hoosh_stream_turn(url, h, len, model) {
         return status;
     }
     hoosh_bad_frames_note();
-    if (emitted > 0) { oprintln(""); return 0; }
+    if (emitted > 0) { return 0; }
     # 0.52.7: a refusal is an ANSWER (HTTP 200, the provider said no), not a broken stream — say what it was, and
     # do not report a transport failure (rc < 0 marks the gateway DOWN on the status bar).
     if (hoosh_finish_note() == 1) { return 0; }
+    if (hoosh_thought_only() == 1) { emit("  "); oprintln(hoosh_thought_text()); return 0; }
     oprintln("  hoosh: stream completed but no content was parsed.");
-    return 0 - 1;
+    return 0;                                         # 0.63.1: was -1, a dead gateway. It answered, as on the agent path
 }
 
+# --- a reply that broke off, or never came, in words every surface shares ------------------------------------------------------
 # hoosh_stream_cut_note (0.56.2): 1, and said, when the stream broke off in the middle of the reply. sandhi used to call that a clean end, so half an
-# answer was kept as a whole one. `had` is what had arrived.
+# answer was kept as a whole one. `calls` is how many tool calls had begun to arrive. 0.63.1: the provider's own error behind part of a reply is the
+# same ending: hoosh sends it in the stream and then ends that well, so the half answer was taken for a finished one. Behind a thought alone it is a
+# refusal (hoosh_refused_say), which may be worth asking again.
 var _hoosh_cut = 0;            # 1 once this round's stream broke off part way
+var _hoosh_silent = 0;         # ...and 1 when the gateway had sent nothing, not even a keep-alive, until the deadline
 fn hoosh_stream_was_cut() { return _hoosh_cut; }
-fn hoosh_cut_text() { return "the reply was cut off: the gateway closed the stream before its end"; }
-fn hoosh_stream_cut_note(serr, had) {
-    if ((serr != SANDHI_ERR_PROTOCOL) || (had <= 0)) { return 0; }
+fn hoosh_cut_text() {
+    if (agent_err_seen() == 1) { return hoosh_err_text("the reply was cut off by the provider", agent_err_code()); }
+    if (_hoosh_silent == 1) { return "the reply was cut off: the gateway went silent"; }
+    return "the reply was cut off: the gateway closed the stream before its end";
+}
+fn hoosh_stream_cut_note(sr, calls) {
+    if (agent_err_seen() == 1) { if ((_hoosh_acc_len + calls) == 0) { return 0; } }
+    elif (((_hoosh_acc_len + calls + _reason_acc_len) == 0) || (_hoosh_stream_broke(sr) == 0)) { return 0; }
     _hoosh_cut = 1;
-    emit("  "); emit(hoosh_cut_text()); oprintln(". What arrived is kept.");
-    log_begin("stream_cut"); log_kv_int("turn", session_turns()); log_commit(SK_WARN);
+    _hoosh_silent = 0;
+    if (sandhi_stream_err(sr) == SANDHI_ERR_TIMEOUT) { _hoosh_silent = 1; }
+    var t = hoosh_cut_text();
+    emit("  "); emit(t);
+    if (_hoosh_acc_len > 0) {
+        if (load8(t + strlen(t) - 1) != 46) { emit("."); }      # the provider's sentence may have its own
+        emit(" What arrived is kept.");
+    }
+    oprintln("");
+    log_begin("stream_cut"); log_kv_int("turn", session_turns());
+    if (agent_err_code() > 0) { log_kv_int("http", agent_err_code()); }
+    if (agent_err_msg() != 0) { log_kv_str("message", agent_err_msg()); }
+    log_commit(SK_WARN);
     return 1;
+}
+# _hoosh_stream_broke (0.63.1): 1 when the line to a gateway that had answered went away before the stream's end. hoosh ends a stream by closing it, with no
+# length to come short of, so one that died part way ends as cleanly as one that finished: what tells them apart is a finish reason or [DONE]. A TIMEOUT
+# is a gateway that sent nothing at all; one that keeps the line alive for a silent provider is the stall clock's (net_stalled).
+fn _hoosh_stream_broke(sr) {
+    if (hoosh_finished() == 1) { return 0; }
+    var e = sandhi_stream_err(sr);
+    if ((e == SANDHI_ERR_PROTOCOL) || (e == SANDHI_ERR_CONNECT) || (e == SANDHI_ERR_TLS) || (e == SANDHI_ERR_TIMEOUT)) { return 1; }
+    if ((e == SANDHI_OK) && (sandhi_stream_stopped(sr) == 0)) { return 1; }
+    return 0;
+}
+# hoosh_broke_why (0.63.1): why a failed round left part of a reply, as the model will read it next turn.
+fn hoosh_broke_why() {
+    if (agent_err_seen() == 1) { return "the provider stopped part way"; }
+    if (hoosh_stream_was_cut() == 1) {
+        if (_hoosh_silent == 1) { return "the gateway went silent part way"; }
+        return "the gateway closed the stream part way";
+    }
+    if (net_stalled() == 1) { return "the provider went quiet"; }
+    return "the gateway stopped answering";
+}
+# hoosh_err_text (0.63.1): `lead`, then a status, or 0 for none, and the sentence the error came with, if one did. One buffer.
+var HOOSH_ERR_TEXT_CAP = 640;  # AG_ERRMSG_CAP, a lead and a status
+var _hoosh_err_buf = 0;
+fn hoosh_err_text(lead, code) {
+    if (_hoosh_err_buf == 0) { _hoosh_err_buf = alloc(HOOSH_ERR_TEXT_CAP); }
+    if (_hoosh_err_buf == 0) { return lead; }
+    var o = _append_cstr_cap(_hoosh_err_buf, 0, HOOSH_ERR_TEXT_CAP, lead);
+    if (code > 0) {
+        o = _append_cstr_cap(_hoosh_err_buf, o, HOOSH_ERR_TEXT_CAP, " (HTTP ");
+        o = _append_int_cap(_hoosh_err_buf, o, HOOSH_ERR_TEXT_CAP, code);
+        o = _append_cstr_cap(_hoosh_err_buf, o, HOOSH_ERR_TEXT_CAP, ")");
+    }
+    if (agent_err_msg() != 0) {
+        o = _append_cstr_cap(_hoosh_err_buf, o, HOOSH_ERR_TEXT_CAP, ": ");
+        o = _append_cstr_cap(_hoosh_err_buf, o, HOOSH_ERR_TEXT_CAP, agent_err_msg());
+    }
+    store8(_hoosh_err_buf + o, 0);
+    return _hoosh_err_buf;
+}
+# hoosh_refused_text / hoosh_refused_say (0.63.1): the provider's error with none of an answer before it. One that had begun to think took the
+# request, and stopped.
+fn hoosh_refused_text() {
+    if (_reason_acc_len > 0) { return hoosh_err_text("the provider stopped before an answer", agent_err_code()); }
+    return hoosh_err_text("the request was refused", agent_err_code());
+}
+fn hoosh_refused_say() {
+    ui_emit(ROLE_RED, "  "); ui_emit(ROLE_RED, hoosh_refused_text()); oprintln("");
+    log_begin("stream_upstream_error"); log_kv_int("http", agent_err_code());
+    if (agent_err_msg() != 0) { log_kv_str("message", agent_err_msg()); }
+    log_kv_int("turn", session_turns()); log_commit(SK_ERROR);
+    return 0;
+}
+# hoosh_thought_only (0.63.1): 1 when the model thought, ended well and wrote nothing.
+fn hoosh_thought_only() {
+    if ((_reason_acc_len > 0) && (_hoosh_acc_len == 0) && (_hoosh_finish == HOOSH_FIN_STOP)) { return 1; }
+    return 0;
+}
+fn hoosh_thought_text() { return "the model thought and gave no answer"; }
+# hoosh_cost_settle (0.63.1): `before` is the conversation's count of responses with a cost, or known to have none, when this one was asked for,
+# and `brought` what it brought. One that brought something the gateway did not count makes the sum a part of the cost, and a part is
+# not told as the whole.
+fn hoosh_cost_settle(before, brought) {
+    if ((brought > 0) && (conv_cost_count(conv_active()) == before)) { conv_cost_unmeasured(); }
+    return 0;
 }
 
 # _hoosh_blocking_turn: the blocking branch of a turn. One POST, wait for the
@@ -2818,21 +2968,32 @@ fn _hoosh_blocking_turn(url, h, len, model) {
     return _hoosh_blocking_show(body, blen);
 }
 # _hoosh_blocking_show (0.52.8): the blocking turn's 2xx half — account, note the finish, print — split from the POST so
-# the suite drives it with a canned body. Returns the turn's rc (0, or -1 when no completion could be parsed).
+# the suite drives it with a canned body. Returns the turn's rc (0, or -1 for a reply its provider cut).
 fn _hoosh_blocking_show(body, blen) {
     var content = hoosh_extract_content(body, blen);
-    if (content == 0) {
-        oprintln("  hoosh: response received but no completion could be parsed.");
-        return 0 - 1;
-    }
-    _hoosh_acc_append(str_data(content), str_len(content));
     var bv = bayan_json_v_parse_buf(body, blen);
     _hoosh_account_usage(bv);
     _hoosh_note_finish(bv);                   # 0.52.7
+    _hoosh_take_thought(bv, 1);               # 0.63.1
+    if (content == 0) {
+        if (agent_err_seen() == 1) { hoosh_refused_say(); return 0; }
+        oprintln("  hoosh: response received but no completion could be parsed.");
+        return 0;                             # 0.63.1: was -1, a dead gateway, as in the stream path
+    }
+    _hoosh_acc_append(str_data(content), str_len(content));
     # 0.52.8 (audit A3): hoosh 2.8.0 always sends "content", "" for a refusal or a round that spent its whole ceiling
     # thinking — so this printed nothing and the turn vanished. Say why, as the stream path does (rc 0: an answer).
-    if (str_len(content) == 0) { if (hoosh_finish_note() == 1) { return 0; } }
+    # 0.63.1: nor may one that ended well.
+    if (str_len(content) == 0) {
+        if (agent_err_seen() == 1) { hoosh_refused_say(); }
+        elif (hoosh_finish_note() == 0) {
+            if (hoosh_thought_only() == 1) { emit("  "); oprintln(hoosh_thought_text()); }
+            else { oprintln("  hoosh: the reply had no text."); }
+        }
+        return 0;
+    }
     _hoosh_print_reply(content);   # 0.15.1: fenced-code highlighting (raw acc already stored above)
+    if (hoosh_stream_cut_note(0, 0) == 1) { return 0 - 1; }     # 0.63.1: a whole response whose finish reason is "error"
     return 0;
 }
 
@@ -2862,6 +3023,7 @@ fn hoosh_send(prompt) {
     var want_stream = config_hoosh_stream();
     var multi = config_hoosh_history();
     _hoosh_acc_reset();
+    _ag_err_reset();
 
     var len = 0;
     if (multi == 1) {
@@ -2880,6 +3042,7 @@ fn hoosh_send(prompt) {
     if (auth != 0) { sandhi_headers_set(h, "Authorization", auth); }
 
     var rc = 0;
+    var priced = conv_cost_count(conv_active());
     if (intr_pending() == 1) { intr_note(); }      # 0.54.0: a stop in recall or the recap: no request follows it
     elif (want_stream == 1) {
         rc = _hoosh_stream_turn(url, h, len, model);
@@ -2894,10 +3057,12 @@ fn hoosh_send(prompt) {
     }
     else { rc = _hoosh_blocking_turn(url, h, len, model); }
     if (rc >= 400) { if (hoosh_cache_refuse() == 1) {
+            _ag_err_reset();                       # 0.63.1: the first request's refusal is not the second's
             if (multi == 1) { len = hoosh_build_messages(_hoosh_req, model, sys, mem, 0); }
             else { len = hoosh_build_request(_hoosh_req, model, sys, mem, prompt, 0); }
             rc = _hoosh_blocking_turn(url, h, len, model);
         } }
+    if (intr_pending() == 0) { hoosh_cost_settle(priced, _hoosh_acc_len + _reason_acc_len); }     # 0.62.5: a stopped one says nothing either way, and is not counted
     if ((rc == 0) && (_hoosh_acc_len > 0)) { hoosh_finish_note(); }   # 0.52.7: a reply cut short or refused says so
 
     if (multi == 1) {
@@ -2909,10 +3074,7 @@ fn hoosh_send(prompt) {
             sess_persist_save();          # 0.24.2: mirror to [session].file if resume is active
             grounding_emit();             # 0.32.4: is the reply grounded in the recalled sources? (silent if no recall)
         } elif ((rc != 0) && (_hoosh_acc_len > 0)) {
-            var kwhy = "the gateway stopped answering";
-            if (hoosh_stream_was_cut() == 1) { kwhy = "the gateway closed the stream part way"; }
-            elif (net_stalled() == 1) { kwhy = "the provider went quiet"; }
-            session_keep_partial(_hoosh_acc, _hoosh_acc_len, kwhy);   # 0.56.2: what the operator read is what the model knows it said
+            session_keep_partial(_hoosh_acc, _hoosh_acc_len, hoosh_broke_why());   # 0.56.2: what the operator read is what the model knows it said
             reasonlog_record(session_turns(), hoosh_last_reason(), hoosh_last_reason_len());
             sess_persist_save();
         } else {

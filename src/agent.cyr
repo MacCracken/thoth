@@ -70,6 +70,17 @@ var AGENT_WORK_TAIL = 4096;      # bytes held back so closing/minimal messages a
 var _agent_work_full = 0;        # 1 once an append was refused or shortened this turn
 fn agent_work_full() { return _agent_work_full; }
 fn agent_work_len() { return _agent_work_len; }
+# _agent_think (0.63.1, context.cyr): the thinking of each of those rounds, "" for one that had none. Kept whether the provider wants it or not: the refusal that
+# says so comes a round too late to ask the model again.
+var _agent_think = 0;
+var _agent_think_len = 0;
+var AGENT_THINK_CAP = 1048576;
+# _agent_work_bytes: what the turn's rounds take in the next request.
+fn _agent_work_bytes() {
+    if (ctx_think() == 0) { return _agent_work_len; }
+    store8(_agent_work + _agent_work_len, 0);
+    return _agent_work_len + ctx_think_bytes(_agent_think, _agent_think_len, ctx_rounds(_agent_work, _agent_work_len));
+}
 # _agent_work_room: writable bytes left OUTSIDE the tail reserve.
 fn _agent_work_room() { return (AGENT_WORK_CAP - 1 - AGENT_WORK_TAIL) - _agent_work_len; }
 
@@ -77,8 +88,8 @@ fn _agent_work_room() { return (AGENT_WORK_CAP - 1 - AGENT_WORK_TAIL) - _agent_w
 # holds at that moment, by the sum _agent_ctx_fit makes.
 var _agent_round_obs = 0;
 fn agent_round_observer_set(f) { _agent_round_obs = f; return 0; }
-fn agent_ctx_bytes() { return hoosh_ctx_bytes() + _agent_work_len; }
-fn _agent_work_reset() { _agent_work_len = 0; _agent_work_full = 0; _agent_calls_left = 0; return 0; }
+fn agent_ctx_bytes() { return hoosh_ctx_bytes() + _agent_work_bytes(); }
+fn _agent_work_reset() { _agent_work_len = 0; _agent_think_len = 0; _agent_work_full = 0; _agent_calls_left = 0; return 0; }
 fn _agent_work_putc(c) {
     if (_agent_work_len < (AGENT_WORK_CAP - 1)) { store8(_agent_work + _agent_work_len, c); _agent_work_len = _agent_work_len + 1; }
     return 0;
@@ -182,10 +193,12 @@ fn _agent_work_drop(want, msgs) {
     store8(_agent_work + _agent_work_len, 0);
     var n = ctx_drop_rounds(_agent_work, _agent_work_len, _agent_scratch, want, msgs);
     if (n >= _agent_work_len) { return 0; }
+    var was = _agent_work_bytes();
     memcpy(_agent_work, _agent_scratch, n + 1);
-    var freed = _agent_work_len - n;
     _agent_work_len = n;
-    return freed;
+    _ctx_think_from(_agent_think, _agent_think_len, ctx_rounds(_agent_work, n));                    # and their thinking with them
+    _agent_think_len = _agent_copy(_agent_think, 0, _agent_think + _ctx_ti, _agent_think_len - _ctx_ti, AGENT_THINK_CAP);
+    return was - _agent_work_bytes();
 }
 # _agent_share: the bytes of JSON the next result may take. A round's results have to fit beside everything that cannot be cleared for them, so each of the
 # calls still to come has an equal part of what is left, and what a short one leaves goes to the rest.
@@ -193,7 +206,7 @@ fn _agent_share() {
     var room = ctx_bytes();
     if (room > (AGENT_WORK_CAP - AGENT_WORK_TAIL)) { room = AGENT_WORK_CAP - AGENT_WORK_TAIL; }
     var most = room / 2;
-    room = room - _ctx_fixed - room / 8 - (_agent_work_len - ctx_round(_agent_work, _agent_work_len, 1));
+    room = room - _ctx_fixed - room / 8 - (_agent_work_len - ctx_round(_agent_work, _agent_work_len, 1)) - ctx_think_bytes(_agent_think, _agent_think_len, 1);
     if (_agent_calls_left > 1) { room = room / _agent_calls_left; }
     if (room > most) { room = most; }
     if (room < 2048) { room = 2048; }
@@ -212,7 +225,7 @@ fn _agent_ctx_fit(sys, mem, tools_len) {
     if ((child == 1) && (_hoosh_has_map() == 1)) { var mp = project_map_current(); _ctx_fixed = _ctx_fixed + _json_esc_len(mp, strlen(mp)); }
     if (child == 0) { if (_hoosh_has_recap(from) == 1) { var rc = session_recap(); _ctx_fixed = _ctx_fixed + _json_esc_len(rc, strlen(rc)); } }
     store8(_agent_work + _agent_work_len, 0);
-    var have = _ctx_fixed + _agent_work_len;
+    var have = _ctx_fixed + _agent_work_bytes();
     var msgs = 4 + ctx_msgs(_agent_work, _agent_work_len);
     if (child == 0) { have = have + ctx_history_bytes(from); msgs = msgs + ctx_history_msgs(from); }
     var most = ctx_bytes();
@@ -222,7 +235,7 @@ fn _agent_ctx_fit(sys, mem, tools_len) {
     var results = _ctx_cleared;
     if (child == 0) { have = have - ctx_beside_drop(from); msgs = msgs - _ctx_dropped_msgs; }    # the front moves whatever is next: old maps and notes go with it
     if (have > most) {                                                          # 1: results, but not the last two rounds'
-        if (child == 0) { have = have - ctx_history_clear(from, have - low, 0); }
+        if (child == 0) { have = have - ctx_history_unthink(from, have - low); have = have - ctx_history_clear(from, have - low, 0); }
         if (have > low) { have = have - _agent_work_clear(2, have - low); }
     }
     if ((child == 0) && ((have > most) || (msgs > CTX_MSGS_MAX))) {             # 2: finished turns' calls
@@ -256,11 +269,16 @@ fn _agent_ctx_fit(sys, mem, tools_len) {
     return had - have;
 }
 fn _agent_work_clear(back, want) {
+    var was = _agent_work_bytes();
+    if (ctx_think() == 1) {                                     # 0.63.1: what it thought goes before what it read
+        _agent_think_len = ctx_think_clear(_agent_think, _agent_think_len, back, want);
+        want = want - (was - _agent_work_bytes());
+    }
     var n = _agent_work_len;
     var upto = n;
     if (back > 0) { upto = ctx_round(_agent_work, n, back); }
     _agent_work_len = ctx_clear(_agent_work, n, upto, want);
-    return n - _agent_work_len;
+    return was - _agent_work_bytes();
 }
 # _agent_ctx_refused: the round was refused. When that was for its length, what thoth took for the model's window was wrong: the limit becomes less than what was
 # sent, and 1 says the round is worth asking again.
@@ -272,6 +290,29 @@ fn _agent_ctx_refused() {
     ui_emit(ROLE_FAINT, "  [longer than this model takes: leaving older work out and asking again]"); oprintln("");
     log_begin("context_refused"); log_kv_int("sent", sent); log_kv_int("limit", _ctx_learned); log_commit(SK_WARN);
     return 1;
+}
+# _agent_think_refused (0.63.1): the round was refused because the model's thinking did not come back with it, or, later, because it did: a gateway can send a
+# name somewhere else, and a refusal can be misread. 1 says ask again, with it or without. Each once for a model: a second such refusal stands.
+fn _agent_think_refused() {
+    if (agent_err_seen() == 0) { return 0; }
+    var back = ctx_think_asked(agent_err_msg());
+    if (back == 1) {
+        if (ctx_think_on() == 0) { return 0; }
+        ui_emit(ROLE_FAINT, "  [this model wants its own thinking back: asking again with it]"); oprintln("");
+    } else {
+        if (ctx_think_refused(agent_err_msg()) == 0) { return 0; }
+        if (ctx_think_off() == 0) { return 0; }
+        ui_emit(ROLE_FAINT, "  [this model no longer takes its own thinking back: asking again without it]"); oprintln("");
+    }
+    log_begin("think_back"); log_kv_int("send", back); log_kv_int("status", agent_err_code()); log_commit(SK_INFO);
+    return 1;
+}
+# _agent_ask_again (0.63.1): what the refusal just read is worth. 1: ask the round again, without the cache field, or with the model's thinking, or without it. 2:
+# again, with less in it, which `too_long` counts: twice, each time a third smaller. 0: it stands.
+fn _agent_ask_again(too_long) {
+    if ((hoosh_cache_refuse() == 1) || (_agent_think_refused() == 1)) { return 1; }
+    if (too_long < 2) { if (_agent_ctx_refused() == 1) { return 2; } }
+    return 0;
 }
 # _agent_round_close: every call of the round gets a result. An Esc between two calls leaves the rest unanswered, and a provider refuses a conversation that
 # holds a call with no result, now that it is sent again.
@@ -308,7 +349,9 @@ fn _agent_round_close() {
 fn _agent_keep_work() {
     if ((_agent_work_len == 0) || (config_hoosh_carry_tokens() == 0) || (config_hoosh_history() == 0)) { return 0; }
     _agent_round_close();
-    return session_history_work_last_set(_agent_work, _agent_work_len);
+    var kept = session_history_work_last_set(_agent_work, _agent_work_len);
+    if (ctx_think() == 1) { session_history_think_last_set(_agent_think, _agent_think_len); }
+    return kept;
 }
 
 # Append the assistant message that carries the model's tool_calls: the words it said beside them (0.58.0: they were left out, and it reads what it said it
@@ -317,11 +360,7 @@ fn _agent_keep_work() {
 # must end the turn rather than send an assistant message whose tool_calls array stops mid-array.
 fn _agent_add_assistant(raw_tcs) {
     var need = strlen(raw_tcs) + 64;
-    var said = 0;
-    if ((_hoosh_acc != 0) && (_hoosh_acc_len > 0)) {
-        var k = 0;
-        while (k < _hoosh_acc_len) { if ((load8(_hoosh_acc + k) & 255) > 32) { said = 1; k = _hoosh_acc_len; } k = k + 1; }   # a provider refuses a blank one
-    }
+    var said = 1 - ctx_blank(_hoosh_acc, _hoosh_acc_len);                       # a provider refuses a blank one
     if (said == 1) { need = need + _json_esc_len(_hoosh_acc, _hoosh_acc_len) + 32; }
     if (_agent_work_make(need, 0) == 0) { _agent_work_full = 1; return 0; }
     _agent_work_sep();
@@ -334,7 +373,24 @@ fn _agent_add_assistant(raw_tcs) {
     _agent_work_puts(",\"tool_calls\":");
     _agent_work_puts(raw_tcs);
     _agent_work_puts("}");
+    _agent_think_add();
     return 1;
+}
+# _agent_think_add (0.63.1): the round's thinking, beside it. When the buffer is full the older ones go, and one that still does not fit is not kept.
+fn _agent_think_add() {
+    if (_agent_think == 0) { _agent_think = alloc(AGENT_THINK_CAP); }
+    if (_agent_think == 0) { return 0; }
+    var need = 0;
+    if (ctx_blank(_reason_acc, _reason_acc_len) == 0) { need = _json_esc_len(_reason_acc, _reason_acc_len); }
+    if ((_agent_think_len + need + 16) > AGENT_THINK_CAP) { _agent_think_len = ctx_think_clear(_agent_think, _agent_think_len, 0, AGENT_THINK_CAP); }
+    if ((_agent_think_len + need + 16) > AGENT_THINK_CAP) { need = 0; }
+    var o = _agent_think_len;
+    if (o > 0) { store8(_agent_think + o, 44); o = o + 1; }
+    store8(_agent_think + o, 34); o = o + 1;
+    if (need > 0) { o = _json_escape_n_into_cap(_agent_think, o, AGENT_THINK_CAP, _reason_acc, _reason_acc_len); }
+    store8(_agent_think + o, 34);
+    _agent_think_len = o + 1;
+    return 0;
 }
 # _agent_add_user (0.60.0, gap 13): a message from the operator in the turn's work, after the results of the round that just ran. 1 when it was
 # written; 0 when there was no room, which leaves the work as it was.
@@ -873,7 +929,7 @@ fn agent_build_request(dst, model, system, mem, tools_buf, tools_len, stream) {
     while (i < total) { off = _hoosh_emit_msg_at(dst, off, cap, i, wrote, tools_len > 0); wrote = 1; i = i + 1; }
     if (_agent_work_len > 0) {
         if (wrote == 1) { off = _append_cstr_cap(dst, off, cap, ","); }
-        off = _agent_copy(dst, off, _agent_work, _agent_work_len, AGENT_REQ_CAP);
+        off = ctx_work_put(dst, off, AGENT_REQ_CAP, _agent_work, _agent_work_len, _agent_think, _agent_think_len);
         wrote = 1;
     }
     off = _append_cstr_cap(dst, off, cap, "]");
@@ -1263,7 +1319,12 @@ fn _ag_args_ready(i) {
     var p = _ag_args + (i * AG_ARGS_CAP);
     if (load8(_ag_argsover + i) == 1) { return AG_REF_SIZE; }
     var n = strlen(p);
-    if (n == 0) { return 0; }                              # a tool with no arguments
+    var cut = 0;                                           # 0.63.1: only the round's last call can have been cut by the output ceiling: the next had begun behind the others
+    if ((hoosh_finish() == HOOSH_FIN_LENGTH) && (i == (_ag_max - 1))) { cut = 1; }
+    if (n == 0) {                                          # a tool with no arguments, or a call cut before its first one
+        if (cut == 1) { return AG_REF_CUT; }
+        return 0;
+    }
     if (json_is_object(p, n) == 1) { return 0; }
     var mn = 0;
     var m = json_mend_a(default_alloc(), p, n, &mn);
@@ -1280,7 +1341,7 @@ fn _ag_args_ready(i) {
                     return 0;
                 } }
         } }
-    if (hoosh_finish() == HOOSH_FIN_LENGTH) { return AG_REF_CUT; }
+    if (cut == 1) { return AG_REF_CUT; }
     return AG_REF_JSON;
 }
 # ag_refused_text: what the model reads in place of a result, or 0 when call `ci` of this round may run. It says what to do next, because
@@ -2013,7 +2074,7 @@ fn _agent_run_calls_serial(tcs, nc) {
             if (gate_authorize("thoth_remember", gp, "remember to", memory_write_target()) == 1) {
                 rl_kind = RL_ALLOWED;
                 res = memory_write_tool(gp);
-                rl_ok = 1;
+                rl_ok = memory_write_last_ok();                      # 0.63.1
                 res = _agent_redact_shown(res); ui_emit(ROLE_FAINT, "  result: "); emit_clean_text(res); oprintln("");
             } else {
                 res = "denied by authorization policy";
@@ -2213,7 +2274,7 @@ fn _agent_run_calls_serial(tcs, nc) {
 #   kind 0 = final answer (content already printed; in _hoosh_acc to persist)
 #   kind 1 = tool calls to run (_agent_round_raw text + _agent_round_val parsed)
 #   kind 2 = transport error (message already announced)
-#   kind 3 = non-2xx HTTP (status in _agent_round_status; message announced)
+#   kind 3 = non-2xx HTTP (status in _agent_round_status; _agent_refused_say announces it, once nothing can be done about it)
 var _agent_round_kind = 0;
 # _agent_empty_stream: 1 when the last streamed round returned HTTP 200 carrying not one usable frame.
 var _agent_empty_stream = 0;
@@ -2222,6 +2283,7 @@ var _agent_round_raw = 0;
 var _agent_round_val = 0;
 var _agent_round_n = 0;
 var _agent_round_status = 0;
+var _agent_round_said = 0;         # 0.63.1: what the refusal said, a Str, or 0
 var _agent_cell = 0;
 
 # _agent_finish_outcome: shared classification — given a fully-received response
@@ -2320,6 +2382,32 @@ fn _agent_set_tools(raw, val, n) {
     return 0;
 }
 
+# _agent_set_refused / _agent_refused_say (0.63.1): a round the gateway answered with an HTTP error is noted first and announced only when it stands. One that
+# is asked again says so in a line of its own.
+fn _agent_set_refused(status, said) {
+    _agent_round_status = status;
+    _agent_round_said = said;
+    _agent_round_kind = 3;
+    return 0;
+}
+fn _agent_refused_say() {
+    emit("  hoosh returned HTTP "); ofmt_int(_agent_round_status); oprintln("");
+    if (_agent_round_said != 0) { emit("  "); _hoosh_print_str(_agent_round_said); }
+    return 0;
+}
+
+# _agent_round_broke (0.63.1): 1, with the round's outcome set, when it brought the provider's error or broke off. A round that broke off, at the
+# gateway or behind it, runs none of its `calls`, also one that arrived whole. `sr` is the stream's result, or 0 for a whole response.
+fn _agent_round_broke(sr, calls) {
+    if (hoosh_stream_cut_note(sr, calls) == 1) {
+        if (calls > 0) { oprintln("  no tool call of this step was run."); }
+        _agent_round_kind = 2; return 1;
+    }
+    # the provider's error and none of an answer. Thinking before it made the stream look like one that had said something, and the reason was lost.
+    if (agent_err_seen() == 1) { _agent_empty_stream = 1; _agent_round_kind = 0; return 1; }
+    return 0;
+}
+
 # _agent_sse_cb: the streaming callback. Content deltas print live and accumulate
 # in _hoosh_acc; tool_call deltas fold into the per-index slots. [DONE] ends it.
 fn _agent_sse_cb(ctx, ev) {
@@ -2333,11 +2421,11 @@ fn _agent_sse_cb(ctx, ev) {
     var v = _hoosh_frame_parse(data);
     if (v == 0) { spin_anim_release(); return 1; }
     _hoosh_account_usage(v);   # 0.10.2/0.10.3: tokens + cost from the trailing usage frame
-    _hoosh_note_finish(v);     # 0.52.7: the provider's reason the round ended (hoosh >= 2.8.0)
+    # 0.52.7: the provider's reason the round ended (hoosh >= 2.8.0).
     # 0.44.4: hoosh 2.6.5+ forwards the provider's own error IN-STREAM. Read it BEFORE the `choices`
     # guard below — the current frame happens to carry `choices`, a future leaner one might not, and a
     # check placed after that early return would silently never fire. See _ag_err_capture.
-    _ag_err_capture(v);
+    _hoosh_note_end(v, _ag_max);
     var choices = bayan_json_v_obj_get_by_cstr(v, "choices");
     if (choices == 0) { spin_anim_release(); return 1; }
     var first = bayan_json_v_arr_get(choices, 0);
@@ -2396,24 +2484,24 @@ fn _agent_iter_block(model, sys, mem, tools_buf, tools_len) {
     var body = sandhi_http_body(r);
     var blen = sandhi_http_body_len(r);
     if ((status < 200) || (status >= 300)) {
-        emit("  hoosh returned HTTP "); ofmt_int(status); oprintln("");
         _ag_err_body(status, body, blen);
-        var em = hoosh_extract_error(body, blen);
-        if (em != 0) { emit("  "); _hoosh_print_str(em); }
-        _agent_round_kind = 3; _agent_round_status = status; return 0;
+        return _agent_set_refused(status, hoosh_extract_error(body, blen));
     }
     var bv = bayan_json_v_parse_buf(body, blen);
     _hoosh_account_usage(bv);
     _hoosh_note_finish(bv);   # 0.52.7
+    _hoosh_take_thought(bv, 1);   # 0.63.1: before the words, as a stream has it
     var tcs = agent_tool_calls(body, blen);
     var nc = agent_tc_count(tcs);
     if (nc == 0) {
         var content = hoosh_extract_content(body, blen);
         if (content != 0) { _hoosh_print_reply(content); _hoosh_acc_append(str_data(content), str_len(content)); }   # 0.15.1: fenced-code highlighting
         _agent_round_kind = 0;
+        _agent_round_broke(0, 0);
     } else {
         var said = hoosh_extract_content(body, blen);         # 0.58.0: words beside the calls, which the streaming path shows and keeps
         if (said != 0) { if (str_len(said) > 0) { _hoosh_print_reply(said); _hoosh_acc_append(str_data(said), str_len(said)); } }
+        if (_agent_round_broke(0, nc) == 1) { _ag_max = nc; return 0; }      # what came is counted (_agent_round_cost)
         # 0.44.3: normalise through the shared builder first (see _agent_normalize_block). Falls back to
         # the provider's own array only when normalisation kept nothing, which keeps the previous
         # behaviour for the degenerate case rather than silently emptying a round.
@@ -2451,7 +2539,7 @@ fn _agent_iter_stream(model, sys, mem, tools_buf, tools_len) {
     mdhl_finish();   # drain the filter (residual line + open block) before the finishing newline / status branching
     if (_hoosh_acc_len > 0) { oprintln(""); }   # finish the streamed line
     if (intr_pending() == 1) { _agent_round_kind = 4; return 0; }   # 0.17.4: Esc aborted — kind 4, before tool-parse
-    if (net_stalled() == 1) {                                       # 0.54.4: the gateway answered and the provider went quiet
+    if ((net_stalled() == 1) && (hoosh_finished() == 0)) {          # 0.54.4: the gateway answered and the provider went quiet
         emit("  "); oprintln(net_stall_text());
         log_begin("stream_stalled"); log_kv_int("timeout_ms", config_hoosh_timeout_ms()); log_commit(SK_WARN);
         _agent_round_kind = 2; return 0;
@@ -2465,18 +2553,15 @@ fn _agent_iter_stream(model, sys, mem, tools_buf, tools_len) {
         log_begin("stream_refused"); log_kv_int("status", status); log_commit(SK_WARN);
         return _agent_iter_block(model, sys, mem, tools_buf, tools_len);
     }
-    if (sandhi_stream_err(sr) != SANDHI_OK) {
-        if (hoosh_stream_cut_note(sandhi_stream_err(sr), _hoosh_acc_len + _ag_max) == 0) {
-            var en = sandhi_err_kind_name(sandhi_stream_err(sr));
-            emit("  hoosh stream error: "); oprintln(en);
-        }
+    if (_agent_round_broke(sr, _ag_max) == 1) { return 0; }
+    if ((sandhi_stream_err(sr) != SANDHI_OK) && (hoosh_finished() == 0)) {
+        var en = sandhi_err_kind_name(sandhi_stream_err(sr));
+        emit("  hoosh stream error: "); oprintln(en);
         _agent_round_kind = 2; return 0;
     }
     hoosh_bad_frames_note();
     if ((status < 200) || (status >= 300)) {
-        emit("  hoosh returned HTTP "); ofmt_int(status); oprintln("");
-        oprintln("  (error body not surfaced in stream mode; set [hoosh].stream=false to see it)");
-        _agent_round_kind = 3; _agent_round_status = status; return 0;
+        return _agent_set_refused(status, str_from("(error body not surfaced in stream mode; set [hoosh].stream=false to see it)"));
     }
     # ⚠ 0.44.2 — AN EMPTY 200 STREAM IS A GATEWAY FAULT, AND IT USED TO READ AS A MODEL FAILURE.
     # Measured against the live stack: hoosh 2.6.4's remote-streaming path calls the provider, gets a
@@ -2509,16 +2594,17 @@ fn _agent_iter_stream(model, sys, mem, tools_buf, tools_len) {
     return 0;
 }
 
-# _agent_round_health: what a finished round says about the gateway. A round's transport failure marks the spine DOWN (0.19.3), and
-# any answered round marks it UP; Esc (kind 4) says nothing. A stream ended on the stall clock had a gateway that answered, so it says
-# nothing either (0.54.4): the status bar read DOWN about a gateway that was up.
+# _agent_round_health: what a finished round says about the gateway (hoosh_health_note). A round's transport failure marks the spine DOWN
+# (0.19.3), and any answered round marks it UP; Esc (kind 4) says nothing.
 fn _agent_round_health(k) {
-    if (k == 2) {
-        if ((net_stalled() == 0) && (hoosh_stream_was_cut() == 0)) { hoosh_health_mark_down(); }   # 0.56.2: nor one that broke off part way
-        return 0;
-    }
-    if (k != 4) { hoosh_health_mark_up(); }
-    return 0;
+    if (k == 4) { return 0; }
+    if (k == 2) { return hoosh_health_note(0 - 1); }
+    return hoosh_health_note(0);
+}
+# _agent_round_cost (0.63.1): the round just asked, held to hoosh_cost_settle. A stopped one says nothing of what it used, and is not counted (0.62.5).
+fn _agent_round_cost(before) {
+    if (_agent_round_kind == 4) { return 0; }
+    return hoosh_cost_settle(before, _hoosh_acc_len + _reason_acc_len + _ag_max);
 }
 
 # _agent_land_unfinished (0.56.2): end a turn that has no final answer. `why` is the reason, as the model will read it next turn.
@@ -2532,6 +2618,7 @@ var AGENT_LANDED_LIST = 40;       # calls named, the latest ones: a long turn's 
 var AGENT_LANDED_CAP = 12288;
 var AGENT_WHY_STOP = "the operator stopped it";
 var _agent_landed = 0;
+var _agent_thought_kept = 0;      # 0.63.1: 1 once the round in progress is in the turn's work, its thought with it
 fn _agent_land_unfinished(why) {
     var turn = session_turns();
     var total = roundlog_turn_calls(turn);
@@ -2595,7 +2682,8 @@ fn _agent_land_unfinished(why) {
     session_unfinished_mark(turn);
     citations_attach_to_last();
     roundlog_attach_calls_to_last(turn);
-    reasonlog_record(turn, hoosh_last_reason(), hoosh_last_reason_len());
+    # 0.63.1: a provider that wants the thinking has the last round's with that round. This message is thoth's own, and would send it twice.
+    if ((_agent_thought_kept == 0) || (ctx_think() == 0)) { reasonlog_record(turn, hoosh_last_reason(), hoosh_last_reason_len()); }
     sess_persist_save();
     if (one_shot_active() == 0) { note_println("  what this turn did is kept in the conversation: say \"continue\" to pick it up"); }
     return 1;
@@ -2765,6 +2853,8 @@ fn agent_turn(prompt) {
         _hoosh_acc_reset();
         _agent_empty_stream = 0;
         _ag_err_reset();        # 0.44.4: same reset set — see _ag_err_reset
+        _ag_max = 0;            # 0.63.1: a blocking round without calls leaves the last round's here
+        _agent_thought_kept = 0;
         # 0.44.2: one line per round BEFORE the request goes out. A hang leaves the last `round` line as
         # the marker of exactly where it stopped — which round, and whether a reply or a tool ever came
         # back — and that is the single most useful fact in a post-mortem of a turn that never returned.
@@ -2774,6 +2864,7 @@ fn agent_turn(prompt) {
         log_commit(SK_DEBUG);
         # 0.54.0: a stop in recall, the tool fetch or the recap left its wait with nothing else to end. No round follows it.
         _agent_ctx_fit(sys, mem, tools_len);          # 0.58.0: the rounds so far may have brought the request to what the model holds
+        var priced = conv_cost_count(conv_active());
         if (intr_pending() == 1) { _agent_round_kind = 4; }
         elif (want_stream == 1) { _agent_iter_stream(model, sys, mem, _agent_tools_buf, tools_len); }
         else { _agent_iter_block(model, sys, mem, _agent_tools_buf, tools_len); }
@@ -2782,20 +2873,20 @@ fn agent_turn(prompt) {
         # the k==1/else block below, or it would double-append / double-pop history.)
         var k = _agent_round_kind;
         _agent_round_health(k);
-        # 0.58.0: refused for its length. Twice, each time a third smaller, and then the refusal stands.
+        _agent_round_cost(priced);
         if ((k == 3) || (_agent_empty_stream == 1)) {
-            if (hoosh_cache_refuse() == 1) { k = 5; }
-            elif (too_long < 2) { if (_agent_ctx_refused() == 1) { too_long = too_long + 1; k = 5; } }
+            var again = _agent_ask_again(too_long);
+            if (again == 2) { too_long = too_long + 1; }
+            if (again > 0) { k = 5; }
         }
         _ctx_sent = 0;                                  # an answer without usage measures nothing
         if (k == 5) { iter = iter - 1; }
         elif (k == 2) {
-            if (hoosh_stream_was_cut() == 1) { _agent_land_unfinished("the gateway closed the stream part way"); }
-            elif (net_stalled() == 1) { _agent_land_unfinished("the provider went quiet"); }
-            else { _agent_land_unfinished("the gateway stopped answering"); }
+            _agent_land_unfinished(hoosh_broke_why());
             log_begin("agent_turn"); log_kv_str("result", "transport_error"); log_commit(SK_WARN);
             return 0 - 1;
         } elif (k == 3) {
+            _agent_refused_say();
             _agent_land_unfinished("the gateway answered with an HTTP error");
             log_begin("agent_turn"); log_kv_str("result", "http_error"); log_kv_int("status", _agent_round_status); log_commit(SK_WARN);
             return _agent_round_status;
@@ -2818,6 +2909,7 @@ fn agent_turn(prompt) {
                 # 0.52.7: a tool round the ceiling cut off may carry a call whose arguments never finished — say why
                 # before the calls run (a malformed one is dropped and named by the parser, as before).
                 if (hoosh_finish() == HOOSH_FIN_LENGTH) { hoosh_finish_note(); }
+                _agent_thought_kept = 1;
                 round_no = round_no + 1;
                 roundlog_open(session_turns(), round_no);
                 ctx_window_ask();                 # 0.58.0: before the first result, whose size depends on it. Once a model, and never for a turn that calls no tool
@@ -2857,13 +2949,8 @@ fn agent_turn(prompt) {
                 # HTTP 200 and nothing usable. 0.44.4: with the provider's own error in the stream (hoosh 2.6.5+) that is the whole story, and 0.56.3 says
                 # only it: "hoosh returned an EMPTY stream" stood over "your credits are depleted" and read as a broken gateway.
                 if (agent_err_seen() == 1) {
-                    ui_emit(ROLE_RED, "  the request was refused");
-                    if (agent_err_code() > 0) { ui_emit(ROLE_RED, " (HTTP "); emit(ui_sgr(ROLE_RED)); ofmt_int(agent_err_code()); emit(ui_reset()); ui_emit(ROLE_RED, ")"); }
-                    if (agent_err_msg() != 0) { ui_emit(ROLE_FAINT, ": "); emit_clean_line(agent_err_msg()); }
-                    oprintln("");
-                    log_begin("stream_upstream_error"); log_kv_int("http", agent_err_code());
-                    if (agent_err_msg() != 0) { log_kv_str("message", agent_err_msg()); }
-                    log_kv_int("turn", session_turns()); log_commit(SK_ERROR);
+                    hoosh_refused_say();
+                    _agent_land_unfinished("the provider answered with an error");
                 } else {
                     ui_emit(ROLE_RED, "  hoosh returned an EMPTY stream");
                     ui_emit(ROLE_FAINT, " — HTTP 200, no content, no tool calls, not one frame.");
@@ -2872,12 +2959,13 @@ fn agent_turn(prompt) {
                     oprintln("");
                     ui_emit(ROLE_FAINT, "  check the hoosh log (it forwards a provider error in-stream since 2.6.5; this stream carried none).");
                     oprintln("");
+                    _agent_land_unfinished("the gateway sent an empty reply");
                 }
-                _agent_land_unfinished("the gateway sent an empty reply");
                 log_begin("agent_turn"); log_kv_int("iters", iter + 1); log_kv_str("result", "empty_stream"); log_commit(SK_ERROR);
             }
             else {
-                oprintln("  hoosh: response had neither tool calls nor content."); _agent_land_unfinished("the model sent neither text nor a call");
+                if (hoosh_thought_only() == 1) { emit("  "); oprintln(hoosh_thought_text()); _agent_land_unfinished(hoosh_thought_text()); }     # 0.63.1
+                else { oprintln("  hoosh: response had neither tool calls nor content."); _agent_land_unfinished("the model sent neither text nor a call"); }
                 log_begin("agent_turn"); log_kv_int("iters", iter + 1); log_kv_str("result", "empty"); log_commit(SK_WARN);
             }
             done = 1;                  # 0.52.8 (audit A8): each arm logs its own agent_turn — a refusal logged "refused" then "ok"

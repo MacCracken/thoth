@@ -7,7 +7,8 @@ request may have four breakpoints, and nothing under 512 tokens is kept.
 
 No key, no cost, no network. Each conversation has its own HOME and project under /var/tmp, removed at the end. Exit 1 when a check failed.
 The model does as the last question says: `read: <path>`, `make: <path>` (a new file, so another project map), `wide: <n> <path>` (n calls in one
-round), and otherwise it answers. hoosh streams from Anthropic over TLS alone, so thoth asks for whole replies here.
+round), and otherwise it answers. hoosh streams from Anthropic over TLS alone, so thoth asks for whole replies here. The models named deep-* are of
+another provider, one that thinks, streams, and refuses a call that comes back without the thinking before it: asked for that, thoth moves the front once.
 """
 import argparse, concurrent.futures as cf, http.server, json, os, shutil, socket, socketserver, subprocess, sys, tempfile, threading, time, urllib.request
 
@@ -61,6 +62,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         doc = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
         model = doc["model"]
+        if model.startswith("deep-"):
+            return self.deep(doc, model)
         with self.lock:
             log, kept = Provider.seen.setdefault(model, []), Provider.kept.setdefault(model, set())
             try:
@@ -101,10 +104,35 @@ class Provider(http.server.BaseHTTPRequestHandler):
             content = [{"type": "text", "text": "answer number %d" % n}]
         self.answer(200, {"content": content, "stop_reason": "tool_use" if calls else "end_turn", "usage": usage})
 
-    def answer(self, code, obj):
-        raw = json.dumps(obj).encode()
+    def deep(self, doc, model):
+        """The other provider: what each request repeats of the one before it, and a refusal of a call without its thinking (Moonshot's rule)."""
+        with self.lock:
+            log = Provider.seen.setdefault(model, [])
+            lacks = [m for m in doc["messages"] if m.get("tool_calls") and not (m.get("reasoning_content") or "").strip()]
+            if lacks:
+                log.append({"why": "thinking"})
+                return self.answer(400, {"error": {"message": "thinking is enabled but reasoning_content is missing in assistant tool call message", "type": "invalid_request_error"}})
+            text = json.dumps(doc["messages"], ensure_ascii=False)[:-1]
+            was = next((q["text"] for q in log[::-1] if "text" in q), "")
+            log.append({"why": "", "text": text, "total": len(text), "read": len(os.path.commonprefix([was, text])), "held": text.startswith(was),
+                        "bare": sum(m["role"] == "assistant" and not m.get("reasoning_content") for m in doc["messages"])})
+            n = len(log)
+        ask = doc["messages"][-1]
+        ask = ask["content"] if ask["role"] == "user" else ""
+        deltas = [{"reasoning_content": "thought %d. " % n + "I weigh it. " * 40}]
+        if ask.startswith("read: "):
+            deltas += [{"tool_calls": [{"index": 0, "id": "call_%d" % n, "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": ask[6:].strip()})}}]}]
+        else:
+            deltas += [{"content": "answer number %d" % n}]
+        out = [{"choices": [{"index": 0, "delta": d, "finish_reason": None}]} for d in deltas]
+        out += [{"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if len(deltas[1]) and "tool_calls" in deltas[1] else "stop"}]}]
+        raw = "".join("data: %s\n\n" % json.dumps(dict(o, id="x", object="chat.completion.chunk", model=model)) for o in out).encode() + b"data: [DONE]\n\n"
+        self.answer(200, raw, "text/event-stream")
+
+    def answer(self, code, obj, kind="application/json"):
+        raw = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -128,10 +156,10 @@ def put(path, text):
 
 def talk(root, thoth, url, name, lines, extra="", args=None):
     """One conversation in the line REPL (or one-shot, with `args`). Returns what it printed and what the provider saw."""
-    home, proj, model = root + "/" + name + "/home", root + "/" + name + "/proj", "claude-" + name
+    home, proj, model = root + "/" + name + "/home", root + "/" + name + "/proj", name if name.startswith("deep-") else "claude-" + name
     put(home + "/.thoth/p.toml", '[agent."thoth"]\nallow = ["*"]\n')
-    put(home + "/.thoth/config.cyml", '[hoosh]\nurl = "%s"\nmodel = "%s"\nstream = false\n%s\n[tron]\npolicy = "%s/.thoth/p.toml"\n[edit]\nenabled = true\n[memory]\nenabled = true\n'
-        % (url, model, extra, home))
+    put(home + "/.thoth/config.cyml", '[hoosh]\nurl = "%s"\nmodel = "%s"\nstream = %s\n%s\n[tron]\npolicy = "%s/.thoth/p.toml"\n[edit]\nenabled = true\n[memory]\nenabled = true\n'
+        % (url, model, "true" if name.startswith("deep-") else "false", extra, home))
     put(proj + "/AGENTS.md", "Always write plainly.\n")
     put(proj + "/a.txt", "".join("line %d of the file a\n" % k for k in range(60)))
     put(proj + "/big.txt", "".join("line %d of a long file, which takes room\n" % k for k in range(230)))
@@ -155,7 +183,8 @@ def main():
     threading.Thread(target=stub.serve_forever, daemon=True).start()
     port = free_port()
     put(root + "/hoosh.cyml", '[server]\nbind = "127.0.0.1"\nport = %d\nhealth_check_interval_secs = 0\n\n[[budgets]]\nname = "default"\ncapacity = 900000000\n\n'
-        '[[providers]]\ntype = "anthropic"\nbase_url = "http://127.0.0.1:%d"\npriority = 1\nmodels = ["claude-*"]\ncatalog = "static"\n' % (port, stub.server_address[1]))
+        '[[providers]]\ntype = "anthropic"\nbase_url = "http://127.0.0.1:%d"\npriority = 1\nmodels = ["claude-*"]\ncatalog = "static"\n'
+        '[[providers]]\ntype = "openai"\nbase_url = "http://127.0.0.1:%d"\npriority = 1\nmodels = ["deep-*"]\ncatalog = "static"\n\n[[retry]]\nmax_retries = 0\n' % (port, stub.server_address[1], stub.server_address[1]))
     log = open(root + "/hoosh.log", "w")
     gw = subprocess.Popen([os.path.abspath(a.hoosh), "serve", "--config", root + "/hoosh.cyml"], cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env={"HOME": root, "PATH": "/usr/bin:/bin"})
     url, thoth = "http://127.0.0.1:%d" % port, os.path.abspath(a.thoth)
@@ -170,11 +199,17 @@ def main():
             "work": (work, "", None), "off": (work, "prompt_cache = false\n", None), "hour": (work[:3], 'prompt_cache = "1h"\n', None),
             "plain": (["one", "two", "three"], "tools = false\n", None), "once": ([], "", ["--json", "read: a.txt"]),
             "long": (["read: big.txt" if k % 3 else "make: n%d.txt" % k for k in range(36)] + ["/context"], "context_tokens = 60000\n", None),
-            "compact": (["read: a.txt", "hello", "read: a.txt", "hello"] + ["/compact 3", "read: a.txt", "and now"], "", None)}
+            "compact": (["read: a.txt", "hello", "read: a.txt", "hello"] + ["/compact 3", "read: a.txt", "and now"], "", None),
+            "deep-1": (["hello", "hello again", "read: a.txt", "thanks", "read: a.txt", "read: a.txt", "thanks"], "", None),
+            "deep-long": (["read: big.txt"] * 36, "context_tokens = 60000\n", None)}
         with cf.ThreadPoolExecutor(4) as ex:
             got = dict(zip(jobs, ex.map(lambda n: talk(root, thoth, url, n, *jobs[n][:1], extra=jobs[n][1], args=jobs[n][2]), jobs)))
         for name, (r, seen) in got.items():
             why = [q["why"] for q in seen if q["why"]]
+            if name.startswith("deep-"):
+                # a hoosh before 2.13.2 answers a stream refused by a server on plain HTTP with a 502, and thoth asks once more to read why
+                check(r.returncode == 0 and why in (["thinking"], ["thinking"] * 2) and "returned HTTP" not in r.stdout, "%s: refused once, in %d requests %s" % (name, len(seen), why))
+                continue
             check(r.returncode == 0 and seen and not why, "%s: %d requests, none refused %s" % (name, len(seen), why[:1] or ""))
         r, seen = got["work"]
         bad = [k for k in range(1, len(seen)) if seen[k]["read"] != seen[k - 1]["total"]]
@@ -197,6 +232,12 @@ def main():
         check(moves > 0 and share(long) >= 80, "36 turns in a window that holds two fifths of them: %d%% read, the front moved %d times in %d requests" % (share(long), moves, len(long)))
         _, comp = got["compact"]
         check(share(comp) > 40, "/compact moves it once, and then it holds (%d%% read)" % share(comp))
+        deep = [q for q in got["deep-1"][1] if not q["why"]]
+        moved = [k for k in range(1, len(deep)) if not deep[k]["held"]]
+        check(moved == [3] and [q["bare"] for q in deep] == [0, 1, 2] + [0] * 7, "a provider that asks for the thinking moves the front once, to put it in every message, and then it holds: %s %s" % (moved, [q["bare"] for q in deep]))
+        deep = [q for q in got["deep-long"][1] if not q["why"]]
+        moves = sum(not q["held"] for q in deep)
+        check(moves > 0 and share(deep) >= 80 and not any(q["bare"] for q in deep), "...also when old thinking has to go for new: %d%% read, the front moved %d times in %d requests" % (share(deep), moves, len(deep)))
     finally:
         gw.terminate(); gw.wait(10); log.close(); stub.shutdown(); shutil.rmtree(root, ignore_errors=True)
     print("%d failed" % len(FAILS))

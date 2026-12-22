@@ -34,6 +34,15 @@ def until(text, timeout=20, absent=False):
     return False
 
 
+def placed(ok, timeout=15):
+    """1 once the hint stands where ok() says: a new size takes the desktop a second or three, and the hint of the old one is there until then."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        p = look().find(HINT)
+        if p and ok(p): return True
+    return False
+
+
 def clear():
     g.key("backspace 2500", 2.8)
 
@@ -149,13 +158,13 @@ def move():
 
     say("## sizes")
     g.key("ctrl-f5", 1.5)
-    step("maximized, the window is laid out again", until(HINT, 10) and look().find(HINT) != at, (at, look().find(HINT)))
+    step("maximized, the window is laid out again", placed(lambda p: p != at), (at, look().find(HINT)))
     g.shot("07-maximized")
     g.typ("still typing")
     step("...and takes keys", until("still typing", 6))
     clear()
     g.key("ctrl-f5", 1.5)
-    step("...and back", until(HINT, 10) and look().find(HINT) == at, (at, look().find(HINT)))
+    step("...and back", placed(lambda p: p == at), (at, look().find(HINT)))
 
     say("## leaving")
     g.typ("/quit\n")

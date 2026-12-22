@@ -3,6 +3,11 @@
 **Status**: Accepted
 **Date**: 2026-12-21
 
+> **Update (0.63.1):** two things the first cut did not know.
+>
+> - **A new size is taken at most every 200 ms,** and the last one always. setu's client removes the buffer a size replaces while the desktop may not have read it yet, and on Linux aethersafha then disconnects the client, so an ordinary drag of the window's edge ended thoth. The repair belongs to setu and is filed there.
+> - **aethersafha 0.18.3 puts "(gone)" behind a finished client's title.** thoth's own line stays, because it names the key that closes the window. Where the desktop draws with a GPU it does not show a finished client's last frame, and the title is the only sign.
+
 ## Context
 
 Through 0.62.5 `thoth gui` ran on Linux alone, over Wayland. AGNOS, thoth's primary home, had no window: its compositor, aethersafha, does not speak Wayland. Its clients speak **setu**. A client gets a channel from the compositor that

@@ -4,6 +4,65 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.63.1] - 2026-12-22
+
+**A reply that broke off no longer passes for a finished one, and a config with a list or a quote left open no longer loses your guards without a word.** This is repair batch 23, checked against hoosh 2.13.2 and aethersafha 0.18.3.
+
+**What changes for you:**
+
+- **Half an answer is called that.** When a provider or the gateway cuts a reply short, thoth says so and why, wherever you read it: the terminal, the window, an editor, a script. In a conversation, what arrived is kept, and no tool call of that step is run.
+- **A script gets no reply that broke off.** The text goes neither to stdout nor to the `-o` file, the reason is on stderr, and the exit status is 1. It was 0, with half the text. A reply that reached its output ceiling is still given, with a line on stderr. This needs hoosh 2.13.1 for a remote provider and 2.13.2 for a local one: an older hoosh ends such a reply as if it were whole.
+- **An editor is told why a turn failed,** in the words the terminal uses: "the request was refused (HTTP 503): Overloaded, try later" and not "no completion returned". With no gateway set, every front end gives the same reason and says where to set it.
+- **A config file with a list or a quote left open is named, with the line.** It used to be read as far as it went: a deny list, a hook or a budget could be gone, and nothing said so. Your own file is not used at all then: repair it and start thoth again, for until then it has no
+  configuration. Of a project's file, what can be read is used. On `/reload`, what the file held before stays in use.
+- **DeepSeek's thinking models can use tools.** They refuse a request that does not bring their own thinking back, and thoth now sends it. It learns this from a refused request or two each time you start it, and says so in one line.
+- **A budget that some replies are not counted against says so,** once, wherever you work, and `/state` says how many are missing. After a switch to a model that sends no token counts, the ceiling stood still and looked enforced.
+- **Different notes are no longer taken for the same one.** With mneme, `/remember` and `/bookmark` refused a note when another's first line had the same Latin letters and digits: most second notes in Russian, Chinese or Japanese. A note that is too long to keep whole says so.
+- **On aethersafha under Linux, dragging the window's edge no longer closes thoth.** Ctrl+C in the terminal it was started from, or a closing terminal, now ends the window in order, on Wayland too: the `session_end` hook runs and the session is saved.
+- **`~/` works in `[session].file` and `[log].file`,** as it does in `[history].file`.
+
+### Fixed
+
+- **A `~/.thoth/config.cyml` that thoth may not read** counted as none: your deny list and budget were gone, and a project's file applied by itself. It is named now, and no turn runs until it can be read and thoth is started again.
+- **A `memory_write` that failed** showed as done in the conversation and in `--events`. One that was cut told the model that all of it was saved, and now says how much was kept.
+- **In an editor, a directory with no config anywhere took over the settings of the project before it,** `[shell].enabled` included. Such a session is refused, with the reason. So is one where your own config is damaged and the settings in use are another project's.
+- **A gateway that goes silent during a turn** is named as that, and not as unreachable. A response that is too long or malformed no longer marks the gateway down.
+- **When the output ceiling cuts a round of tool calls,** only the last call is refused as cut.
+- **The process that reads a large repository's git status** could run on for some seconds after thoth had ended.
+- **A gateway that sends no `total_tokens`** is counted by its parts, and a count of zero is read as no count.
+
+### Changed
+
+- **Words a script may look for** have changed: "the reply was cut off …", "the request was refused (HTTP 429): …", "hoosh returned an error (HTTP 502): …", "[hoosh].url is not set. …". The last two were "hoosh returned an HTTP error 502: …" and "no model backend wired …".
+- **`--events`:** an `error` has a `finish_reason` only when the provider gave one.
+- **`/state`** says what can be the reason when a model shows no thinking, and which hoosh it takes. **`/dry`** shows the tool calls and results of earlier turns too, as they are sent.
+- **A reply names the model that wrote it** in `/save` and in the session file, also when that is the configured one.
+- **With hoosh 2.13.2** thinking shows with `[hoosh].stream = false` too, Gemini's shows when `[hoosh].reasoning` is set, and Gemini keeps to `[hoosh].max_tokens`. Its thinking counts in that: raise it if replies are cut short.
+- **A fact that 0.63.0 stored in mneme** is stored once more, under its new name, if you `/remember` it again.
+- **Delegates get what a turn has:** the repeated request when one is too long, and the provider's reason when it fails.
+- `scripts/live/setu-drive.py` has eight more checks: an edge that is dragged, the signals, a desktop that hangs, a large repository.
+
+### Known
+
+- **Not yet asked of the real DeepSeek or Moonshot.** The thinking was checked against a stand-in that refuses as their documentation says.
+- **DeepSeek through OpenRouter still stops at its first tool,** and may do so through hoosh's `Anthropic` provider kind. Both are filed with hoosh.
+- **Other damage in a config still loses a guard in silence:** a missing comma between two patterns, a line with no `=`, a list with no opening `[`, a file that begins with `---`. It is next on the roadmap. So does a project's file that thoth may not read: it is passed over.
+- **A server that ends its streams with neither a finish reason nor `[DONE]`** has every reply called cut off. hoosh sends both; this is about another server in `[hoosh].url`. `[hoosh].stream = false` avoids it.
+- **With `[hoosh].stream = false`,** and for delegates, half a reply still passes for a whole one when the provider puts its error beside it: hoosh drops the error.
+- **A desktop frame longer than 200 ms** can still lose a window whose edge is dragged. Filed with setu.
+
+### Verified
+
+- 1175 (gui) + 4067 (agent) + 3105 (core) + 1158 (tui) + 190 (render) = 9,695 assertions, 0 failures, on Linux and on a Raspberry Pi. Copies that are no git checkout leave out four of them, and pass with stdin closed, with stdin open and under a parent that reaps nothing, on x86_64 and under `qemu-aarch64`. macOS passes natively (9,590). `cyrius test`, run as CI runs it, writes 64 KB and
+  no line over 1,317 bytes.
+- **With the real hoosh** 2.13.1 and 2.13.2 in front of stand-in providers, 13 routes: replies that break off, are refused, or are whole. What 0.63.0 answered in full, 0.63.1 answers in full.
+- **Config files:** 9,000 with one mark cut out of a list or a quote are all named, and 12,000 valid ones that hold strings over several lines are not. With 27,000 pairs of a damaged project file and a good file of one's own, what is in force is what 0.63.0 had in force.
+- **The window:** `setu-drive.py`, 17 checks, here and on the Raspberry Pi; dragged on aethersafha 0.18.3 under Linux, where 0.63.0 was closed in three runs of four; and on Hyprland, a broken reply, a damaged project file and SIGTERM.
+- **On AGNOS** (1.58.2, under QEMU): ring 3, `--turn`, `--hostile` (0 flagged), `--tui` and `--gui` pass.
+- `acp-drive.py` (230 steps), `hostile-wire.py`, `preview-drive.py`, `turn-drive.py` and `cache-front.py` pass here, and the Mac passes the parts that apply to it.
+- **The new code was broken on purpose in more than 300 ways,** and the tests catch every one that changes what thoth does.
+- **Not run:** the real providers, iron, and a real editor.
+
 ## [0.63.0] - 2026-12-21
 
 **thoth's window opens on AGNOS.** `thoth gui` ran on Linux only, and AGNOS is where thoth is meant to be at home. It now runs on AGNOS's own desktop, aethersafha, with everything the window does on Linux: conversations, the files pane, the authorization card, the mouse.

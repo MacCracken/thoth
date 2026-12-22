@@ -3,6 +3,10 @@
 **Status**: Accepted
 **Date**: 2026-12-21
 
+> **Update (0.63.1):** a provider may refuse a request in which the model's own thinking does not come back (DeepSeek, Moonshot), and others refuse one in which it does. A model is sent none until its provider has refused for want of
+> it, and none again if it refuses that later. It is kept beside a turn's work and not in it, in a `THK` frame that an older thoth skips, so the check of a stored file is as strict as it was. When room runs out it goes before the results of the
+> same rounds do. hoosh takes a body of 8 MiB from 2.13.2; the 1 MB below is now thoth's own limit.
+>
 > **Update (0.59.0, [ADR-0026](0026-a-request-is-the-last-one-with-something-added.md)):** hoosh asks for prompt caching now, so what is kept no longer costs its full price in every round. A turn starts with half the room at most in
 > finished work, from a third, and when it is more it goes down to a sixth.
 

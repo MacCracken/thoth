@@ -132,6 +132,7 @@ fn gstop_win() { return _gstop_win; }   # 0.44.0: gask's blocking modal pumps th
 fn gpump_reset() { _gpump_last_ms = 0; return 0; }   # reset before a turn so the first partial paints instantly
 fn _gstop_poll() {
     if (_gstop_win == 0) { return 0; }
+    gsig_look();                                                # 0.63.1
     # (a) stop-poll: drain input for the STOP key, and keep the wl fd serviced so gwl_win_ready stays current
     if (gwl_win_wait(_gstop_win, 0) > 0) {                      # non-blocking peek; nothing queued -> skip
         var ev = gwl_win_poll_events(_gstop_win);
@@ -297,10 +298,13 @@ fn gui_ask() {
     if (gwl_win_ready(win) == 1) { _gpresent_frame(win); _gui_pending = 0; }
     var done = 0;
     while (done == 0) {
+        gsig_look();                                                 # 0.63.1
         if (gclose_requested() == 1) { ask_cancel(); done = 1; }     # 0.52.0 (F7): closing already (the pump read it) — nobody will answer
         else {
             var ev = 0;
             if (gwl_win_wait(win, _gask_wait_ms(win)) > 0) { ev = gwl_win_poll_events(win); }
+            gsig_look();                                                      # 0.63.1: before the keys are judged, or a yes typed behind the signal still ran the command
+            if (gclose_requested() == 1) { continue; }
             if (gwl_win_repeat_tick(win) > 0) { ev = ev | GWL_WIN_EV_KEY; }   # 0.52.3: a held key's repeats come from the clock
             if ((ev & GWL_WIN_EV_CLOSE) != 0) { gclose_request(); ask_cancel(); done = 1; }   # 0.52.0: and the window closes after
             # ⚠ 0.52.8 (audit G2): a new size is adopted and laid out BEFORE this batch's keys are judged. The modal never
@@ -433,10 +437,12 @@ fn _gpresent_greet() {
     return greet_build(up);
 }
 
-# _gpresent_farewell (0.63.0): where the window outlives its program (aethersafha keeps a client's last frame), that frame must
+# _gpresent_farewell (0.63.0): where the window outlives its program (aethersafha keeps a client's window), its last frame must
 # not look alive: the input row says thoth has ended and how to close what is left. The conversation above it stays readable.
+# A desktop that draws with a GPU does not show that frame; there the title's "(gone)" says it.
 fn _gpresent_farewell(win) {
     if (gwl_win_outlives(win) == 0) { return 0; }
+    if (gwl_win_size_last(win) == 1) { _gui_dirty = 1; }  # 0.63.1
     _gpresent_frame(win);                                 # a size taken in the last batch has no frame of its own yet
     var buf = gwl_win_present_begin(win);
     var sz[16];
@@ -466,6 +472,7 @@ fn gui_run() {
         gwl_win_open_say();
         return 0 - 1;
     }
+    gsig_hold();                                         # 0.63.1: from here the window has something to leave in order, and no thread is made yet
     # 0.38.1: the GUI DECLARES its own surface. Until now nothing in the GUI path ever called ui_force /
     # ui_detect_tier, so it silently inherited whatever tier+depth was detected about the LAUNCHING TERMINAL
     # — which is the wrong subject entirely: launched from a desktop launcher (no tty, no TERM) it landed on
@@ -569,12 +576,14 @@ fn gui_run() {
                 }
             }
         }
+        gsig_look();                                         # 0.63.1: at the end of a pass, so a close is seen before the next wait
     }
     intr_check_hook_set(0); gstop_set_win(0);            # 0.34.3: unregister the GUI stop-poll before teardown
     exec_wait_poll_set(0);                               # 0.52.0: and its wait poll — session_end runs with no window to pump
     net_poll_set(0);
     _gpresent_farewell(win);
     gwl_win_close(win);
+    gsig_release();                                      # 0.63.1: one that came while it was closing asked for no more than that. The next ends the process, hook or not
     # 0.50.1: the session_end hook, after the surface is gone (main.cyr fires it after tui_loop's teardown).
     # Under OUT_NULL: the hook's stdout has no surface any more (a closed terminal's case), "could not run"
     # reaches stderr through note_*, and the one outcome that would otherwise be silent — a timeout — is named
@@ -586,5 +595,6 @@ fn gui_run() {
     var hrc = hooks_session_end();
     out_mode_set(OUT_FD1);
     if (hrc == (0 - 2)) { emit_err("thoth gui: [hook session_end] timed out\n"); }
+    if (_gsig_got != 0) { return 128 + _gsig_got; }      # 0.63.1
     return 0;
 }

@@ -628,6 +628,16 @@ var MEM_REMOTE_CAP = 65536;      # title(~79*6) + content(MEM_CONTENT_MAX*6) + J
 var MEM_CONTENT_MAX = 8192;      # raw fact bytes routed to mneme (bounded like the local REMEMBER_CAP path)
 var _mem_title_buf = 0;
 var MEM_TITLE_CAP = 80;
+# _mem_fit (0.63.1): how much of a note is kept, `max` at most and never part of a character. mem_last_cut: that length when the last note
+# was longer, else 0. A long reply was bookmarked up to there, and nothing said so.
+var _mem_cut = 0;
+fn mem_last_cut() { return _mem_cut; }
+fn _mem_fit(text, max) {
+    var n = strlen(text);
+    _mem_cut = 0;
+    if (n > max) { n = _acc_fit(text, max); _mem_cut = n; }
+    return n;
+}
 
 # memory_goes_remote: 1 when a note goes to mneme: the seam bound on a host the global layer named. memory_write_target: what a
 # prompt names for it (0.53.3, T-3): it read `remember to .thoth/memory/MEMORY.md` while the note went to the MCP host.
@@ -659,27 +669,73 @@ fn _mem_derive_title(text) {
     return _mem_title_buf;
 }
 
-# _mem_remote_write: marshal <text> to a mneme_create_note MCP call through daimon
-# and return >0 on success, -1 on failure. VERBATIM content (mneme owns tagging /
-# linking / summarizing). The caller has ALREADY passed the thoth_remember gate;
-# daimon applies its own per-tool policy on mneme_create_note.
-fn _mem_remote_write(text) {
+# _mem_note_path (0.63.1): the file name a note asks mneme for: `<slug of the title>-<12 hex of the text's sha256>.md`. Left to itself
+# mneme names it by the title's [a-z0-9] alone and refuses a name it has. So "Port is 80" kept "port is: 80!" out, and a second fact
+# in Russian or Chinese, whose title leaves nothing, was refused as well. By this name only the same text meets itself.
+var MEM_SLUG_MAX = 48;
+var _mem_path_buf = 0;               # MEM_SLUG_MAX + "-" + 12 + ".md" + NUL
+fn _mem_note_path(title, text) {
+    if (_mem_path_buf == 0) { _mem_path_buf = alloc(MEM_SLUG_MAX + 32); }
+    var n = 0;
+    var i = 0;
+    var c = load8(title) & 255;
+    while ((c != 0) && (n < MEM_SLUG_MAX)) {
+        if ((c >= 65) && (c <= 90)) { c = c + 32; }
+        if (((c >= 48) && (c <= 57)) || ((c >= 97) && (c <= 122))) { store8(_mem_path_buf + n, c); n = n + 1; }
+        elif (n > 0) { if (load8(_mem_path_buf + n - 1) != 45) { store8(_mem_path_buf + n, 45); n = n + 1; } }
+        i = i + 1;
+        c = load8(title + i) & 255;
+    }
+    if (n > 0) { if (load8(_mem_path_buf + n - 1) == 45) { n = n - 1; } }
+    if (n == 0) { memcpy(_mem_path_buf, "note", 4); n = 4; }
+    store8(_mem_path_buf + n, 45);
+    n = n + 1;
+    var d[32];
+    sha256(text, strlen(text), &d);
+    var hx = "0123456789abcdef";
+    i = 0;
+    while (i < 6) {
+        var b = load8(&d + i) & 255;
+        store8(_mem_path_buf + n, load8(hx + b / 16));
+        store8(_mem_path_buf + n + 1, load8(hx + b % 16));
+        n = n + 2;
+        i = i + 1;
+    }
+    memcpy(_mem_path_buf + n, ".md", 4);
+    return _mem_path_buf;
+}
+
+# _mem_note_args: the call's arguments, marshalled into _mem_remote_buf.
+fn _mem_note_args(text) {
     if (_mem_remote_buf == 0) { _mem_remote_buf = alloc(MEM_REMOTE_CAP); }
     var title = _mem_derive_title(text);
-    var tlen = strlen(text);
-    if (tlen > MEM_CONTENT_MAX) { tlen = MEM_CONTENT_MAX; }
+    var tlen = _mem_fit(text, MEM_CONTENT_MAX);
     var cap = MEM_REMOTE_CAP;
     var off = 0;
     off = _append_cstr_cap(_mem_remote_buf, off, cap, "{\"title\":\"");
     off = _json_escape_into_cap(_mem_remote_buf, off, cap, title);
+    off = _append_cstr_cap(_mem_remote_buf, off, cap, "\",\"path\":\"");
+    off = _append_cstr_cap(_mem_remote_buf, off, cap, _mem_note_path(title, text));
     off = _append_cstr_cap(_mem_remote_buf, off, cap, "\",\"content\":\"");
     off = _json_escape_n_into_cap(_mem_remote_buf, off, cap, text, tlen);
     off = _append_cstr_cap(_mem_remote_buf, off, cap, "\"}");
     store8(_mem_remote_buf + off, 0);
+    return _mem_remote_buf;
+}
+
+# _mem_remote_write: send <text> as a mneme_create_note MCP call through daimon and return >0 on success, -1 on failure, or -5
+# when mneme itself refused (0.63.1): it does not say why, and the likely reason is that the text is there already.
+# VERBATIM content (mneme owns tagging / linking / summarizing). The caller has ALREADY passed the thoth_remember gate;
+# daimon applies its own per-tool policy on mneme_create_note.
+fn _mem_remote_write(text) {
+    var args = _mem_note_args(text);
     if (_mem_withheld("mneme_create_note") == 1) { return 0 - 1; }   # 0.53.3 (T-3): a definition that changed is not written to
-    var res = daimon_invoke("mneme_create_note", _mem_remote_buf);
+    var res = daimon_invoke("mneme_create_note", args);
+    if (daimon_invoke_is_error() == 1) {
+        if (daimon_invoke_answered() == 1) { return 0 - 5; }
+        return 0 - 1;                                     # daimon's error: it could not reach mneme
+    }
     if (res == 0) { return 0 - 1; }                       # transport failure / no result
-    if (daimon_invoke_is_error() == 1) { return 0 - 1; }  # mneme reported an error (missing arg, etc.)
     return 1;                                             # success (>0, like the local byte count)
 }
 
@@ -773,8 +829,7 @@ fn memory_append(text) {
     # /remember, a /bookmark or the model's memory_write into an arbitrary file. Refused, never followed (-4).
     if (_mem_link_refused() == 1) { return 0 - 4; }
     if (_remember_buf == 0) { _remember_buf = alloc(REMEMBER_CAP); }
-    var tl = strlen(text);
-    if (tl > (REMEMBER_CAP - 4)) { tl = REMEMBER_CAP - 4; }
+    var tl = _mem_fit(text, REMEMBER_CAP - 4);
     store8(_remember_buf, 45);              # '-'
     store8(_remember_buf + 1, 32);          # ' '
     memcpy(_remember_buf + 2, text, tl);
@@ -798,7 +853,12 @@ fn memory_append(text) {
 # plain result STRING for the model. Gated upstream under thoth_remember in the
 # agent executor (src/agent.cyr) — the same t-ron choke point as /remember, never
 # forwarded to daimon. thoth-native, spine-safe (ADR-0012).
+# memory_write_last_ok (0.63.1): whether the last one was written. A failure comes back as text for the model, and every call read as a
+# success in the round log, the tool card and --events, as read_file's did (project_last_ok).
+var _mem_write_ok = 0;
+fn memory_write_last_ok() { return _mem_write_ok; }
 fn memory_write_tool(args_cstr) {
+    _mem_write_ok = 0;
     if (args_cstr == 0) { return "memory_write: missing arguments"; }
     var v = bayan_json_v_parse_buf(args_cstr, strlen(args_cstr));
     if (v == 0) { return "memory_write: arguments are not valid JSON"; }
@@ -814,7 +874,18 @@ fn memory_write_tool(args_cstr) {
     # 0.44.3: a PARTIAL write is not a save. Told plainly so the model does not carry on believing the
     # fact is stored — and told that a fragment IS on disk, since that is what a later recall will find.
     if (rc == (0 - 3)) { return "memory_write: PARTIAL write — the note was cut short and a fragment is on disk; it was NOT saved intact"; }
+    if (rc == (0 - 5)) { return "memory_write: mneme did not save it; the same text may already be there"; }
     if (rc < 0) { return "memory_write: write failed"; }
+    _mem_write_ok = 1;
+    if (mem_last_cut() > 0) {                                         # with the length, so that it knows where the rest begins
+        var s = alloc(192);
+        if (s == 0) { return "saved, but only the beginning: a note holds no more"; }
+        var o = _append_cstr_cap(s, 0, 192, "saved, but only the first ");
+        o = _append_int_cap(s, o, 192, mem_last_cut());
+        o = _append_cstr_cap(s, o, 192, " bytes of the text: a note holds no more. Save what comes after them as notes of its own");
+        store8(s + o, 0);
+        return s;
+    }
     if (mem_last_target() == 1) { return "saved to mneme (semantic memory)"; }
     return "saved to project memory (.thoth/memory/MEMORY.md)";
 }

@@ -6,6 +6,8 @@ type: state
 
 # Documentation Health — thoth
 
+> **Half an answer is called that (0.63.1)** (2026-12-22): updates on ADR-0025 (the thinking goes back) and ADR-0030 (a dragged edge, the signals), architecture note 007, `guides/acp.md` (a damaged config, `~/` for the session file, why a prompt failed), `getting-started.md` (module rows), `verification-pass.md` (V-12, V-15: seventeen checks), `docs/examples/README.md`, the config example (a file that does not close, `~/`, budgets that are partly counted, which servers show thinking), the roadmap (batch 23 out, batch 24 in, the move to cyrius 6.8.1, the waiting table re-read against hoosh 2.13.2), both gap-review twins (gap 22), `state.md`, CHANGELOG and the stamps. Filed: six with hoosh, one with setu.
+
 > **The window on AGNOS (0.63.0)** (2026-12-21): ADR-0030 and its index line, README (the window's line, the platforms), CONTRIBUTING, CLAUDE.md (process step 3 names the two new drives), `getting-started.md` (starting it on AGNOS, F3, a module row), `verification-pass.md` (V-15), the roadmap (F8 is what is left of it; the pointer's registry line out; a hoosh row in), `state.md`, CHANGELOG and the stamps. Filed: `reasoning_content` with hoosh, the client contract's stale line with aethersafha.
 
 > **What a session holds and has cost (0.62.5)** (2026-12-21): ADR-0024's fourth update, `guides/acp.md` (a row, how to read the two figures), README (a clause), the config example (what `[session].file` holds), `getting-started.md` (a module row), `verification-pass.md` (V-10), the roadmap (F13's usage bullet out, its introduction shortened), both gap-review twins (gap 6), `state.md`, CHANGELOG and the stamps.
