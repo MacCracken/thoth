@@ -1188,6 +1188,10 @@ fn test_acp_diff() {
     grants_clear();
     ckpt_reset();
     confirm_surface_set(&_acp_confirm);
+    # As `thoth acp` runs, under OUT_NULL. Under any other mode the edit tool prints the change, and the 1 MiB file below became one
+    # line of a megabyte on stdout: under `cyrius test` that line reaches CI's log, and the job sat in its Test step.
+    var sv_mode = out_mode();
+    out_mode_set(OUT_NULL);
     _acp_busy = 1;
     _acp_sid = _at_sid();
     var p = "build/.thoth_acpd.txt";
@@ -1263,6 +1267,7 @@ fn test_acp_diff() {
     ckpt_reset();
     confirm_surface_set(0);
     _gate_tron = sv_tron;
+    out_mode_set(sv_mode);
     _acp_busy = 0;
     _acp_sid = 0;
     return 0;

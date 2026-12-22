@@ -52,6 +52,7 @@ kashi is the exception: thoth vendors its freestanding `font_data.cyr`, which ca
 - **A test argv array indexes in bytes.** `var av[64]` holds eight pointers at `&av + 8`, `&av + 16`. `+ 1` crashes the unit with no assertion failure.
 - **A killed process can still be in its group.** `kill(-pg, 0)` succeeds on a zombie, and the init of a CI container reaps late or never. Ask whether anything in the group is alive: `_prc_group_gone(pg, ms)` in
   `tests/cases/proc.cyr`. To see what CI sees, run a suite under a parent that adopts orphans and does not reap them (`prctl(PR_SET_CHILD_SUBREAPER)`, then wait for the suite alone).
+- **A test's stdout reaches CI's log.** `cyrius test` captures what a suite prints and echoes it after the suite ends. A test that runs a tool that prints, such as `edit_tool` or `create_file_tool`, prints under whatever output mode it finds. Set the mode the surface uses (`OUT_NULL` for ACP), and put it back after. In 0.62.1 one test printed a 1 MiB file as a single line, and the Actions job sat in its Test step for over fifteen minutes. The same run takes forty seconds here. Every other line the suites print is under 1.5 KB.
 - **Stop when a premise fails.** A test that carried on after one did `kill(self, 10)` on the Mac, where signal 10 is SIGBUS.
 
 ## Break tests
