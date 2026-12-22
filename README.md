@@ -8,7 +8,7 @@ and iterates. Its signature move is being a **model-switching scribe** — it ca
 switch the backing model mid-session, routing a turn to a different LLM, tier,
 or provider when that serves the work.
 
-> **Status: 0.62.5 (pre-1.0).** The full AGNOS spine is wired, the agentic loop closes, and thoth reads *and
+> **Status: 0.63.0 (pre-1.0).** The full AGNOS spine is wired, the agentic loop closes, and thoth reads *and
 > writes* code. **It also runs on AGNOS** — the `--agnos` ELF loads and executes in ring 3 on the real kernel
 > (`./scripts/agnos-run.sh`). Real and usable daily; SemVer `0.x` while the surface still moves.
 
@@ -30,9 +30,9 @@ trait-derived **role** axis (`/role`).
   file-tree pane (Ctrl-B), feed search (Ctrl-F), themes (`/theme dark|light|rainbow`), a reasoning-effort control,
   and a live repo/branch + spine-health + token/cost status bar under the input.
 - **Editor integration** (`thoth acp`) — an [Agent Client Protocol](https://agentclientprotocol.com) agent over stdio, so an editor drives the same turn, gate and budget the TUI does. The model and the persona are chosen in the editor, per session, and the editor is told how full each session's context is and what it has cost. With `[session].file`, the editor can list and reopen its sessions after a restart, and they share the store with your terminal conversations. See [the guide](docs/guides/acp.md).
-- **Native desktop GUI** (`thoth gui`) — thoth's OWN sovereign Cyrius Wayland window (draw-command IR → kashi CPU
-  rasterizer → wl_shm → a puka-forked present shell; live-confirmed on a real compositor): the same status strip,
-  structural-markdown replies, a per-turn thinking fold, tool-call + colored diff cards, and a conversation sidebar (Ctrl+K, or a
+- **Native desktop GUI** (`thoth gui`) — thoth's OWN sovereign Cyrius window (draw-command IR → kashi CPU rasterizer → a shared
+  buffer), over Wayland on Linux and over setu on AGNOS's own desktop, aethersafha: the same status strip,
+  structural-markdown replies, a per-turn thinking fold, tool-call + colored diff cards, and a conversation sidebar (Ctrl+K, F3, or a
   click — the window takes the mouse since 0.49.0: click-to-switch, click-to-focus, wheel scroll).
 - **Shell citizen** — a one-shot/argv front door (`thoth 'task'`, `git diff | thoth 'review'`), `--json` for jq/CI,
   `--events` for NDJSON, `-o`/`--out` tee, completion (`--completion bash|zsh`) — on a byte-identical plain line-mode
@@ -97,10 +97,10 @@ Memory layers the same way. What grants the model authority, bounds its spend or
 (`[shell].allow`, `[project].read_roots`, `[budget]`, `[pricing]`, `[hoosh].reasoning` / `max_tokens`, `[guard]`,
 `[redact]`, `[subagent]`) the local layer may only *tighten*, while `[shell].deny` unions and the authority keys are
 global-only ([ADR-0021](docs/adr/0021-authority-keys-are-global-only.md)) — authority never accumulates from the
-less-trusted side. Multi-target (re-measured at 0.62.5 on the 6.7.24 pin, a real turn, the hostile pass and the TUI on AGNOS included): x86_64 Linux ships;
-aarch64 Linux builds, all five test suites and the desktop window verified under `qemu-aarch64`; **AGNOS builds *and runs*** — the cross-built ELF loads and executes in ring 3 on
-the real kernel under QEMU (`./scripts/agnos-run.sh`), with the rich TUI on the console over agnsh (`--tui`); **macOS builds and runs** on Apple Silicon at the line tier
-(no BSD termios peer yet, so no rich TUI; the desktop window is Wayland, on Linux), with its full test suite passing natively; Windows is staged on POSIX-only paths in two vendored bundles (t-ron's signal half and parts of sit), none of which thoth
+less-trusted side. Multi-target (re-measured at 0.63.0 on the 6.7.24 pin, a real turn, the hostile pass, the TUI and the window on AGNOS included): x86_64 Linux ships;
+aarch64 Linux builds, all five test suites and the window verified under `qemu-aarch64`; **AGNOS builds *and runs*** — the cross-built ELF loads and executes in ring 3 on
+the real kernel under QEMU (`./scripts/agnos-run.sh`), with the rich TUI on the console over agnsh (`--tui`) and the window on the aethersafha desktop (`--gui`); **macOS builds and runs** on Apple Silicon at the line tier
+(no BSD termios peer yet, so no rich TUI, and no window), with its full test suite passing natively; Windows is staged on POSIX-only paths in two vendored bundles (t-ron's signal half and parts of sit), none of which thoth
 calls — blocked entirely outside thoth's own source. See
 [`docs/development/state.md`](docs/development/state.md) and
 [`docs/development/roadmap.md`](docs/development/roadmap.md) for the live picture.

@@ -11,257 +11,17 @@ what every program wrote. When the shell exits, the launcher plays a terminal em
 scripts/live/stubhoosh.py on the host, behind a real hoosh in the guest.
 Exit: 0 when every step passed, 1 otherwise, 2 when the kernel never started. Results are in WORK/report.txt.
 """
-import os, re, shutil, socket, subprocess, sys, time
+import os, re, sys, time
 
-AGNOS, KERNEL, THOTH, HOOSH, DAIMON, AGNSH = sys.argv[1:7]
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+import agnosguest as vm                                              # noqa: E402
+from agnosguest import DESKTOP, say, serial, step, wait_for          # noqa: E402
+
 WORK = os.environ.get("THOTH_TUI_WORK", "/var/tmp/thoth-agnos-tui")
-SEED = WORK + "/seed"
-SER = WORK + "/serial.log"
-MON = WORK + "/mon.sock"
-BOOT_S = int(os.environ.get("QEMU_TIMEOUT", "240"))
-TRIES = 6
-report = []
-failed = 0
 
 
-def say(*a):
-    line = " ".join(str(x) for x in a)
-    print(line, flush=True)
-    report.append(line)
-
-
-def step(name, ok, why=""):
-    global failed
-    if not ok: failed += 1
-    say(("  ok   " if ok else "  FAIL ") + name + ("" if ok or not why else "  -- " + str(why)[:200]))
-    return ok
-
-
-def free_port():
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
-
-
-def put(rel, text):
-    p = SEED + rel
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    open(p, "w").write(text)
-
-
-def console_font():
-    """{the ink of a cell's 16 rows: its character}, from the font the kernel's console draws from, vendored here too."""
-    src = open(REPO + "/src/vendor/kashi.cyr", encoding="utf-8").read()
-    font = {}
-    for m in re.finditer(r"^    kashi_fset16\((0x[0-9A-F]+), (0x[0-9A-F]+), (0x[0-9A-F]+)\);", src, re.M):
-        cell, hi, lo = (int(x, 16) for x in m.groups())
-        ch = {0x7F: "\u2302", 0x100: "\u2026", 0x101: "\ufffd"}.get(cell) or bytes([cell]).decode("cp437")
-        font.setdefault(hi.to_bytes(8, "big") + lo.to_bytes(8, "big"), " " if ch == "\u00a0" else ch)
-    if len(font) < 200: raise SystemExit("the console's font did not parse: nothing can be read")
-    return font
-
-
-class Screen:
-    """The framebuffer as text. A cell is 8x16 font pixels, doubled on a screen over 1200 lines, as fb_console has it."""
-    font = None
-    seen = {}                        # a cell's pixels: (its character, 1 when the cursor is on it)
-
-    def __init__(self, ppm):
-        if Screen.font is None: Screen.font = console_font()
-        head = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", ppm)
-        self.w, self.h = int(head.group(1)), int(head.group(2))
-        self.s = 2 if self.h > 1200 else 1
-        self.cols, self.lines = self.w // (8 * self.s), self.h // (16 * self.s)
-        self.px = memoryview(ppm)[head.end():]
-        self.rows = {}
-        self.cursor = []
-        for r in range(self.lines): self._row(r)
-
-    def _row(self, r):
-        stride, s = self.w * 3, self.s
-        strip = [bytes(self.px[(r * 16 + y) * s * stride:((r * 16 + y) * s + 1) * stride]) for y in range(16)]
-        if not any(any(line) for line in strip): return
-        planes = [[line[k::3 * s] for k in range(3)] for line in strip]
-        out = []
-        for c in range(self.cols):
-            a, b = c * 8, c * 8 + 8
-            key = b"".join(p[k][a:b] for p in planes for k in range(3))
-            if key not in Screen.seen: Screen.seen[key] = self._cell(key)
-            ch, cur = Screen.seen[key]
-            if cur: self.cursor.append((r + 1, c + 1))
-            out.append(ch)
-        self.rows[r + 1] = "".join(out)
-
-    def _cell(self, key):
-        """The cell's paper is its commonest colour, and the rest is ink. The cursor is the bottom two rows inverted."""
-        px = [[key[y * 24 + x] << 16 | key[y * 24 + 8 + x] << 8 | key[y * 24 + 16 + x] for x in range(8)] for y in range(16)]
-        def ink(rows, paper): return bytes(sum(1 << (7 - x) for x in range(8) if row[x] != paper) for row in rows)
-        flat = [p for row in px for p in row]
-        paper = max(set(flat), key=flat.count)
-        ch = Screen.font.get(ink(px, paper))
-        if ch is not None: return ch, 0
-        un = px[:14] + [[p ^ 0xFFFFFF for p in row] for row in px[14:]]
-        flat = [p for row in un for p in row]
-        paper = max(set(flat), key=flat.count)
-        ch = Screen.font.get(ink(un, paper))
-        return (ch, 1) if ch is not None else ("\u00bf", 0)          # an inverted question mark: a cell no glyph explains
-
-    def text(self, r):
-        return self.rows.get(r, "").rstrip()
-
-    def dump(self):
-        return "\n".join(f"{r:3} {self.text(r)}" for r in sorted(self.rows) if self.text(r))
-
-
-def serial():
-    try:
-        return open(SER, "rb").read()
-    except OSError:
-        return b""
-
-
-KEYS = {" ": "spc", "\n": "ret", "-": "minus", ".": "dot", "/": "slash", ":": "shift-semicolon", "_": "shift-minus", "@": "shift-2", "=": "equal"}
-
-
-class Guest:
-    def __init__(self, qemu):
-        self.qemu = qemu
-        self.s = None
-        for _ in range(100):
-            try:
-                self.s = socket.socket(socket.AF_UNIX)
-                self.s.connect(MON)
-                break
-            except OSError:
-                self.s = None
-                time.sleep(0.1)
-        if self.s is None: raise SystemExit("no monitor")
-        self.s.settimeout(0.3)
-
-    def drain(self):
-        """The prompts earlier commands left behind."""
-        self.s.settimeout(0.02)
-        try:
-            while self.s.recv(65536): pass
-        except OSError:
-            pass
-        self.s.settimeout(0.3)
-
-    def hmp(self, cmd):
-        """One monitor command, to the prompt that says it is done."""
-        self.drain()
-        self.s.sendall((cmd + "\n").encode())
-        got = b""
-        t0 = time.time()
-        while time.time() - t0 < 5:
-            try:
-                got += self.s.recv(65536)
-            except OSError:
-                continue
-            if got.count(b"(qemu) ") and got.rstrip().endswith(b"(qemu)") and b"\n" in got: break
-
-    def key(self, name, settle=0.14):
-        self.s.sendall(("sendkey " + name + "\n").encode())
-        time.sleep(settle)
-        try:
-            self.s.recv(65536)
-        except OSError:
-            pass
-
-    def typ(self, text):
-        for ch in text:
-            k = KEYS.get(ch, ch)
-            if ch.isupper(): k = "shift-" + ch.lower()
-            self.key(k)
-
-    def screen(self):
-        ppm = WORK + "/now.ppm"
-        self.hmp(f"screendump {ppm}")
-        return Screen(open(ppm, "rb").read())
-
-    def shot(self, name):
-        ppm = f"{WORK}/{name}.ppm"
-        self.hmp(f"screendump {ppm}")
-        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", ppm, f"{WORK}/{name}.png"], check=False)
-        if os.path.exists(ppm): os.unlink(ppm)
-
-
-def wait_for(marker, timeout, since=0):
-    if isinstance(marker, str): marker = marker.encode()
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        if marker in serial()[since:]: return True
-        time.sleep(0.1)
-    return False
-
-
-def boot():
-    subprocess.run(["cp", VARS, WORK + "/vars.fd"], check=True)
-    subprocess.run(["chmod", "+w", WORK + "/vars.fd"], check=True)
-    open(SER, "w").close()
-    if os.path.exists(MON): os.unlink(MON)
-    kvm = ["-enable-kvm", "-cpu", "host", "-smp", "2"] if os.access("/dev/kvm", os.W_OK) else ["-cpu", "max"]
-    return subprocess.Popen(["qemu-system-x86_64", "-machine", "q35", "-m", "1G", *kvm,
-                             "-drive", f"if=pflash,format=raw,readonly=on,file={CODE}", "-drive", f"if=pflash,format=raw,file={WORK}/vars.fd",
-                             "-drive", f"file={WORK}/T.img,format=raw,if=none,id=disk0", "-device", "nvme,drive=disk0,serial=AGNOS-R3",
-                             "-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0",
-                             "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0",
-                             "-serial", f"file:{SER}", "-display", "none", "-no-reboot", "-monitor", f"unix:{MON},server,nowait"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-shutil.rmtree(WORK, ignore_errors=True)
-os.makedirs(SEED + "/bin")
-os.makedirs(SEED + "/d")
-PORT = free_port()
-put("/etc/hoosh.cyml", f'[server]\nbind = "127.0.0.1"\nport = 8088\nstrategy = "priority"\nhealth_check_interval_secs = 0\n\n'
-    f'[[providers]]\ntype = "OpenAi"\nbase_url = "http://10.0.2.2:{PORT}"\napi_key = "smoke"\npriority = 1\nmodels = ["stub-model", "stub-other"]\ncatalog = "static"\n')
-put("/.thoth/config.cyml", '[hoosh]\nurl = "http://127.0.0.1:8088"\nmodel = "stub-model"\nstream = true\ntimeout_ms = 15000\n\n'
-    '[daimon]\nurl = "http://127.0.0.1:8090"\n')
-put("/log/hoosh", "")
-put("/log/daimon", "")
-for src, dst in ((AGNSH, "agnsh0"), (THOTH, "thoth"), (HOOSH, "hoosh"), (DAIMON, "daimon")):
-    shutil.copy(src, f"{SEED}/bin/{dst}")
-PUKA = os.environ.get("PUKA_BIN", "")
-AETHERSAFHA = os.environ.get("AETHERSAFHA_BIN", "")
-if PUKA and AETHERSAFHA:
-    shutil.copy(PUKA, SEED + "/bin/puka")
-    shutil.copy(AETHERSAFHA, SEED + "/bin/aethersafha")
-r = subprocess.run(["cyrius", "build", "--agnos", "tuihost.cyr", SEED + "/bin/agnsh"], cwd=REPO + "/tests/agnos", capture_output=True)
-if r.returncode != 0:
-    sys.exit("the launcher did not build: " + r.stderr.decode(errors="replace")[-400:])
-init = f'''set -u; ROOT="{AGNOS}"; . "$ROOT/scripts/smoke/lib/qemu-dwell.sh"; . "$ROOT/scripts/smoke/lib/ring3-seed.sh"
-ring3_seed_init || exit 3
-ring3_seed_image "{WORK}/T.img" "{KERNEL}" "{SEED}" "THOTH-TUI" || exit 3
-echo "$R3_OVMF_CODE"; echo "$R3_OVMF_VARS"'''
-r = subprocess.run(["bash", "-c", init], capture_output=True, text=True, env={**os.environ, "SIBLINGS_ROOT": os.path.dirname(os.path.abspath(AGNOS))})
-if r.returncode != 0:
-    sys.exit("the image did not build: " + (r.stdout + r.stderr)[-400:])
-CODE, VARS = r.stdout.strip().splitlines()[-2:]
-
-stub = subprocess.Popen(["python3", "-I", "-u", HERE + "/stubhoosh.py", str(PORT)], stdout=open(WORK + "/provider.log", "w"), stderr=subprocess.STDOUT)
-qemu = None
-rc = 1
-try:
-    up = False
-    for attempt in range(TRIES):
-        qemu = boot()
-        t0 = time.time()
-        while time.time() - t0 < BOOT_S:
-            data = serial()
-            if b"TUIHOST shell pid" in data:
-                up = True
-                break
-            if re.search(rb"gnoboot: fail @ EBS|BootManagerMenuApp|Please select boot device", data): break
-            time.sleep(0.2)
-        if up: break
-        qemu.terminate()
-        qemu.wait(timeout=5)
-    if not up:
-        say("the kernel never reached the launcher: nothing was run")
-        rc = 2
-        raise SystemExit
-    g = Guest(qemu)
+def steps(g):
     if not wait_for("agnoshi", 60) and not wait_for("$", 10):
         say("no shell prompt")
     time.sleep(2)
@@ -512,7 +272,7 @@ try:
     wait_for("[ASSIST] >", 15, m8 + 30)
     time.sleep(1)
 
-    if PUKA and AETHERSAFHA:
+    if DESKTOP["puka"] and DESKTOP["aethersafha"]:
         say("## a real puka window: an emulator that sets no size and cooks its own lines")
 
         def turns():
@@ -557,14 +317,7 @@ try:
     step("the launcher finished", "TUIHOST DONE" in emu)
     for line in emu.splitlines():
         if line.startswith("EMU slow"): say("  " + line)
-    rc = 0 if failed == 0 else 1
-finally:
-    if qemu is not None:
-        qemu.terminate()
-        try:
-            qemu.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            qemu.kill()
-    stub.terminate()
-    open(WORK + "/report.txt", "w").write("\n".join(report) + "\n")
-sys.exit(rc)
+
+
+vm.prepare(WORK, sys.argv[1:7])
+sys.exit(vm.run(steps))

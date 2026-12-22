@@ -4,6 +4,44 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.63.0] - 2026-12-21
+
+**thoth's window opens on AGNOS.** `thoth gui` ran on Linux only, and AGNOS is where thoth is meant to be at home. It now runs on AGNOS's own desktop, aethersafha, with everything the window does on Linux: conversations, the files pane, the authorization card, the mouse.
+
+**What changes for you:**
+
+- **On the AGNOS desktop, press Ctrl+F2 and choose thoth.** From a shell, `aethersafha --spawn thoth` starts the desktop with the window open. `thoth gui` typed at a shell says so, because a window there has to be started by the desktop.
+- **The F keys work the panes, on Linux too:** F2 the files, F3 the conversations, F4 the status strip, F5 a reply's reasoning, F6 the theme. The Ctrl chords still work on Linux. AGNOS's desktop keeps every Ctrl chord for itself, so there the window's hints name the F keys.
+- **When you quit, the window stays until you close it.** That is how the desktop works. Its input row says that thoth has ended and which key closes it.
+
+### Added
+
+- `thoth gui` on AGNOS, over **setu** 0.9.1, the protocol aethersafha's clients speak. The client is vendored and not rewritten ([ADR-0030](docs/adr/0030-the-window-has-two-backends.md)).
+- `$SETU_SOCKET` names a setu compositor on Linux, and the window then uses it in place of Wayland.
+- `scripts/agnos-run.sh --gui` drives the window on the real desktop in QEMU, and `scripts/live/setu-drive.py` plays a compositor on Linux.
+
+### Fixed
+
+- **An idle window redrew all of itself eight times a second** to pulse the owl's eye. 0.53.3 meant to redraw the eye alone, but a missing line kept that from ever happening. It does now: on Wayland an idle window takes under 0.1 % of a core. Over setu on a Raspberry Pi 4 it takes 3 %, where it took 18 %.
+
+### Known
+
+- **A maximized window can be smaller than its frame.** Without graphics memory, AGNOS gives a shared buffer 2 MiB, about 960 × 540. thoth draws the largest frame of the right shape that fits.
+- **Not yet run on real hardware.** In QEMU the desktop draws about six frames a second, so typing shows with a short delay.
+- **Reasoning from an OpenAI-shaped provider does not show,** on any platform: hoosh 2.13.0 passes on Claude's and drops theirs. Filed with hoosh.
+
+### Verified
+
+- 1117 (gui) + 3240 (agent) + 2770 (core) + 1156 (tui) + 190 (render) = 8,473 assertions, 0 failures, on Linux (stdin closed, stdin open, and under a parent that reaps nothing) and under `qemu-aarch64`. A Raspberry Pi passes 8,469 (four
+  checks need a git checkout, and its copy is not one), and macOS passes natively (8,378). `cyrius test`, run as CI runs it, writes 61 KB and no line over 1,317 bytes.
+- **On AGNOS's real desktop** (1.58.2, aethersafha 0.18.2, under QEMU), from its keyboard and mouse: `--gui`, 39 checks. The window is started from the launcher and by `--spawn`. A turn runs and is stopped, a tool asks first and runs on a yes, the themes and panes change, the mouse scrolls and opens a directory,
+  the window is maximized and restored, and it is left by `/quit` and by the desktop's own close, in a turn too. Ring 3, `--turn`, `--hostile` (0 flagged) and `--tui` pass too.
+- **Against a compositor that misbehaves,** on x86_64 and on a Raspberry Pi: `setu-drive.py`, 68 checks. Lost key releases, sizes no buffer holds, records for another surface, a buffer that cannot be written, a socket that closes in the middle of a turn, a desktop that reads
+  slowly while thoth quits. What stands after a beat of the eye is held against a whole redraw, pixel by pixel.
+- **On Hyprland** the window works as before: the F keys, the unchanged hints, floating, resizing and closing.
+- `acp-drive.py` (197 steps), `hostile-wire.py`, `preview-drive.py`, `turn-drive.py` and `cache-front.py` pass here, and the Mac passes the parts that apply to it.
+- **The new code was broken on purpose in 44 ways.** The checks caught 39 at first. Now they catch the rest too, one of them only on AGNOS: the smaller frame for a machine without graphics memory.
+
 ## [0.62.5] - 2026-12-21
 
 **Your editor shows how full a session's context is and what the session has cost.** The terminal has had both in its status bar; an editor had neither unless you typed `/context`.

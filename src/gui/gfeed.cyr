@@ -666,10 +666,14 @@ fn greason_toggle() { if (_greason_collapsed == 0) { _greason_collapsed = 1; } e
 fn _gfeed_reason_at(cmds, xbase, cy, avail, text, len) {
     if (len <= 0) { return cy; }
     if (greason_collapsed() == 1) {
-        if (cmds != 0) { gd_push_text(cmds, xbase, cy, _ui_rgb(ROLE_FAINT), "> thinking (Ctrl+R to expand)", 0); }
+        var he = "> thinking (Ctrl+R to expand)";
+        if (gkeys_fn() == 1) { he = "> thinking (F5 to expand)"; }
+        if (cmds != 0) { gd_push_text(cmds, xbase, cy, _ui_rgb(ROLE_FAINT), he, 0); }
         return cy + GFEED_LH;
     }
-    if (cmds != 0) { gd_push_text(cmds, xbase, cy, _ui_rgb(ROLE_FAINT), "v thinking (Ctrl+R to collapse)", 0); }
+    var hc = "v thinking (Ctrl+R to collapse)";
+    if (gkeys_fn() == 1) { hc = "v thinking (F5 to collapse)"; }
+    if (cmds != 0) { gd_push_text(cmds, xbase, cy, _ui_rgb(ROLE_FAINT), hc, 0); }
     cy = cy + GFEED_LH;
     return _gfeed_para(cmds, xbase + 24, cy, avail - 24, _ui_rgb(ROLE_MUTED), text);
 }
@@ -1181,9 +1185,14 @@ fn gframe_build(w, h) {
     var ccx = 54;                                                      # past "{(o> " (5 cols)
     if (gcomp_len() == 0) {
         var ph = "type a message  -  Tab: panes  -  Enter: send  -  Esc twice: close";
+        if (gkeys_fn() == 1) { ph = "type a message  -  F2: files  -  F3: conversations  -  Enter: send  -  Esc twice: close"; }
         if ((gturn_active() == 1) || (gcmd_running() == 1)) {           # 0.60.0 (gap 13): the composer is live through a turn
             ph = "type to queue a message for the model  -  Esc or Ctrl+C: stop";
-            if (steer_count() > 0) { ph = "Up: take the queued message back  -  Esc or Ctrl+C: stop"; }
+            if (gkeys_fn() == 1) { ph = "type to queue a message for the model  -  Esc: stop"; }
+            if (steer_count() > 0) {
+                ph = "Up: take the queued message back  -  Esc or Ctrl+C: stop";
+                if (gkeys_fn() == 1) { ph = "Up: take the queued message back  -  Esc: stop"; }
+            }
         }
         gd_push_text(cmds, 54, cty, _ui_rgb(ROLE_FAINT), ph, 0);
     } else {

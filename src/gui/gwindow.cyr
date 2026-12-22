@@ -929,9 +929,9 @@ fn gwl_shm_fill(rgb): i64 {
 # renderer hands over a pixel buffer; the backend hands back input/resize/close
 # events. The names are platform-neutral (`gwl_win_*`, never `gwl_wl_*`) so this
 # contract extracts to the future `aethersafha` crate as a MOVE, not a rewrite
-# (ADR-0002). X11 / macOS / AGNOS backends later fill the identical contract; a
-# single backend today forwards straight to the Wayland implementation (a
-# fn-pointer slot table replaces the forwarding when a 2nd backend exists).
+# (ADR-0002). Two backends fill it (0.63.0, ADR-0030): Wayland, above, and setu,
+# src/gui/gsetu.cyr. gwl_win_open picks one and every call below goes to it; the
+# key and pointer rings and the held key's clock are shared.
 # ================================================================
 
 enum JlwWinAbi {
@@ -948,37 +948,59 @@ enum JlwWinAbi {
 var gwl_win_w = 0;
 var gwl_win_h = 0;
 
-# gwl_win_backend_select (0.52.3): which window backend this build has — GWL_BACKEND_WAYLAND on Linux (x86_64 and
-# aarch64), GWL_BACKEND_NONE everywhere else, where gui_run refuses before a single call below is made. It returned
-# 0 ("Wayland") on every target through 0.52.2. AGNOS's backend (over setu) is the roadmap's F8.
+# gwl_win_backend_select (0.52.3): which window backend this process has. AGNOS: setu, the protocol of its compositor
+# (0.63.0). Linux: Wayland, or setu when $SETU_SOCKET names a compositor. Anywhere else none, and gui_run refuses before a
+# single call below is made.
 var GWL_BACKEND_NONE = 0;
 var GWL_BACKEND_WAYLAND = 1;
-fn gwl_win_backend_select(): i64 {
-    #ifdef CYRIUS_TARGET_LINUX
+var GWL_BACKEND_SETU = 2;
+var gwl_win_be = 1;                    # the backend in use: gwl_win_open sets it
+fn gwl_win_backend_linux(sock): i64 {
+    if (sock != 0) { if (load8(sock) != 0) { return GWL_BACKEND_SETU; } }
     return GWL_BACKEND_WAYLAND;
+}
+fn gwl_win_backend_select(): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return GWL_BACKEND_SETU;
     #endif
-    #ifndef CYRIUS_TARGET_LINUX
+    #ifdef CYRIUS_TARGET_LINUX
+    return gwl_win_backend_linux(getenv("SETU_SOCKET"));
+    #endif
     return GWL_BACKEND_NONE;
-    #endif
 }
 # gwl_win_backend_none_reason (0.52.3): the one line gui_run prints where there is no backend.
 fn gwl_win_backend_none_reason() {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return "thoth gui: no window backend on AGNOS yet - the window is Wayland, on Linux; AGNOS's (over setu) is the roadmap's F8\n";
-    #endif
     #ifdef CYRIUS_TARGET_MACOS
-    return "thoth gui: no window backend on macOS - the window is Wayland, on Linux\n";
+    return "thoth gui: no window backend on macOS - the window is Wayland on Linux, and setu on AGNOS\n";
     #endif
     #ifdef CYRIUS_TARGET_WIN
-    return "thoth gui: no window backend on Windows - the window is Wayland, on Linux\n";
+    return "thoth gui: no window backend on Windows - the window is Wayland on Linux, and setu on AGNOS\n";
     #endif
-    return "thoth gui: no window backend on this target - the window is Wayland, on Linux\n";
+    return "thoth gui: no window backend on this target - the window is Wayland on Linux, and setu on AGNOS\n";
+}
+# gwl_win_open_say (0.63.0): why gwl_win_open failed, on stderr.
+fn gwl_win_open_say(): i64 {
+    if (gwl_win_be == GWL_BACKEND_SETU) { return gsu_open_say(); }
+    emit_err("thoth gui: no Wayland compositor available.\n");
+    emit_err("  set WAYLAND_DISPLAY and run under a live Wayland compositor (Hyprland, sway / wlroots, ...).\n");
+    return 0;
+}
+# gwl_win_keeps_ctrl (0.63.0): 1 when the desktop keeps every Ctrl chord for itself, so none reaches this window.
+fn gwl_win_keeps_ctrl(win): i64 {
+    if (gwl_win_be == GWL_BACKEND_SETU) { return 1; }
+    return 0;
+}
+# gwl_win_outlives (0.63.0): 1 when the window stays on the screen after this process leaves it: aethersafha keeps a client's
+# last frame until the operator closes it. A Wayland compositor takes the window down with its client.
+fn gwl_win_outlives(win): i64 {
+    if ((gwl_win_be == GWL_BACKEND_SETU) && (gsu_ended() == 0)) { return 1; }
+    return 0;
 }
 
 # gwl_win_wait (0.52.3): block until the window's fd has something to read or timeout_ms passes (0 = a peek). > 0
-# readable, 0 timed out, < 0 an error. The present loop made this raw `poll` itself; the wait belongs to the backend,
-# because a second backend (AGNOS's, over setu — the roadmap's F8) has no fd to poll and waits its own way.
+# readable, 0 timed out, < 0 an error. The present loop made this raw `poll` itself; the wait belongs to the backend.
 fn gwl_win_wait(win, timeout_ms): i64 {
+    if (gwl_win_be == GWL_BACKEND_SETU) { return gsu_wait(timeout_ms); }
     var pfd[8];
     store32(&pfd, gwl_wl_fd);
     store16(&pfd + 4, 1);                                   # POLLIN
@@ -988,7 +1010,10 @@ fn gwl_win_wait(win, timeout_ms): i64 {
 
 # Connect, bind globals, create the xdg-shell window, wait the first configure,
 # allocate the present buffer. Returns an opaque handle (1) or 0 on failure.
+# setu opens at its own size (gsetu.cyr): its protocol has no title, and the desktop names the window.
 fn gwl_win_open(title, init_w, init_h): i64 {
+    gwl_win_be = gwl_win_backend_select();
+    if (gwl_win_be == GWL_BACKEND_SETU) { return gsu_open(); }
     if (gwl_wl_connect() < 0) { return 0; }
     gwl_wl_get_registry();
     gwl_wl_sync();
@@ -1031,14 +1056,17 @@ fn gwl_win_open(title, init_w, init_h): i64 {
 }
 
 fn gwl_win_caps(win): i64 { return GWL_WIN_CAP_SHM; }
-fn gwl_win_fd(win): i64 { return gwl_wl_fd; }
 fn gwl_win_size_px(win, out16): i64 { store64(out16, gwl_win_w); store64(out16 + 8, gwl_win_h); return 0; }
 
 # CPU path: the writable XRGB8888 buffer the renderer blits into.
-fn gwl_win_present_begin(win): i64 { return gwl_shm_ptr; }
+fn gwl_win_present_begin(win): i64 {
+    if (gwl_win_be == GWL_BACKEND_SETU) { return gsu_buf; }
+    return gwl_shm_ptr;
+}
 
-# attach + damage + frame (throttle) + commit. x,y,w,h = damage rect (buffer px).
+# attach + damage + frame (throttle) + commit. x,y,w,h = damage rect (buffer px); setu has no damage and sends it all.
 fn gwl_win_present_commit(win, x, y, w, h): i64 {
+    if (gwl_win_be == GWL_BACKEND_SETU) { gsu_present(); return 0; }
     if (gwl_wl_closed == 1) { return 0; }             # 0.53.3 (G-5): nobody is left to commit to
     store32(&gwl_wl_sbuf + 8, gwl_wl_buf_oid);
     store32(&gwl_wl_sbuf + 12, 0);
@@ -1064,16 +1092,18 @@ fn gwl_win_present_commit(win, x, y, w, h): i64 {
 # (buf_busy==0, so drawing won't corrupt a frame mid-scanout) AND acked the previous frame callback
 # (frame_done==1, pacing to the refresh). A CONTINUOUS animation loop (the 0.30.11 eye throb) MUST gate every
 # present on this, else it races the compositor's scanout and the surface glitches; sparse event-driven
-# repaints usually pass it by luck. The releasing events arrive on gwl_win_fd -> gwl_win_poll_events clears them.
+# repaints usually pass it by luck. The releasing events wake gwl_win_wait -> gwl_win_poll_events clears them.
 fn gwl_win_ready(win): i64 {
+    if (gwl_win_be == GWL_BACKEND_SETU) { return 1; }       # a present is a copy: nothing is scanned out of the pixels drawn into
     if (gwl_wl_frame_done == 0) { return 0; }
     if (gwl_wl_buf_busy == 1) { return 0; }
     return 1;
 }
 
 # Read + dispatch pending wayland events; return an OR-mask of GWL_WIN_EV_*.
-# Call only when gwl_win_fd is poll-readable (it does one read).
+# Call only when gwl_win_wait says there is something (the Wayland read blocks).
 fn gwl_win_poll_events(win): i64 {
+    if (gwl_win_be == GWL_BACKEND_SETU) { return gsu_poll_events(); }
     if (gwl_wl_pump() < 0) { return GWL_WIN_EV_CLOSE; }
     var m = GWL_WIN_EV_NONE;
     if (gwl_wl_closed == 1) { m = m | GWL_WIN_EV_CLOSE; }
@@ -1094,6 +1124,7 @@ fn gwl_win_poll_events(win): i64 {
 # dims). After this the caller reflows the grid + renderer and repaints fully.
 # Returns 0, or -1 if the buffer refit failed.
 fn gwl_win_resize_apply(win): i64 {
+    if (gwl_win_be == GWL_BACKEND_SETU) { return gsu_resize_apply(); }
     gwl_win_w = gwl_wl_cfg_w;
     gwl_win_h = gwl_wl_cfg_h;
     if (gwl_shm_resize(gwl_win_w, gwl_win_h) == 0) { return 0 - 1; }
@@ -1118,4 +1149,8 @@ fn gwl_win_repeat_due_in(win): i64 { return gwl_wl__repeat_due_in(clock_now_ms()
 # [+24]=arg (the button code, or the wheel's vertical px). 1 if a record was produced, 0 if the queue is empty.
 fn gwl_win_next_pointer(win, out32): i64 { return gwl_wl_pop_ptr(out32); }
 
-fn gwl_win_close(win): i64 { gwl_wl_close(); return 0; }
+fn gwl_win_close(win): i64 {
+    if (gwl_win_be == GWL_BACKEND_SETU) { return gsu_close(); }
+    gwl_wl_close();
+    return 0;
+}

@@ -29,7 +29,7 @@ cyrius deps                              # resolve stdlib deps
 cyrius build src/main.cyr build/thoth    # compile the binary
 cyrius test                              # run the curated suites (tests/thoth_{core,agent,tui,gui,render}.tcyr over tests/cases/*.cyr)
 ./build/thoth                            # start thoth (rich TUI on a capable terminal; line REPL otherwise)
-./build/thoth gui                        # open the sovereign Wayland desktop GUI (tier T3, needs a compositor)
+./build/thoth gui                        # open the desktop GUI (tier T3, needs a compositor)
 scripts/gui-live.sh up                   # no desktop (an SSH session)? a private headless one to verify the window on
 ```
 
@@ -100,7 +100,7 @@ thoth --json 'summarize' | jq .response  # one JSON object per turn (for jq/CI)
 thoth -o out.md 'draft a README'         # tee the answer to a file as well as stdout
 thoth --logs session.log                 # append a session log (works interactively too)
 source <(thoth --completion bash)        # tab-complete thoth's flags (bash or zsh)
-thoth gui                                # open the desktop GUI instead of the TUI
+thoth gui                                # open the desktop GUI instead of the TUI (on AGNOS: Ctrl+F2 on the desktop, then thoth)
 thoth --help                             # every option, and the exit codes
 ```
 
@@ -192,9 +192,9 @@ posture, made real (see [ADR-0001](../adr/0001-os-agnostic-agnos-primary.md) and
 - `src/netwait.cyr` — a network call that leaves the surface alive (0.54.0, ADR-0023): while the TUI or the window is up, every sandhi verb runs on a worker, stream events come back to the main thread one at a time, and a stop walks away from a call it cannot cancel. With no surface it is the plain call. Since 0.54.4 a stream's `[hoosh].timeout_ms` counts frames on every path, so a gateway's keep-alive comments do not hold a stalled provider.
 - `src/tui.cyr` — the T2 alt-screen front-end: status bar, composer, palette, painter (M7).
 - `src/gui/` — the sovereign T3 desktop GUI (`thoth gui`): the draw-command IR (`gdraw`) + kashi CPU rasterizer
-  (`graster`) + view-builders (`gstatus`/`gtree`/`gtool`/`gfeed`/`gmem`/`gconv`) + the Wayland window seam
-  (`gwindow`) + present loop (`gpresent`) + evdev input (`ginput`). Renders the same view-models as the line/TUI
-  tiers, plus tool-call cards + colored diff cards, a per-turn memory/grounding strip (`gmem`), and a Ctrl+K
+  (`graster`) + view-builders (`gstatus`/`gtree`/`gtool`/`gfeed`/`gmem`/`gconv`) + the window seam and its Wayland backend
+  (`gwindow`) + the setu backend, AGNOS's (`gsetu`, 0.63.0, [ADR-0030](../adr/0030-the-window-has-two-backends.md)) + present loop (`gpresent`) + evdev input (`ginput`). Renders the same view-models as the line/TUI
+  tiers, plus tool-call cards + colored diff cards, a per-turn memory/grounding strip (`gmem`), and a Ctrl+K (or F3)
   conversation sidebar (`gconv`) over the `conv_*` store. Since 0.49.0 the window takes the mouse: a click on a
   sidebar row switches the conversation, on a tree row selects it (a second click acts as Enter), on the feed or
   composer focuses the composer; the wheel scrolls the feed three lines a notch and a touchpad one-to-one (0.52.1: the

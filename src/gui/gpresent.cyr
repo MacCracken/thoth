@@ -1,12 +1,12 @@
 # src/gui/gpresent.cyr — the T3 GUI present loop (0.30.0, Phase 2).
 #
-# Drives gwindow.cyr's sovereign Wayland seam: open a window, build+raster a frame (status strip + body) into
-# the wl_shm buffer, present, and repaint on events (resize / key / click + wheel (0.49.0) / close). Degrades HONESTLY when there is no
-# compositor (the common headless case) — a stderr note + a nonzero exit, never a hang or a fake window.
+# Drives gwindow.cyr's window seam: open a window, build+raster a frame (status strip + body) into its buffer, present, and repaint
+# on events (resize / key / click + wheel / close). The seam has two backends, Wayland and setu (ADR-0030), and this loop does not
+# know which it has. With no compositor it says so on stderr and exits nonzero: never a hang, never a fake window.
 #
-# UNVERIFIABLE headless: the present/poll loop needs a live compositor (Hyprland / wlroots on Linux — aethersafha
-# refused Wayland, so the AGNOS window backend is a second implementation of the gwl_win_* seam, still to come). The frame ASSEMBLY (gframe_build) is pure draw-commands over the tested pipeline
-# (gstatus + graster). main-only (references gwl_win_*, which is main-only).
+# The frame ASSEMBLY (gframe_build) is pure draw commands and unit-tested. This loop is run live: scripts/gui-live.sh (Hyprland),
+# scripts/live/setu-drive.py (a scripted setu compositor) and scripts/agnos-run.sh --gui (aethersafha on AGNOS). main-only, as it
+# references gwl_win_*.
 #
 # Per-repaint note: a REBUILD reuses a pool of command-list blocks (0.53.3, gdraw.cyr: `gd_pool_on`,
 # `gd_frame_rewind`), so the heap no longer grows with the frames drawn. Rebuilds are EVENT-DRIVEN (a key, a click,
@@ -30,8 +30,8 @@ var _gui_git_due = 0;           # 0.53.3 (M-3): the git probe owed, run once the
 # render one frame into the present buffer + commit. Rebuilds the cached command list only when dirty; always
 # recolours the live owl eye to the current throb phase before rasterising.
 # 0.53.3 (M-8): an unchanged frame recolours the eye's one cell and damages only that: the buffer is persistent, and the idle
-# window repainted every pixel 8 times a second to do it (4.8% of a core, 0.1% now). Not while a modal is up, whose card can
-# cover the eye.
+# window repainted every pixel 8 times a second to do it. Not while a modal is up, whose card can cover the eye.
+# _gui_fb_w x _gui_fb_h: the size the buffer holds _gui_cmds drawn at. 0.63.0: nothing ever set it, so every frame was still a whole one.
 var _gui_fb_w = 0;
 var _gui_fb_h = 0;
 fn _gpresent_frame(win) {
@@ -55,6 +55,8 @@ fn _gpresent_frame(win) {
     if (geye_cell() != 0) { store64(geye_cell() + GDC_COLOR, geye_color_now()); }   # live owl-eye recolour
     gr_fb_clear(buf, w, h, _gframe_bg());
     gr_raster(_gui_cmds, buf, w, h);
+    _gui_fb_w = w;
+    _gui_fb_h = h;
     gwl_win_present_commit(win, 0, 0, w, h);
     return 0;
 }
@@ -431,10 +433,29 @@ fn _gpresent_greet() {
     return greet_build(up);
 }
 
+# _gpresent_farewell (0.63.0): where the window outlives its program (aethersafha keeps a client's last frame), that frame must
+# not look alive: the input row says thoth has ended and how to close what is left. The conversation above it stays readable.
+fn _gpresent_farewell(win) {
+    if (gwl_win_outlives(win) == 0) { return 0; }
+    _gpresent_frame(win);                                 # a size taken in the last batch has no frame of its own yet
+    var buf = gwl_win_present_begin(win);
+    var sz[16];
+    gwl_win_size_px(win, &sz);
+    var w = load64(&sz);
+    var h = load64(&sz + 8);
+    var y = h / 2;
+    if (geye_cell() != 0) { y = gd_y(geye_cell()); }
+    gr_clip_reset();
+    gr_fb_fill_rect(buf, w, h, 0, y - 6, w, GR_GLYPH_H + 12, _gframe_bg());
+    gr_fb_text(buf, w, h, 14, y, "thoth has ended  -  Ctrl+F4 closes this window", _ui_rgb(ROLE_FAINT), 0);
+    gwl_win_present_commit(win, 0, 0, w, h);
+    return 0;
+}
+
 fn gui_run() {
     # 0.52.3: a build with no window backend refuses before any call is made. Through 0.52.2 AGNOS and macOS went
     # into the Wayland seam — on AGNOS with calls numbered for Linux (#41 is sleep_ms there) once XDG_RUNTIME_DIR was
-    # set, and otherwise with the message below naming "aethersafha on AGNOS", a path that does not exist yet.
+    # set, and otherwise with the message below naming "aethersafha on AGNOS", a path that did not exist until 0.63.0.
     if (gwl_win_backend_select() == GWL_BACKEND_NONE) { emit_err(gwl_win_backend_none_reason()); return 0 - 1; }
     # 0.53.3 (G-5): a compositor that dies mid-turn must not end the process inside a write to its socket: the pump requests the
     # close and the turn ends in order, session_end hook included. A command's own SIGPIPE is reset in its child.
@@ -442,8 +463,7 @@ fn gui_run() {
     exec_sigpipe_ignored(1);
     gd_pool_on();
     if (gwl_win_open("thoth", 960, 600) == 0) {
-        emit_err("thoth gui: no Wayland compositor available.\n");
-        emit_err("  set WAYLAND_DISPLAY and run under a live Wayland compositor (Hyprland, sway / wlroots, ...).\n");
+        gwl_win_open_say();
         return 0 - 1;
     }
     # 0.38.1: the GUI DECLARES its own surface. Until now nothing in the GUI path ever called ui_force /
@@ -460,6 +480,7 @@ fn gui_run() {
     # hooks run under the card bracket / OUT_NULL, and term_title_set returns at PT_DESKTOP).
     ui_force(PT_DESKTOP, CD_TRUE);
     var win = 1;
+    gkeys_fn_set(gwl_win_keeps_ctrl(win));               # 0.63.0: the hints name the keys this desktop lets through
     ftree_load();                                        # populate the file-tree pane (0.30.5)
     if (git_probe_begin() == 0) { git_probe(); }         # so the tree's git badges + the status git field have data; 0.54.1: off the first frame, landed by the loop
     ghist_bind();                                        # composer history recall ring (0.30.15) + [history].file/.size (0.50.1: bound HERE at last — main.cyr's bind sits after the `thoth gui` return)
@@ -552,6 +573,7 @@ fn gui_run() {
     intr_check_hook_set(0); gstop_set_win(0);            # 0.34.3: unregister the GUI stop-poll before teardown
     exec_wait_poll_set(0);                               # 0.52.0: and its wait poll — session_end runs with no window to pump
     net_poll_set(0);
+    _gpresent_farewell(win);
     gwl_win_close(win);
     # 0.50.1: the session_end hook, after the surface is gone (main.cyr fires it after tui_loop's teardown).
     # Under OUT_NULL: the hook's stdout has no surface any more (a closed terminal's case), "could not run"

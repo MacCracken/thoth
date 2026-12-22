@@ -6,6 +6,8 @@ type: state
 
 # Documentation Health — thoth
 
+> **The window on AGNOS (0.63.0)** (2026-12-21): ADR-0030 and its index line, README (the window's line, the platforms), CONTRIBUTING, CLAUDE.md (process step 3 names the two new drives), `getting-started.md` (starting it on AGNOS, F3, a module row), `verification-pass.md` (V-15), the roadmap (F8 is what is left of it; the pointer's registry line out; a hoosh row in), `state.md`, CHANGELOG and the stamps. Filed: `reasoning_content` with hoosh, the client contract's stale line with aethersafha.
+
 > **What a session holds and has cost (0.62.5)** (2026-12-21): ADR-0024's fourth update, `guides/acp.md` (a row, how to read the two figures), README (a clause), the config example (what `[session].file` holds), `getting-started.md` (a module row), `verification-pass.md` (V-10), the roadmap (F13's usage bullet out, its introduction shortened), both gap-review twins (gap 6), `state.md`, CHANGELOG and the stamps.
 
 > **The model and the persona in an editor (0.62.4)** (2026-12-21): ADR-0024's third update, `guides/acp.md` (a row, choosing, what may arrive during a turn), README (a clause), `getting-started.md` (a module row), `verification-pass.md` (V-10), the roadmap (F13's config-option bullet out), both gap-review twins (gap 6), `state.md`, CHANGELOG and the stamps.

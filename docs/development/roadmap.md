@@ -115,7 +115,7 @@ What remains is the trial. Defects found in it go to the [repair batches](#repai
 | Version | Arc | Gate |
 |---|---|---|
 | 0.62.x | [**F13 — ACP server mode**](#062x--f13-acp-server-mode): what is left, if it is wanted | none |
-| 0.63.x | [**F8 — the AGNOS window**](#063x--f8-the-agnos-window) | a stable setu contract |
+| 0.63.x | [**F8 — the AGNOS window**](#063x--f8-the-agnos-window): what is left | setu, agnos, iron |
 | 0.64.x | [**F9 — untrusted reads through the subagent context**](#064x--f9-untrusted-reads-through-the-subagent-context) | ruling: gap-review question 2 |
 | 0.65.x | [**F11 — git write operations through sit**](#065x--f11-git-write-operations-through-sit) | ruling: question 3 |
 | 0.66.x | [**F10 — image input**](#066x--f10-image-input) | hoosh's content parts |
@@ -135,24 +135,11 @@ What is left. **Gate:** none.
 
 ### 0.63.x — F8: the AGNOS window
 
-The GUI's half of "AGNOS canonical", and the last part of thoth that runs only on Linux. Scope: the window seam behind a backend contract
-(the wait, the buffer, keys, pointer, configure, close), and an AGNOS backend over **setu** — aethersafha's client protocol, consumed as
-`setu/dist/setu.cyr`, never re-implemented. The pattern exists: puka's `src/platform/setu/window_setu.cyr` fills the same `win_*` contract
-thoth's seam mirrors. Off Linux `thoth gui` refuses before any call (`gwl_win_backend_select`, the seam's one switch); an AGNOS backend slots
-in there, with `gwl_win_wait` as its wait.
+`thoth gui` runs on AGNOS's desktop over setu ([ADR-0030](../adr/0030-the-window-has-two-backends.md)). What is left. **Gate:** each waits on its owner.
 
-**Gate — re-read from the source against setu 0.9.1, aethersafha 0.18.2 and agnos 1.58.0, half met:**
-
-- **The contract is not declared stable.** There is no protocol version on the wire (`SETU_HELLO` is defined but aethersafha's handshake
-  refuses anything before `CREATE_SURFACE`), and aethersafha names wire work still to come: modifier state on key events, damage rectangles on
-  present, a per-surface opt-in for pointer motion.
-- **The channel can be waited on** from agnos 1.57.18: `epoll_wait` watches sockets and channels, and `fd_wait_ready` works there from cyrius 6.7.22, which the pin has.
-
-What the backend must honour — aethersafha's written client contract
-([`001-setu-client-contract.md`](https://github.com/MacCracken/aethersafha/blob/main/docs/architecture/001-setu-client-contract.md)):
-`/bin/thoth gui` is a launcher row when `/bin/thoth` exists and `--spawn NAME` starts a registered app at boot, with `HOME` and `PWD` inherited;
-bare F2/F3 are the client's but Ctrl chords stay the compositor's, so thoth's pane toggles need non-chord routes on AGNOS; the largest surface a
-client may attach is 960×540 (a buffer slot is 2 MB without a GPU carve-out), so thoth's 960×600 default does not fit.
+- **Damage and modifiers**, once setu carries them. An idle window copies its whole frame eight times a second for the owl's eye, and thoth works out Shift and Ctrl from their own presses.
+- **A maximized window without graphics memory** is drawn smaller than its frame: a shared buffer holds 2 MiB there. It needs a larger `shm_create` on agnos, or a scale in setu.
+- **On iron.** Everything so far ran under QEMU, where the desktop draws about six frames a second.
 
 ### 0.64.x — F9: untrusted reads through the subagent context
 
@@ -221,6 +208,7 @@ re-vendor patch with a line-anchored needle in `tests/cases/vendor.cyr`.
 | **hoosh** | multimodal content parts: `_build_anthropic_body_x` reads `content` as a string (`src/lib/provider.cyr:738`) and a plain `{role,content}` passes through verbatim, so an OpenAI-shaped `image_url` part is never translated to Anthropic `image` / Gemini `inline_data`; the per-model `vision` bit is there (the compiled table, and each live catalog entry's `capabilities.vision`) — the prerequisite for candidate F10 | hoosh **2.13.0** | none yet — thoth sends text only |
 | **hoosh** | an OpenAI **Responses API** path. Measured on the real API on 2026-12-20: gpt-6-astra, 6.1-sol, 6.2-sol, 6.2-astra and 6.3-astra take no tools on Chat Completions at all, and the rest from gpt-5.4 up take them only with reasoning off, which hoosh 2.12.5 asks for by itself. So thoth's loop cannot drive the first five, and runs the rest without reasoning | hoosh **2.13.0** | none: pick another model for agentic turns, or `[hoosh].tools = false` for a plain one |
 | **hoosh** | `reasoning_effort` on **Gemini and Ollama**: mapped to Anthropic thinking and forwarded to OpenAI-compatible reasoning models, but not to Gemini's `thinkingConfig` or Ollama's `think` | hoosh **2.13.0** | done — thoth sends `reasoning_effort`; the row lights up when hoosh maps it |
+| **hoosh** | `reasoning_content` from an **OpenAI-shaped provider** is dropped: its stream relay reads `delta.content` alone there (`src/lib/handlers.cyr`), so a DeepSeek or a local reasoning model shows no thinking. Claude's thinking is relayed | hoosh **2.13.0** | done: the fold draws it when it arrives |
 | **hoosh** | on AGNOS it serves one request at a time (no threads, below), and it learns that a client has left a silent stream only when it writes its next keep-alive, up to 15 s later. So the turn after an Esc on a silent reply waits for that. Everywhere, those seconds are a worker and the provider's time spent for nobody. Looking at the client's socket in the idle turn would end both | hoosh **2.13.0** | done: Esc returns to the composer at once, and the next turn waits in its turn |
 | **sit** | `_status_blob_differs` inflates every tracked blob, 84% of a probe in zlib; `.git/index` stat data would spare it. `sit_repo_close` returns nothing to the heap | sit **1.13.5** | done: the walk runs in a child, and sankoch 2.10.2 took it from 9.4 s to 1.9 s over 4,454 files |
 | **puka** | no size on its child's terminal (its wrapper shipped in cyrius 6.7.22, and puka plans it for 0.8.6), and a line discipline a child cannot step out of, so Esc, the arrows and the Ctrl keys never reach a program. thoth takes a size to mean keys, so the two must land together: a sized, cooked puka would give a TUI with none of them | puka **0.7.3** | done: an unsized end keeps the line REPL, and `--tui` runs a real puka window |
@@ -247,7 +235,7 @@ epoll/futex set no longer appears; `scripts/build.sh`'s `ARCH_GAP` pattern keeps
 > owner above) or an honest degradation gated on a primitive thoth does not have. Every entry names
 > where it is scheduled. Recorded here so it is not lost in code comments.
 
-**Scheduled above:** the pointer path being Linux-Wayland only (F8). **Proofs:** the runs behind this table, and how to repeat them, are in [`../guides/verification-pass.md`](../guides/verification-pass.md).
+**Proofs:** the runs behind this table, and how to repeat them, are in [`../guides/verification-pass.md`](../guides/verification-pass.md).
 
 **Degradations, by design or by the floor:**
 
@@ -283,7 +271,7 @@ epoll/futex set no longer appears; `scripts/build.sh`'s `ARCH_GAP` pattern keeps
   are not persisted. Omit-until-present; a bigger store is a patch if a reply ever needs it.
 - **The question modal is keyboard-driven** (clicks under it are dropped); no drag / right button /
   double-click semantics; a click that arrives while the drawn frame is stale (a key or a resize in
-  the same batch) is dropped rather than resolved against old geometry. Cuts of F8 if they earn one.
+  the same batch) is dropped rather than resolved against old geometry. A slot of their own if they earn one.
 - **A pre-0.48.0 thoth reading a 0.48.0 store loads each `RSN` frame as a "user" record** — shown as
   the operator's words, re-sent to the model, a `SESS_HIST_MAX` slot each, cemented by that binary's
   first save. Downgrade only; a magic bump would be worse (an old thoth loads nothing from a

@@ -1,0 +1,364 @@
+# src/gui/gsetu.cyr — the window's second backend: setu, the AGNOS display protocol (0.63.0, F8, ADR-0030).
+#
+# On AGNOS the compositor is aethersafha and its clients speak setu, consumed here as `src/vendor/setu.cyr` and never
+# re-implemented. gwindow.cyr's `gwl_win_*` calls come here when the backend is GWL_BACKEND_SETU: always on AGNOS, and on Linux
+# when $SETU_SOCKET names a compositor. The keys, the pointer and the held key's repeats go into gwindow's own rings and
+# clock, so gpresent.cyr drives one contract and does not know which compositor it has.
+#
+# What differs from Wayland, from aethersafha's docs/architecture/001-setu-client-contract.md and read in its source:
+#   - A present is the whole surface, copied into one shared buffer the compositor re-reads: there is no frame callback and no
+#     release, so a frame may be drawn at any time, and damage is not sent.
+#   - A key is a USB HID usage with a press or a release and no modifier state, so the modifiers are kept here from their edges.
+#     Every Ctrl chord is the compositor's: the F keys do in this window what the chords do elsewhere (ginput.cyr).
+#   - A channel on AGNOS holds 64 records and drops the OLDEST when it is full, so a release can be lost.
+#   - The largest buffer depends on the machine: 32 MiB with graphics memory, 2 MiB without (QEMU).
+#   - A client that ends keeps its window, showing its last frame, until the operator closes it.
+
+var GSU_OPEN_W = 960;            # 960 x 540 is 2,073,600 bytes: the usual 960 x 600 does not fit in 2 MiB
+var GSU_OPEN_H = 540;
+var GSU_BUF_MAX = 33554432;      # an ATTACH past 32 MiB is refused and the client is dropped
+var GSU_BUF_SURE = 2097152;      # what every machine gives one buffer
+var GSU_RING = 64;               # the records an AGNOS channel holds
+var GSU_DRAIN_MAX = 512;         # records one look takes, so a flood never holds the loop
+var GSU_RETRY_MS = 100;          # a present that failed is made again after this long
+var GSU_LEAVE_MS = 1000;         # how long the last frame's buffer outlives the loop
+var GSU_NOTCH_PX = 15;           # one wheel notch, in the pixels a Wayland compositor sends for one
+
+var gsu_c = 0;                   # *SetuClient
+var gsu_msg = 0;                 # one SetuMsg, refilled per record
+var gsu_buf = 0;                 # the pixels: grow-only
+var gsu_cap = 0;                 # bytes at gsu_buf
+var gsu_gone = 0;                # 1 once the compositor closed the window or went away
+var gsu_cfg_w = 0;               # the size last asked for
+var gsu_cfg_h = 0;
+var gsu_cfg_new = 0;             # 1 until it is adopted
+var gsu_owed = 0;                # 1 while the frame in gsu_buf has not reached the compositor
+var gsu_tried = 0;               # the clock of the last present
+var gsu_err = 0;                 # why the open failed (GsuErr), with setu's code beside it
+var gsu_rc = 0;
+var gsu_down[32];                # 256 bytes: 1 for each HID usage that is down
+
+enum GsuErr {
+    GSU_ERR_NONE = 0;
+    GSU_ERR_NOCHAN = 1;          # AGNOS: not started by the compositor
+    GSU_ERR_CONNECT = 2;
+    GSU_ERR_MEMORY = 3;
+    GSU_ERR_PRESENT = 4;
+}
+
+# gsu_evdev: a HID keyboard usage (page 0x07) as the evdev code the rest of the window speaks; 0 for one with no code here. PURE.
+fn gsu_evdev(u): i64 {
+    if ((u >= 0x04) && (u <= 0x1D)) {                                # a..z, in evdev's row order
+        return load8("\x1e\x30\x2e\x20\x12\x21\x22\x23\x17\x24\x25\x26\x32\x31\x18\x19\x10\x13\x1f\x14\x16\x2f\x11\x2d\x15\x2c" + (u - 0x04));
+    }
+    if ((u >= 0x1E) && (u <= 0x27)) { return u - 0x1E + 2; }         # 1..9, 0
+    if (u == 0x28) { return 28; }                                    # Enter
+    if (u == 0x29) { return 1; }                                     # Esc
+    if (u == 0x2A) { return 14; }                                    # Backspace
+    if (u == 0x2B) { return 15; }                                    # Tab
+    if (u == 0x2C) { return 57; }                                    # space
+    if (u == 0x2D) { return 12; }                                    # -
+    if (u == 0x2E) { return 13; }                                    # =
+    if (u == 0x2F) { return 26; }                                    # [
+    if (u == 0x30) { return 27; }                                    # ]
+    if ((u == 0x31) || (u == 0x32)) { return 43; }                   # backslash, and the ISO key in its place
+    if (u == 0x33) { return 39; }                                    # ;
+    if (u == 0x34) { return 40; }                                    # '
+    if (u == 0x35) { return 41; }                                    # `
+    if (u == 0x36) { return 51; }                                    # ,
+    if (u == 0x37) { return 52; }                                    # .
+    if (u == 0x38) { return 53; }                                    # /
+    if (u == 0x39) { return 58; }                                    # Caps Lock
+    if ((u >= 0x3A) && (u <= 0x43)) { return u - 0x3A + 59; }        # F1..F10
+    if ((u == 0x44) || (u == 0x45)) { return u - 0x44 + 87; }        # F11, F12
+    if (u == 0x49) { return 110; }                                   # Insert
+    if (u == 0x4A) { return 102; }                                   # Home
+    if (u == 0x4B) { return 104; }                                   # PageUp
+    if (u == 0x4C) { return 111; }                                   # Delete
+    if (u == 0x4D) { return 107; }                                   # End
+    if (u == 0x4E) { return 109; }                                   # PageDown
+    if (u == 0x4F) { return 106; }                                   # Right
+    if (u == 0x50) { return 105; }                                   # Left
+    if (u == 0x51) { return 108; }                                   # Down
+    if (u == 0x52) { return 103; }                                   # Up
+    if (u == 0x58) { return 96; }                                    # keypad Enter
+    if (u == 0xE0) { return 29; }                                    # Ctrl, left and right
+    if (u == 0xE4) { return 97; }
+    if (u == 0xE1) { return 42; }                                    # Shift
+    if (u == 0xE5) { return 54; }
+    if (u == 0xE2) { return 56; }                                    # Alt
+    if (u == 0xE6) { return 100; }
+    if (u == 0xE3) { return 125; }                                   # Super
+    if (u == 0xE7) { return 126; }
+    return 0;
+}
+
+fn gsu__is_down(u): i64 { return load8(&gsu_down + u); }
+# gsu__mods_now: gwindow's modifier mask (Shift 1, Alt 2, Ctrl 4, Super 8) from the modifiers that are down.
+fn gsu__mods_now(): i64 {
+    var m = 0;
+    if ((gsu__is_down(0xE1) + gsu__is_down(0xE5)) > 0) { m = m | 1; }
+    if ((gsu__is_down(0xE2) + gsu__is_down(0xE6)) > 0) { m = m | 2; }
+    if ((gsu__is_down(0xE0) + gsu__is_down(0xE4)) > 0) { m = m | 4; }
+    if ((gsu__is_down(0xE3) + gsu__is_down(0xE7)) > 0) { m = m | 8; }
+    return m;
+}
+# gsu_keys_up: nothing is held any more, as far as this window knows. The focus moved, so the releases went to another window; or
+# the channel overflowed, so they may be among the records it dropped.
+fn gsu_keys_up(): i64 {
+    memset(&gsu_down, 0, 256);
+    gwl_wl_mods = 0;
+    gwl_wl_rep_code = 0;
+    return 0;
+}
+# gsu_key: one key edge at clock `now`. A press of a key that is already down is a REPEAT, never a fresh press: Enter and Esc act
+# on a fresh press alone (gpresent's _gkey_once), and a held Enter must not answer the question it opened. That costs a press after
+# a lost release, once.
+fn gsu_key(usage, state, now): i64 {
+    if ((usage < 4) || (usage > 0xE7)) { return 0; }
+    var code = gsu_evdev(usage);
+    var was = gsu__is_down(usage);
+    if (state != 1) {
+        store8(&gsu_down + usage, 0);
+        gwl_wl_mods = gsu__mods_now();
+        if (code != 0) { gwl_wl__key_event(code, 0, now); }
+        return 0;
+    }
+    store8(&gsu_down + usage, 1);
+    # The compositor sends no other key while Ctrl is down, so a key that arrives says Ctrl is up. Its release was lost, and a Ctrl
+    # held for ever would swallow every letter typed.
+    if (gwl_wl__is_modifier(code) == 0) { store8(&gsu_down + 0xE0, 0); store8(&gsu_down + 0xE4, 0); }
+    gwl_wl_mods = gsu__mods_now();
+    if (code == 0) { return 0; }
+    if (was == 0) { gwl_wl__key_event(code, 1, now); return 0; }
+    if (gwl_wl__is_modifier(code) == 1) { return 0; }
+    gwl_wl__push_key(code, 2, gwl_wl_mods);
+    gwl_wl_rep_code = code;
+    gwl_wl_rep_next = now + gwl_wl_rep_delay;
+    return 0;
+}
+
+# gsu_ended: 1 once the compositor closed the window or went away.
+fn gsu_ended(): i64 { return gsu_gone; }
+
+# gsu_px: a coordinate off the wire, held inside what a window can be.
+fn gsu_px(v): i64 {
+    if (v < 0) { return 0; }
+    if (v > GWL_DIM_MAX) { return GWL_DIM_MAX; }
+    return v;
+}
+# gsu_take: fold one record for surface `sid` at clock `now`. A record for another surface, a kind only a compositor reads, and a
+# size no window has are ignored. Every number here is the compositor's and is bounded before it is used.
+fn gsu_take(m, sid, now): i64 {
+    var kind = setu_msg_kind(m);
+    if (kind == SETU_CLOSE) { gsu_gone = 1; return 0; }
+    if (setu_msg_arg(m, 0) != sid) { return 0; }
+    var a = setu_msg_arg(m, 1);
+    var b = setu_msg_arg(m, 2);
+    if (kind == SETU_INPUT_KEY) { return gsu_key(a, b, now); }
+    if (kind == SETU_INPUT_FOCUS) { return gsu_keys_up(); }
+    if (kind == SETU_CONFIGURE) {
+        if ((a < 1) || (a > GWL_DIM_MAX) || (b < 1) || (b > GWL_DIM_MAX)) { return 0; }
+        gsu_cfg_w = a;
+        gsu_cfg_h = b;
+        gsu_cfg_new = 1;
+        return 0;
+    }
+    if (kind == SETU_INPUT_PTR_MOVE) { gwl_wl_ptr_x = gsu_px(a); gwl_wl_ptr_y = gsu_px(b); return 0; }
+    if (kind == SETU_INPUT_PTR_BTN) {                                # 1 left, 2 right, 3 middle: evdev's 272, 273, 274
+        if ((b == 1) && (a >= 1) && (a <= 3)) { gwl_wl__push_ptr(GWL_PTR_BUTTON, gwl_wl_ptr_x, gwl_wl_ptr_y, 271 + a); }
+        return 0;
+    }
+    if (kind == SETU_INPUT_PTR_SCROLL) {                             # up is positive here, and negative on Wayland
+        if (a > 40) { a = 40; }
+        if (a < (0 - 40)) { a = 0 - 40; }
+        if (a != 0) { gwl_wl__push_ptr(GWL_PTR_AXIS, gwl_wl_ptr_x, gwl_wl_ptr_y, 0 - a * GSU_NOTCH_PX); }
+        return 0;
+    }
+    return 0;
+}
+
+# gsu_fit: the largest w x h of this shape whose pixels fit in `bytes`, into out16. PURE.
+fn gsu_fit(w, h, bytes, out16): i64 {
+    store64(out16, w);
+    store64(out16 + 8, h);
+    if ((w * h * 4) <= bytes) { return 0; }
+    var lo = 0;
+    var hi = 65536;
+    while ((hi - lo) > 1) {
+        var k = (lo + hi) / 2;
+        if ((((w * k) / 65536) * ((h * k) / 65536) * 4) <= bytes) { lo = k; }
+        else { hi = k; }
+    }
+    var fw = (w * lo) / 65536;
+    var fh = (h * lo) / 65536;
+    if (fw < 1) { fw = 1; }
+    if (fh < 1) { fh = 1; }
+    store64(out16, fw);
+    store64(out16 + 8, fh);
+    return 1;
+}
+# gsu__room: 1 when a shared buffer of `bytes` can be had now. The kernel says so only by making one.
+fn gsu__room(bytes): i64 {
+    var id = setu_buf_create(bytes);
+    if (id <= 0) { return 0; }
+    setu_buf_close(id);
+    return 1;
+}
+# gsu__pixels: gsu_buf holds w x h; 0 when there is no memory for it, and the old one stands. It grows by half at least: the heap
+# frees nothing, and a dragged edge asks for a new size many times a second.
+fn gsu__pixels(w, h): i64 {
+    var need = w * h * 4;
+    if (need <= gsu_cap) { return 1; }
+    var cap = gsu_cap + gsu_cap / 2;
+    if (cap < need) { cap = need; }
+    var p = alloc(cap);
+    if (p == 0) { return 0; }
+    gsu_buf = p;
+    gsu_cap = cap;
+    return 1;
+}
+
+# gsu_present: hand the frame in gsu_buf over. One that does not go is owed, and gsu_wait makes it again: the card that asks for an
+# authorization is presented once, and must not be the frame that was lost.
+fn gsu_present(): i64 {
+    if ((gsu_gone == 1) || (gsu_c == 0)) { return 0; }
+    gsu_tried = clock_now_ms();
+    gsu_rc = setu_client_present(gsu_c, gsu_buf, gwl_win_w, gwl_win_h);
+    gsu_owed = 0;
+    if (gsu_rc != 0) { gsu_owed = 1; }
+    return gsu_rc;
+}
+
+fn gsu__open_failed(why, rc): i64 {
+    gsu_err = why;
+    gsu_rc = rc;
+    if (gsu_c != 0) { setu_client_close(gsu_c); gsu_c = 0; }
+    return 0;
+}
+# gsu_open: connect, and present a first frame of the background, so that a compositor that will not show this window is known here.
+fn gsu_open(): i64 {
+    gsu_gone = 0;
+    gsu_cfg_new = 0;
+    gsu_err = GSU_ERR_NONE;
+    gsu_keys_up();
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (getenv("AGNOS_CHAN") == 0) { return gsu__open_failed(GSU_ERR_NOCHAN, 0); }
+    #endif
+    gsu_c = setu_client_connect(0);
+    if (gsu_c == 0) { return gsu__open_failed(GSU_ERR_CONNECT, setu_connect_error()); }
+    setu_client_request_keys(gsu_c);
+    if (gsu_msg == 0) { gsu_msg = setu_msg_new(); }
+    if (gsu__pixels(GSU_OPEN_W, GSU_OPEN_H) == 0) { return gsu__open_failed(GSU_ERR_MEMORY, 0); }
+    gwl_win_w = GSU_OPEN_W;
+    gwl_win_h = GSU_OPEN_H;
+    gr_fb_clear(gsu_buf, gwl_win_w, gwl_win_h, _gframe_bg());
+    var rc = gsu_present();
+    if (rc != 0) { return gsu__open_failed(GSU_ERR_PRESENT, rc); }
+    return 1;
+}
+# gsu_open_say: why gsu_open failed, on stderr.
+fn gsu_open_say(): i64 {
+    if (gsu_err == GSU_ERR_NOCHAN) {
+        emit_err("thoth gui: the window opens on the aethersafha desktop, which starts it.\n");
+        emit_err("  on the desktop: Ctrl+F2, then thoth. From this shell: aethersafha --spawn thoth\n");
+        return 0;
+    }
+    if (gsu_err == GSU_ERR_CONNECT) { emit_err("thoth gui: no setu compositor answered"); }
+    elif (gsu_err == GSU_ERR_MEMORY) { emit_err("thoth gui: no memory for the window's pixels"); }
+    elif (gsu_rc == (0 - 45)) { emit_err("thoth gui: no shared buffer for the window's pixels"); }
+    else { emit_err("thoth gui: the setu compositor did not take the window"); }
+    var d[24];
+    emit_err(" (setu ");
+    emit_err_n(&d, fmt_int_buf(gsu_rc, &d));
+    emit_err(")\n");
+    #ifdef CYRIUS_TARGET_LINUX
+    if (gsu_err == GSU_ERR_CONNECT) { emit_err("  SETU_SOCKET names its socket; unset it for the Wayland window.\n"); }
+    #endif
+    return 0;
+}
+
+# gsu__drain: every record that is waiting, folded. Returns how many.
+fn gsu__drain(): i64 {
+    var n = 0;
+    while ((gsu_gone == 0) && (n < GSU_DRAIN_MAX)) {
+        var r = setu_client_poll_input(gsu_c, gsu_msg);
+        if (r == 0) { break; }
+        if (r < 0) { gsu_gone = 1; }
+        else { gsu_take(gsu_msg, setu_client_sid(gsu_c), clock_now_ms()); n = n + 1; }
+    }
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (n >= GSU_RING) { gsu_keys_up(); }                            # the channel was full: a release may be gone
+    #endif
+    return n;
+}
+fn gsu__mask(): i64 {
+    if (gsu_gone == 1) { return GWL_WIN_EV_CLOSE; }
+    var m = GWL_WIN_EV_FRAME;
+    if (gwl_wl_key_pending() == 1) { m = m | GWL_WIN_EV_KEY; }
+    if (gwl_wl_ptr_pending() == 1) { m = m | GWL_WIN_EV_POINTER; }
+    if (gsu_cfg_new == 1) { m = m | GWL_WIN_EV_RESIZE; }
+    return m;
+}
+fn gsu_poll_events(): i64 { gsu__drain(); return gsu__mask(); }
+
+# gsu_wait: gwl_win_wait's contract over the client's fd, after the frame that is owed.
+fn gsu_wait(ms): i64 {
+    if (gsu_gone == 1) { return 1; }
+    if (gsu_owed == 1) {
+        if ((clock_now_ms() - gsu_tried) >= GSU_RETRY_MS) { gsu_present(); }
+        if ((gsu_owed == 1) && (ms > GSU_RETRY_MS)) { ms = GSU_RETRY_MS; }
+    }
+    var r = fd_wait_ready(setu_client_fd(gsu_c), 0, ms);
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (r == (0 - 4)) { return 0; }                                  # a signal: nobody can press Ctrl+C at this process
+    if (r < 0) { return gsu__wait_look(ms); }
+    #endif
+    return r;
+}
+# gsu__wait_look: the wait where the kernel has none for a channel (before agnos 1.57.18) or none left: look, and sleep a little.
+fn gsu__wait_look(ms): i64 {
+    var end = clock_now_ms() + ms;
+    while (gsu__drain() == 0) {
+        if (gsu_gone == 1) { return 1; }
+        var left = end - clock_now_ms();
+        if (left <= 0) { return 0; }
+        if (left > 10) { left = 10; }
+        sleep_ms(left);
+    }
+    return 1;
+}
+
+# gsu_resize_apply: adopt the size asked for, or the largest of its shape that this machine gives a buffer. The compositor shows a
+# smaller frame in the window's corner. -1 when the old size stands.
+fn gsu_resize_apply(): i64 {
+    gsu_cfg_new = 0;
+    var sz[16];
+    gsu_fit(gsu_cfg_w, gsu_cfg_h, GSU_BUF_MAX, &sz);
+    var bytes = load64(&sz) * load64(&sz + 8) * 4;
+    if ((bytes > GSU_BUF_SURE) && (gsu__room(bytes) == 0)) { gsu_fit(gsu_cfg_w, gsu_cfg_h, GSU_BUF_SURE, &sz); }
+    if (gsu__pixels(load64(&sz), load64(&sz + 8)) == 0) { return 0 - 1; }
+    gwl_win_w = load64(&sz);
+    gwl_win_h = load64(&sz + 8);
+    gsu_owed = 0;                                                    # the pixels are the old size's: the caller draws them again
+    return 0;
+}
+
+# gsu_close: leave. The compositor reads a frame at its own next one, and nothing says when it has: aethersafha took 170 ms a frame
+# at 2048 x 2048 with no GPU. So the buffer and the channel stay for GSU_LEAVE_MS, or until the window is closed. The operator sees
+# the last frame at once and waits for nothing.
+fn gsu_close(): i64 {
+    if (gsu_c == 0) { return 0; }
+    var end = clock_now_ms() + GSU_LEAVE_MS;
+    while (gsu_gone == 0) {
+        var left = end - clock_now_ms();
+        if (left <= 0) { break; }
+        if (left > GSU_RETRY_MS) { left = GSU_RETRY_MS; }
+        var r = gsu_wait(left);
+        if (r < 0) { break; }
+        if (r > 0) { gsu__drain(); }
+    }
+    setu_client_close(gsu_c);
+    gsu_c = 0;
+    return 0;
+}

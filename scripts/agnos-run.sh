@@ -47,6 +47,10 @@
 #                                       # and a #97 terminal channel: scripts/live/agnos-tui.py, about 4 minutes. A plain kernel in a private copy.
 #                                       # The frames land as PNGs in /var/tmp/thoth-agnos-tui. Combines with --no-build.
 #
+#   ./scripts/agnos-run.sh --gui        # the window, on the real aethersafha desktop, from QEMU's keyboard and mouse:
+#                                       # scripts/live/agnos-gui.py, two machines at once, about 2.5 minutes. The PNGs land in
+#                                       # /var/tmp/thoth-agnos-gui. A plain kernel in a private copy. Combines with --no-build.
+#
 # Env:
 #   AGNOS_REPO   path to the agnos checkout   (default: ../agnos relative to this repo)
 #   QEMU_TIMEOUT seconds to dwell for the prompt, passed through (harness default: 120)
@@ -91,6 +95,7 @@ PRIVATE=0
 TURN=0
 HOSTILE=0
 TUI=0
+GUI=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-build) DO_BUILD=0 ;;
@@ -98,11 +103,12 @@ while [ $# -gt 0 ]; do
         --turn)     TURN=1; PRIVATE=1 ;;
         --hostile)  HOSTILE=1; PRIVATE=1 ;;
         --tui)      TUI=1; PRIVATE=1 ;;
+        --gui)      GUI=1; PRIVATE=1 ;;
         --classify)
             [ -f "${2:-}" ] || { echo "usage: $0 --classify SERIAL_LOG" >&2; exit 2; }
             if why="$(boot_reached_kernel "$2")"; then echo "kernel-ran"; else echo "pre-kernel: $why"; fi
             exit 0 ;;
-        *) echo "usage: $0 [--no-build] [--private] [--turn | --hostile | --tui] | --classify LOG" >&2; exit 2 ;;
+        *) echo "usage: $0 [--no-build] [--private] [--turn | --hostile | --tui | --gui] | --classify LOG" >&2; exit 2 ;;
     esac
     shift
 done
@@ -150,7 +156,7 @@ if [ "$PRIVATE" -eq 1 ]; then
     mkdir -p "$PRIV/build"
     rsync -a --exclude build --exclude .git "$AGNOS_REPO/" "$PRIV/" || { echo "SKIP: could not copy $AGNOS_REPO — nothing was executed." >&2; exit 2; }
     KBUILD="BASESTACK_SELFTEST=1"
-    [ $(( TURN + HOSTILE + TUI )) -gt 0 ] && KBUILD="BASESTACK_SELFTEST="      # these run on the kernel as it ships
+    [ $(( TURN + HOSTILE + TUI + GUI )) -gt 0 ] && KBUILD="BASESTACK_SELFTEST="      # these run on the kernel as it ships
     if ! ( cd "$PRIV" && env "$KBUILD" sh scripts/build.sh ) > "$PRIV/build/selftest-build.log" 2>&1; then
         tail -5 "$PRIV/build/selftest-build.log" >&2
         echo "SKIP: the kernel did not build — nothing was executed." >&2
@@ -176,14 +182,26 @@ spine_bin() {
     echo "$dst/build/agnos"
 }
 
-# Rung 3: the steps in its report are the verdict.
-if [ "$TUI" -eq 1 ]; then
+# Rung 3 and the window: the steps in the report are the verdict. One image serves both.
+if [ $(( TUI + GUI )) -gt 0 ]; then
     [ -n "${HOOSH_BIN:-}" ]  || { HOOSH_BIN="$(spine_bin hoosh)"   || exit 2; }
     [ -n "${DAIMON_BIN:-}" ] || { DAIMON_BIN="$(spine_bin daimon)" || exit 2; }
     [ -n "${AGNSH_BIN:-}" ]  || { AGNSH_BIN="$(spine_bin agnoshi src/agnsh.cyr)" || exit 2; }
     [ -n "${PUKA_BIN:-}" ]   || { PUKA_BIN="$(spine_bin puka)" || exit 2; }
     [ -n "${AETHERSAFHA_BIN:-}" ] || { AETHERSAFHA_BIN="$(spine_bin aethersafha)" || exit 2; }
     export PUKA_BIN AETHERSAFHA_BIN
+    if [ "$GUI" -eq 1 ]; then
+        echo "==> the window on AGNOS, on the aethersafha desktop (the report lands in ${THOTH_GUI_WORK:-/var/tmp/thoth-agnos-gui}/report.txt)"
+        python3 -I "$ROOT/scripts/live/agnos-gui.py" "$AGNOS_REPO" "$KERNEL" "$ELF" "$HOOSH_BIN" "$DAIMON_BIN" "$AGNSH_BIN"
+        rc=$?
+        echo ""
+        case "$rc" in
+            0) echo "agnos-run: PASS — the window ran on AGNOS, on the aethersafha desktop." ;;
+            2) echo "SKIP: no boot reached the kernel — nothing was executed." >&2 ;;
+            *) echo "agnos-run: FAIL — see the report."; KEEP_PRIV=1 ;;
+        esac
+        exit "$rc"
+    fi
     echo "==> the TUI on AGNOS, from the keyboard (the report lands in ${THOTH_TUI_WORK:-/var/tmp/thoth-agnos-tui}/report.txt)"
     python3 -I "$ROOT/scripts/live/agnos-tui.py" "$AGNOS_REPO" "$KERNEL" "$ELF" "$HOOSH_BIN" "$DAIMON_BIN" "$AGNSH_BIN"
     rc=$?

@@ -863,7 +863,11 @@ fn test_gui_key_repeat() {
 fn test_gui_backend() {
     test_group("the window backend is per target, and the wait is the backend's (gwindow.cyr, 0.52.3)");
     #ifdef CYRIUS_TARGET_LINUX
-    assert_eq(gwl_win_backend_select(), GWL_BACKEND_WAYLAND, "a Linux build has the Wayland backend");
+    assert_eq(gwl_win_backend_linux(0), GWL_BACKEND_WAYLAND, "Linux has the Wayland backend");
+    assert_eq(gwl_win_backend_linux(""), GWL_BACKEND_WAYLAND, "...with an empty SETU_SOCKET too");
+    assert_eq(gwl_win_backend_linux("/run/setu"), GWL_BACKEND_SETU, "...and setu when it names a socket");
+    assert_eq(gwl_win_backend_select(), gwl_win_backend_linux(getenv("SETU_SOCKET")), "...which is where it is read from");
+    assert((gwl_win_keeps_ctrl(1) == 0) && (gwl_win_outlives(1) == 0), "a Wayland compositor passes the Ctrl chords on, and takes the window down with its program");
     var fds[8];
     assert_eq(sys_pipe(&fds), 0, "a pipe to wait on");
     var rfd = load32(&fds);
@@ -884,7 +888,7 @@ fn test_gui_backend() {
     gwl_wl_fd = sv;
     #endif
     #ifndef CYRIUS_TARGET_LINUX
-    assert_eq(gwl_win_backend_select(), GWL_BACKEND_NONE, "a build off Linux has no window backend: thoth gui refuses before any call");
+    assert_eq(gwl_win_backend_select(), GWL_BACKEND_NONE, "macOS and Windows have no window backend: thoth gui refuses before any call");
     assert(strlen(gwl_win_backend_none_reason()) > 20, "...and says why");
     #endif
     return 0;

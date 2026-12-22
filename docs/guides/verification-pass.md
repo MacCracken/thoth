@@ -309,6 +309,30 @@ ssh ecb 'cd thoth-verify && python3 -I scripts/live/preview-drive.py --line buil
 The `changed` scenario uses ptydrive's `write` step, which puts a file in place between two keys. The window by hand, with `scripts/gui-live.sh` and `[edit] enabled = true` in the launched
 home: an `edit` round draws its hunk in the question's card; a `create_file` of 120 lines pages with `key pgdn`, and the footer says so. On AGNOS, `--tui` types an answer on its own row and erases it.
 
+## V-15 — The window over setu
+
+Whether the window works on AGNOS's desktop, and whether it stands up to a compositor that does not behave. Two drives, one window.
+
+On Linux a script plays the compositor. It sends what a real one seldom does: a lost release, a size no buffer can hold, records for another surface, a socket that closes in the middle of a turn. Nine checks run at once, in about 20 seconds:
+
+```bash
+python3 -I scripts/live/setu-drive.py
+```
+
+An aarch64 build runs under qemu through a one-line wrapper that calls `qemu-aarch64 BINARY "$@"`; name the wrapper instead of the binary.
+
+The `idle` check compares the cost of a beat of the owl's eye with the cost of a whole redraw on the same machine, so it holds on a slow one too.
+
+On AGNOS it is the real one. `--gui` boots two machines side by side, each with the aethersafha desktop, and drives them from QEMU's keyboard and mouse, in about two and a half minutes:
+
+```bash
+./scripts/agnos-run.sh --gui
+```
+
+- **Text is found by its glyphs, one colour at a time** (`scripts/live/glyphs.py`). A string drawn in two colours is never found, such as the prompt with what follows it, or a name and its value in the status strip. Neither is a string with the pointer on it.
+- **aethersafha prints some lines once per run.** `sent SETU_CLOSE to its client` is one: later closes are seen on the screen only.
+- **The desktop draws about six frames a second there,** so wait for what a key does instead of reading the next screen.
+
 ## The ring-3 smoke
 
 This is not a table row, because every release runs it. `--private` builds the selftest kernel in a throwaway copy of the agnos tree, so the operator's own `build/agnos` is

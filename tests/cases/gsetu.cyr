@@ -1,0 +1,300 @@
+# tests/cases/gsetu.cyr — the window's setu backend (src/gui/gsetu.cyr, 0.63.0, ADR-0030): its keys, records and sizes, and on
+# Linux both ends of a real socket. scripts/live/setu-drive.py drives the window itself, scripts/live/agnos-gui.py on AGNOS.
+
+fn _tsu_clear() {
+    var r[32];
+    while (gwl_wl_pop_key(&r) == 1) { }
+    while (gwl_wl_pop_ptr(&r) == 1) { }
+    gsu_keys_up();
+    gsu_gone = 0;
+    gsu_cfg_new = 0;
+    gsu_owed = 0;
+    return 0;
+}
+# _tsu_key: the next key record as code * 100 + value * 10 + mods, or -1.
+fn _tsu_key() {
+    var r[24];
+    if (gwl_wl_pop_key(&r) == 0) { return 0 - 1; }
+    return load64(&r) * 100 + load64(&r + 8) * 10 + load64(&r + 16);
+}
+fn _tsu_take(kind, id, a, b) {
+    var m = setu_msg_new();
+    setu_msg_set_kind(m, kind);
+    setu_msg_set_arg(m, 0, id);
+    setu_msg_set_arg(m, 1, a);
+    setu_msg_set_arg(m, 2, b);
+    return gsu_take(m, 7, 1000);
+}
+
+fn test_gsu_evdev() {
+    test_group("a setu key is a HID usage, and the window speaks evdev (gsetu.cyr, 0.63.0)");
+    var plain = "abcdefghijklmnopqrstuvwxyz1234567890";
+    var bad = 0;
+    var i = 0;
+    while (i < 36) { if (ginput_ascii(gsu_evdev(4 + i), 0) != load8(plain + i)) { bad = bad + 1; } i = i + 1; }
+    assert_eq(bad, 0, "the letters and digits are the ones on the keys");
+    var punct = " -=[]\\\\;'`,./";                             # usages 0x2C..0x38, the ISO key beside the backslash
+    i = 0;
+    while (i < 13) { if (ginput_ascii(gsu_evdev(0x2C + i), 0) != load8(punct + i)) { bad = bad + 1; } i = i + 1; }
+    assert_eq(bad, 0, "...and the punctuation");
+    assert((gsu_evdev(0x28) == 28) && (gsu_evdev(0x58) == 96), "Enter, and the keypad's");
+    assert((gsu_evdev(0x29) == 1) && (gsu_evdev(0x2A) == 14) && (gsu_evdev(0x2B) == 15), "Esc, Backspace, Tab");
+    assert((gsu_evdev(0x3A) == 59) && (gsu_evdev(0x3B) == 60) && (gsu_evdev(0x3F) == 64) && (gsu_evdev(0x43) == 68) && (gsu_evdev(0x44) == 87) && (gsu_evdev(0x45) == 88), "F1 to F12");
+    assert((gsu_evdev(0x4F) == 106) && (gsu_evdev(0x50) == 105) && (gsu_evdev(0x51) == 108) && (gsu_evdev(0x52) == 103), "the arrows");
+    assert((gsu_evdev(0x4A) == 102) && (gsu_evdev(0x4B) == 104) && (gsu_evdev(0x4D) == 107) && (gsu_evdev(0x4E) == 109) && (gsu_evdev(0x4C) == 111), "Home, PageUp, End, PageDown, Delete");
+    i = 0xE0;
+    while (i <= 0xE7) { if (gwl_wl__is_modifier(gsu_evdev(i)) == 0) { bad = bad + 1; } i = i + 1; }
+    assert_eq(bad, 0, "the eight modifiers are modifiers");
+    assert((gsu_evdev(0) == 0) && (gsu_evdev(3) == 0) && (gsu_evdev(0x46) == 0) && (gsu_evdev(0xE8) == 0) && (gsu_evdev(0 - 1) == 0), "a usage with no key here is none");
+    return 0;
+}
+
+fn test_gsu_keys() {
+    test_group("modifiers, repeats and lost releases, from edges alone (gsetu.cyr, 0.63.0)");
+    var sd = gwl_wl_rep_delay;
+    var sr = gwl_wl_rep_rate;
+    gwl_wl_rep_delay = 600;
+    gwl_wl_rep_rate = 25;
+    _tsu_clear();
+    gsu_key(0xE1, 1, 0);
+    gsu_key(4, 1, 0);
+    gsu_key(4, 0, 10);
+    gsu_key(0xE1, 0, 20);
+    gsu_key(4, 1, 30);
+    gsu_key(4, 0, 40);
+    assert_eq(_tsu_key(), 4211, "Shift's own press");
+    assert_eq(_tsu_key(), 3011, "...a letter under it carries it");
+    assert_eq(_tsu_key(), 3010, "...and one after it does not");
+    gsu_key(0xE1, 1, 0); gsu_key(0xE5, 1, 0); gsu_key(0xE1, 0, 0);
+    assert_eq(gwl_wl_mods, 1, "one Shift of two let go leaves Shift held");
+    gsu_key(0xE5, 0, 0);
+    assert_eq(gwl_wl_mods, 0, "...and the second lets it go at once, so a letter still held repeats without it");
+    gsu_key(0xE2, 1, 0); gsu_key(0xE3, 1, 0); gsu_key(0xE4, 1, 0);
+    assert_eq(gwl_wl_mods, 14, "Alt, Super and the right Ctrl have their bits");
+    _tsu_clear();
+    # held
+    gsu_key(4, 1, 1000);
+    assert_eq(gwl_wl__repeat_tick(1599), 0, "a held key waits out the delay");
+    assert_eq(gwl_wl__repeat_tick(1600), 1, "...then repeats, on this window's clock: the desktop sends no repeats");
+    gsu_key(4, 0, 1610);
+    assert_eq(gwl_wl__repeat_tick(9000), 0, "...until its release");
+    _tsu_clear();
+    # Enter held over a card
+    gsu_key(0x28, 1, 0);
+    assert_eq(_tsu_key(), 2810, "Enter is a fresh press");
+    gsu_key(0x28, 1, 50);
+    assert_eq(_tsu_key(), 2820, "a second press with no release between is a repeat, which answers nothing");
+    assert_eq(gwl_wl__repeat_due_in(50), 600, "...and starts the delay again, so a desktop that did repeat is not doubled");
+    gsu_key(0x28, 0, 60);
+    gsu_key(0x28, 1, 70);
+    assert_eq(_tsu_key(), 2810, "released and pressed again, it is fresh");
+    _tsu_clear();
+    # a lost Ctrl release
+    gsu_key(0xE0, 1, 0);
+    assert_eq(gwl_wl_mods, 4, "Ctrl is held");
+    _tsu_key();
+    gsu_key(0xE1, 1, 5);
+    assert_eq(gwl_wl_mods, 5, "...and stays held through another modifier");
+    _tsu_key();
+    gsu_key(4, 1, 10);
+    assert_eq(_tsu_key(), 3011, "a letter that arrives says it was let go: the desktop keeps every key while it is held");
+    assert_eq(gwl_wl_mods, 1, "...and it is not held after");
+    _tsu_clear();
+    # a stray release, and usages out of range
+    gsu_key(4, 0, 0);
+    gsu_key(0, 1, 0); gsu_key(0 - 9, 1, 0); gsu_key(256, 1, 0); gsu_key(0x7FFFFFFFFFFFFFFF, 1, 0);
+    assert_eq(_tsu_key(), 0 - 1, "a release with no press, and a usage that is none, are nothing");
+    gsu_key(0x46, 1, 0);
+    assert_eq(_tsu_key(), 0 - 1, "a key with no code here is dropped");
+    # the focus
+    _tsu_clear();
+    gsu_key(0xE1, 1, 0);
+    gsu_key(4, 1, 0);
+    _tsu_take(SETU_INPUT_FOCUS, 7, 0, 0);
+    assert_eq(gwl_wl_mods, 0, "the focus moving lets every key go");
+    assert_eq(gwl_wl__repeat_tick(5000), 0, "...the held one too");
+    gwl_wl_rep_delay = sd;
+    gwl_wl_rep_rate = sr;
+    _tsu_clear();
+    return 0;
+}
+
+fn test_gsu_take() {
+    test_group("a record from the compositor is bounded before it is used (gsetu.cyr, 0.63.0)");
+    var r[32];
+    _tsu_clear();
+    assert((SETU_CREATE_SURFACE == 2) && (SETU_SURFACE_CREATED == 3) && (SETU_CONFIGURE == 4) && (SETU_ATTACH == 5) && (SETU_COMMIT == 6) && (SETU_CLOSE == 7), "the numbers on the wire are the ones a compositor out there has: the surface's");
+    assert((SETU_INPUT_KEY == 8) && (SETU_INPUT_PTR_MOVE == 9) && (SETU_INPUT_PTR_BTN == 10) && (SETU_INPUT_FOCUS == 11) && (SETU_INPUT_PTR_SCROLL == 12), "...and the input's");
+    _tsu_take(SETU_CONFIGURE, 7, 1280, 800);
+    assert((gsu_cfg_new == 1) && (gsu_cfg_w == 1280) && (gsu_cfg_h == 800), "a size asked for");
+    assert((gsu__mask() & GWL_WIN_EV_RESIZE) != 0, "...is an event");
+    gsu_cfg_new = 0;
+    _tsu_take(SETU_CONFIGURE, 7, 0, 800); _tsu_take(SETU_CONFIGURE, 7, 800, 0 - 1); _tsu_take(SETU_CONFIGURE, 7, GWL_DIM_MAX + 1, 10); _tsu_take(SETU_CONFIGURE, 8, 300, 300);
+    assert((gsu_cfg_new == 0) && (gsu_cfg_w == 1280), "a side no window has, and another surface's size, are ignored");
+    _tsu_take(SETU_INPUT_PTR_MOVE, 7, 40, 50);
+    _tsu_take(SETU_INPUT_PTR_BTN, 7, 1, 1);
+    _tsu_take(SETU_INPUT_PTR_BTN, 7, 1, 0);
+    assert_eq(gwl_wl_pop_ptr(&r), 1, "a press is a click");
+    assert((load64(&r) == GWL_PTR_BUTTON) && (load64(&r + 8) == 40) && (load64(&r + 16) == 50) && (load64(&r + 24) == GPTR_BTN_LEFT), "...of the left button, where the pointer is");
+    assert_eq(gwl_wl_pop_ptr(&r), 0, "...and its release is not another");
+    _tsu_take(SETU_INPUT_PTR_BTN, 7, 2, 1);
+    gwl_wl_pop_ptr(&r);
+    assert_eq(load64(&r + 24), 273, "the right button is not the left");
+    _tsu_take(SETU_INPUT_PTR_BTN, 7, 0, 1); _tsu_take(SETU_INPUT_PTR_BTN, 7, 4, 1);
+    assert_eq(gwl_wl_ptr_pending(), 0, "a button there is no name for is nothing");
+    _tsu_take(SETU_INPUT_PTR_SCROLL, 7, 1, 0);
+    gwl_wl_pop_ptr(&r);
+    assert((load64(&r) == GWL_PTR_AXIS) && (load64(&r + 24) == (0 - 15)), "a notch up is what a Wayland compositor sends for one: toward older");
+    _tsu_take(SETU_INPUT_PTR_SCROLL, 7, 0 - 0x7FFFFFFFFFFFFFFF, 0);
+    gwl_wl_pop_ptr(&r);
+    assert_eq(load64(&r + 24), 600, "...and an absurd one is held to forty");
+    _tsu_take(SETU_INPUT_PTR_SCROLL, 7, 0, 0);
+    assert_eq(gwl_wl_ptr_pending(), 0, "...and none is none");
+    _tsu_take(SETU_INPUT_PTR_MOVE, 7, 0 - 5, 0x7FFFFFFFFFFFFFFF);
+    assert((gwl_wl_ptr_x == 0) && (gwl_wl_ptr_y == GWL_DIM_MAX), "the pointer stays where a window can be");
+    _tsu_take(SETU_INPUT_PTR_MOVE, 9, 3, 3); _tsu_take(SETU_INPUT_KEY, 9, 4, 1); _tsu_take(SETU_ATTACH, 7, 1, 1); _tsu_take(SETU_COMMIT, 7, 1, 1);
+    assert((gwl_wl_ptr_x == 0) && (gwl_wl_key_pending() == 0) && (gsu_gone == 0), "another surface's input, and what only a compositor reads, are ignored");
+    _tsu_take(SETU_CLOSE, 7, 0, 0);
+    assert((gsu_ended() == 1) && (gsu__mask() == GWL_WIN_EV_CLOSE), "a close ends the window, and nothing else is reported with it");
+    _tsu_clear();
+    return 0;
+}
+
+fn test_gsu_fit() {
+    test_group("a size this machine has no buffer for is met with the largest of its shape (gsetu.cyr, 0.63.0)");
+    var s[16];
+    assert_eq(GSU_OPEN_W * GSU_OPEN_H * 4 <= GSU_BUF_SURE, 1, "the window opens at a size every machine has a buffer for");
+    assert_eq(gsu_fit(1280, 800, GSU_BUF_MAX, &s), 0, "one that fits is kept");
+    assert((load64(&s) == 1280) && (load64(&s + 8) == 800), "...as it was asked");
+    assert_eq(gsu_fit(1280, 800, GSU_BUF_SURE, &s), 1, "1280 x 800 does not fit in 2 MiB");
+    var w = load64(&s);
+    var h = load64(&s + 8);
+    assert(((w * h * 4) <= GSU_BUF_SURE) && ((w * h * 4) > (GSU_BUF_SURE * 98 / 100)), "...and what does uses nearly all of it");
+    assert(((w * 800 - h * 1280) < 1280) && ((h * 1280 - w * 800) < 1280), "...in the same shape");
+    gsu_fit(GWL_DIM_MAX, GWL_DIM_MAX, GSU_BUF_MAX, &s);
+    assert((load64(&s) == 2896) && (load64(&s + 8) == 2896), "the largest square under 32 MiB");
+    gsu_fit(GWL_DIM_MAX, 1, 1024, &s);
+    assert((load64(&s) >= 1) && (load64(&s + 8) == 1) && ((load64(&s) * 4) <= 65536), "a sliver keeps at least one row");
+    # the pixels grow by half at least, and never shrink
+    var sb = gsu_buf;
+    var sc = gsu_cap;
+    gsu_buf = 0;
+    gsu_cap = 0;
+    assert_eq(gsu__pixels(100, 100), 1, "pixels for a small window");
+    assert_eq(gsu_cap, 40000, "...exactly");
+    gsu__pixels(101, 100);
+    assert_eq(gsu_cap, 60000, "one column more grows it by half, so a dragged edge does not leave a buffer behind for each step");
+    var p = gsu_buf;
+    gsu__pixels(10, 10);
+    assert((gsu_buf == p) && (gsu_cap == 60000), "a smaller window keeps it");
+    gsu_buf = sb;
+    gsu_cap = sc;
+    return 0;
+}
+
+fn test_gkeys_fn() {
+    test_group("the F keys do what the Ctrl chords do, and the hints name the ones that work (ginput.cyr, 0.63.0)");
+    var t = gtree_hidden();
+    var c = gconv_hidden();
+    var s = gstatus_hidden();
+    var r = greason_collapsed();
+    var th = ui_theme();
+    gkey(60, 0, 0); gkey(61, 0, 0); gkey(62, 0, 0); gkey(63, 0, 0); gkey(64, 0, 0);
+    assert((gtree_hidden() != t) && (gconv_hidden() != c) && (gstatus_hidden() != s), "F2 the files, F3 the conversations, F4 the status strip");
+    assert((greason_collapsed() != r) && (ui_theme() != th), "F5 the reasoning, F6 the theme");
+    gkey(60, 0, 0); gkey(61, 0, 0); gkey(62, 0, 0); gkey(63, 0, 0);
+    while (ui_theme() != th) { gkey(64, 0, 0); }
+    assert((gtree_hidden() == t) && (gconv_hidden() == c) && (gstatus_hidden() == s) && (greason_collapsed() == r), "...and back");
+    gcomp_reset();
+    _gfocus = GFOCUS_COMPOSER;
+    gkey(59, 0, 0); gkey(65, 0, 0); gkey(88, 0, 0);
+    assert_eq(gcomp_len(), 0, "the other F keys type nothing");
+    var f = gframe_build(960, 540);
+    assert_eq(_gq_texts(f, "F2: files"), 0, "where the chords work the input row does not name the F keys");
+    gkeys_fn_set(1);
+    f = gframe_build(960, 540);
+    assert_eq(_gq_texts(f, "F2: files  -  F3: conversations"), 1, "where the desktop keeps them it does");
+    gturn_begin("x");
+    f = gframe_build(960, 540);
+    assert_eq(_gq_texts(f, "Ctrl+C"), 0, "...and a turn offers no key that never arrives");
+    assert_eq(_gq_texts(f, "Esc: stop"), 1, "...but Esc");
+    gturn_end();
+    gkeys_fn_set(0);
+    return 0;
+}
+
+# Both ends of a real socket: this process is the compositor too.
+fn test_gsu_socket() {
+    #ifdef CYRIUS_TARGET_LINUX
+    test_group("a frame that could not be sent is owed, and sent (gsetu.cyr over a real socket, 0.63.0)");
+    var path = "/tmp/thoth_t_setu.sock";
+    _tsu_clear();
+    var srv = setu_listen(path);
+    assert(srv >= 0, "a compositor's socket");
+    gsu_c = setu_client_connect(path);
+    assert(gsu_c != 0, "...connected to");
+    var peer = setu_accept(srv);
+    gsu_msg = setu_msg_new();
+    var be = gwl_win_be;
+    var ow = gwl_win_w;
+    var oh = gwl_win_h;
+    gwl_win_be = GWL_BACKEND_SETU;
+    gwl_win_w = 64;
+    gwl_win_h = 32;
+    gsu__pixels(64, 32);
+    setu_send(peer, setu_surface_created(7));                     # the answer to the create the first present sends
+    assert_eq(gsu_present(), 0, "a first frame goes");
+    assert_eq(gwl_win_ready(1), 1, "...and the next may be drawn at once");
+    var m = setu_msg_new();
+    setu_recv(peer, m);
+    assert_eq(setu_msg_kind(m), SETU_CREATE_SURFACE, "the surface is asked for");
+    setu_recv(peer, m);
+    assert((setu_msg_kind(m) == SETU_ATTACH) && (setu_msg_arg(m, 1) == 64) && (setu_msg_arg(m, 2) == 32), "...its buffer named, at its size");
+    var id = setu_msg_arg(m, 5);
+    setu_recv(peer, m);
+    assert_eq(setu_msg_kind(m), SETU_COMMIT, "...and committed");
+    assert_eq(gwl_win_wait(1, 0), 0, "nothing waits");
+    # the buffer is taken away, as a machine with no slot left does
+    setu_buf_close(id);
+    gwl_win_present_commit(1, 0, 0, 64, 32);
+    assert_eq(gsu_owed, 1, "a frame that could not be written is owed");
+    assert_eq(setu_poll_input(peer, m), 0, "...with nothing sent");
+    var t0 = clock_now_ms();
+    gwl_win_wait(1, 5000);
+    assert((clock_now_ms() - t0) < 1000, "the wait is short while one is owed");
+    gwl_win_wait(1, 5000);
+    gwl_win_wait(1, 0);
+    assert_eq(gsu_owed, 0, "...and makes it again");
+    setu_recv(peer, m);
+    assert((setu_msg_kind(m) == SETU_ATTACH) && (setu_msg_arg(m, 5) != id), "...in a new buffer");
+    setu_recv(peer, m);
+    # a key, and the end
+    setu_send(peer, setu_input_key(7, 4, 1));
+    assert_eq(gwl_win_wait(1, 1000), 1, "a key wakes the wait");
+    assert((gwl_win_poll_events(1) & GWL_WIN_EV_KEY) != 0, "...and is read");
+    assert_eq(_tsu_key(), 3010, "...as itself");
+    assert_eq(gwl_win_keeps_ctrl(1), 1, "this desktop keeps the Ctrl chords");
+    assert_eq(gwl_win_outlives(1), 1, "a window the desktop has not closed stays on it after this process");
+    # a new size: the pixels are the old size's until the caller draws again, so nothing is owed
+    setu_send(peer, setu_configure(7, 80, 40, 0));
+    gwl_win_wait(1, 1000);
+    gsu_owed = 1;
+    assert((gwl_win_poll_events(1) & GWL_WIN_EV_RESIZE) != 0, "a new size is read");
+    gwl_win_resize_apply(1);
+    assert((gwl_win_w == 80) && (gwl_win_h == 40) && (gsu_owed == 0), "...and taken, with no frame of the old one sent at it");
+    assert_eq(gwl_win_poll_events(1) & GWL_WIN_EV_RESIZE, 0, "...once");
+    sys_close(peer);
+    assert_eq(gwl_win_wait(1, 1000), 1, "a compositor that goes wakes the wait");
+    assert_eq(gwl_win_poll_events(1), GWL_WIN_EV_CLOSE, "...and closes the window");
+    assert_eq(gwl_win_wait(1, 5000), 1, "...for good: no wait on a socket that is gone");
+    assert_eq(gwl_win_outlives(1), 0, "...with nobody left to show a last frame");
+    gsu_close();
+    sys_close(srv);
+    sys_unlink(path);
+    gwl_win_be = be;
+    gwl_win_w = ow;
+    gwl_win_h = oh;
+    _tsu_clear();
+    #endif
+    return 0;
+}
