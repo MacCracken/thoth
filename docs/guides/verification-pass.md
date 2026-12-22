@@ -229,7 +229,13 @@ data, with its own checker, so nothing from the package runs. `THOTH_ACP_DAIMON`
 THOTH_HOSTILE_ONLY=acp ./scripts/agnos-run.sh --hostile
 ```
 
-That is a ring-3 client in `tests/agnos/hostile.cyr`, the `A` row, which keeps stdin open across the conversation: the end of a client's stream ends a turn.
+That is a ring-3 client in `tests/agnos/hostile.cyr`, the `A` row, which keeps stdin open across the conversation: the end of a client's stream ends a turn. It lists, loads
+and resumes the session it made.
+
+Kept sessions (0.62.0): the driver's last section runs two processes on one `[session].file`. The first makes a session and prompts it, and the second lists, loads,
+prompts and resumes it, and a relative store is refused. Once a release, check the store across surfaces by hand, with `ptydrive.py` and two binaries. A TUI conversation, then an
+editor session, then the TUI again must resume its own conversation and list the editor's. `/switch` to the editor session in the TUI and add to it, and a load in the editor must
+show what was added. The last release must read the store, and once it saves, the editor sessions leave the list, with their conversations kept.
 
 ## V-11 — The real providers
 

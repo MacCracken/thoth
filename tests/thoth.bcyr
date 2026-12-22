@@ -263,6 +263,25 @@ fn bench_acp() {
     i = 0;
     while (i < 200000) { _acp_tapn = 0; _acp_on_reply(chunk, cn); i = i + 1; }
     _bn_report(b, 200000);
+    # 0.62.0: a session/load replays a full conversation: 30 questions, 30 replies, each with a round of two tool calls kept as sent
+    _acp_busy = 0;
+    var ci = conv_new();
+    conv_set_cwd(ci, "/tmp");
+    var work = "{\"role\":\"assistant\",\"content\":\"looking\",\"tool_calls\":[{\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"src/x.c\\\"}\"}},{\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"pattern\\\":\\\"fn main\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"int main(void) { return 0; }\"},{\"role\":\"tool\",\"tool_call_id\":\"b\",\"content\":\"src/x.c:1: int main\"}";
+    var k = 0;
+    while (k < 30) {
+        session_history_append("user", "what does main do here, and where is it called from?", 52);
+        session_history_append("assistant", chunk, cn);
+        session_history_work_last_set(work, strlen(work));
+        k = k + 1;
+    }
+    _acp_sid = conv_uid_of(ci);
+    b = bench_new("acp_load_replay_60msg");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 200) { _acp_tapn = 0; _acp_replay(); i = i + 1; }
+    _bn_report(b, 200);
+    _acp_sid = 0;
     return 0;
 }
 

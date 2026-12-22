@@ -131,7 +131,6 @@ None is scheduled. The next batch takes the number 23.
 `thoth acp` serves prompts, streaming, tool calls and permissions over stdio ([guide](../guides/acp.md), [ADR-0024](../adr/0024-acp-is-a-surface-not-a-second-loop.md)).
 The rest of the arc, in the order an editor feels it. **Gate:** none.
 
-- **`session/load`**, `list` and `resume`, with the history replayed as updates. thoth keeps conversations in memory and on disk under `/save`; a loadable one needs a stable id.
 - **Diffs on an edit's tool call**: `{"type":"diff"}` content for `edit` and `create_file`, from the change thoth now works out before it asks ([ADR-0028](../adr/0028-a-change-is-seen-before-it-is-approved.md)).
 - **`available_commands_update`**: the slash commands that make sense in an editor.
 - **`ask_user` through elicitation**, stable in v1 since July 2026.

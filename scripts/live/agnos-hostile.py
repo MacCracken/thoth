@@ -301,10 +301,10 @@ def main():
             END = '"stopReason":"end_turn"'
             steps = [
                 req(1, "initialize", {"protocolVersion": 1}), '"protocolVersion":1',
-                req(2, "session/new", {"cwd": acph + "/work", "mcpServers": []}), '"sessionId":"thoth-',
+                req(2, "session/new", {"cwd": acph + "/work", "mcpServers": []}), '"sessionId":"',
                 prompt(3, idx["comments"][0]), END,
                 prompt(4, idx["acp_read"][0]), END,
-                req(11, "session/new", {"cwd": acph + "/proj", "mcpServers": []}), '"sessionId":"thoth-',   # the process moves, and must move back
+                req(11, "session/new", {"cwd": acph + "/proj", "mcpServers": []}), '"sessionId":"',   # the process moves, and must move back
                 prompt(12, idx["silent_mid"][0]), "partial",
                 '{"jsonrpc":"2.0","method":"session/cancel","params":{%s}}' % sess, '"stopReason":"cancelled"',
                 prompt(5, idx["acp_make"][0]), "session/request_permission",
@@ -313,9 +313,12 @@ def main():
                 prompt(7, idx["acp_no"][0]), "session/request_permission",
                 answer(2, "reject"), '"status":"failed"',
                 prompt(8, idx["acp_read_no"][0]), END,
+                req(13, "session/list", {}), '"sessions":[{"sessionId":"',          # 0.62.0: the session is listed, and its history replays
+                '{"jsonrpc":"2.0","id":14,"method":"session/load","params":{%s,"cwd":"%s","mcpServers":[]}}' % (sess, acph + "/work"), '"sessionUpdate":"user_message_chunk"',
+                '{"jsonrpc":"2.0","id":15,"method":"session/resume","params":{%s,"cwd":"%s"}}' % (sess, acph + "/work"), '"id":15,"result":{}',
                 '{"jsonrpc":"2.0","id":9,"method":"session/prompt","params":{"sessionId":"nope","prompt":[]}}', "-32002",
                 "this is not json", "-32700",
-                '{"jsonrpc":"2.0","id":10,"method":"session/load","params":{}}', "-32601",
+                '{"jsonrpc":"2.0","id":10,"method":"session/close","params":{}}', "-32601",
             ]
             RUNS.append("\t".join(["A", "acp", "120000", acph, acph + "/proj", "/bin/thoth acp"] + steps))
             CLASS["acp"] = ("acp", "acp")

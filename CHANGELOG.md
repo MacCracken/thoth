@@ -4,6 +4,52 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.62.0] - 2026-12-21
+
+**An editor's sessions are kept.** `thoth acp` kept its sessions in memory under ids it made up per process, so restarting the editor or thoth lost every thread, and a process that had opened 64 sessions could open no more. Now a session is a conversation in your
+`[session].file` store, named by the conversation's own id. The editor can list your sessions, reopen one with its history replayed, or resume it without the replay, from any thoth process.
+
+**What changes for you:**
+
+- **Your editor's history works.** With `[session].file` set to an absolute path, the editor lists every session something was said in, newest first, with its title and when it was last used. Reopening one shows what was said, the thinking, each tool call with its
+  arguments and result, and the replies, and it then takes prompts again.
+- **The editor and the terminal share conversations.** A thread started in the editor is in the terminal's `/conversations`, and one continued there loads in the editor with what was added. The terminal still resumes the conversation it was in.
+- **Each conversation keeps when it was last used,** on every surface. Until now that time was reset to the moment the store was loaded.
+
+### Added
+
+- `session/load`, `session/list` and `session/resume`, advertised as `loadSession` and `sessionCapabilities.list` and `.resume` ([ADR-0029](docs/adr/0029-an-editors-session-is-a-conversation.md)).
+- `session_info_update` after each prompt, with the session's title and time.
+- `CWD` and `AT` frames in the session store: the directory an editor's session works in, and when each conversation was last used. Older thoths skip them.
+
+### Changed
+
+- **A session id is the conversation's id,** 16 hex digits, and there is no session table: a request finds its conversation in the store. The 64-session limit is gone.
+- **`thoth acp` binds `[session].file`,** and leaves the store's active conversation as it found it.
+
+### Known
+
+- **A relative `[session].file` is refused under `thoth acp`,** with a line on stderr. That process moves into each session's directory, so a relative path would put a store holding every project's conversations into whichever repository it was last in.
+- **A session nothing was said in is not kept,** and is not listed.
+- **An older thoth that saves the store drops the new frames.** Its editor sessions then leave the list until a load gives them a directory again. Their conversations are kept.
+- Sessions are not closed or deleted from the editor: `/delete` in the terminal does that.
+
+### Verified
+
+- 1022 (gui) + 2929 (agent) + 2761 (core) + 1156 (tui) + 190 (render) = 8,058 assertions, 0 failures, on Linux (stdin closed, stdin open, and under a parent that reaps nothing) and under `qemu-aarch64`. A Raspberry Pi passes 8,056 (its copy is under the home directory, where two core checks do not run), and macOS
+  passes natively (7,996).
+- **Live:** `acp-drive.py` (114 steps) against the published ACP v1 schema, with 19,279 frames validated. One process makes and prompts a session, and the next lists, loads, prompts and resumes it. It loads with its tool call, arguments and result, and the model reads
+  the conversation before the new prompt. A relative store is refused, and nothing lands in the project.
+- **Across surfaces,** with one store: a TUI conversation, an editor session, the TUI resuming its own and listing the editor's, the editor loading what the TUI added, and 0.61.0 reading the newer store.
+- **On AGNOS** (1.58.2): ring 3, `--turn`, `--tui` (80 checks) and `--hostile` (0 flagged). The ring-3 ACP client lists, loads (with the history replayed) and resumes, in 19 steps and 54 frames, none bad.
+- **The window** opens a store with the new frames and lists its conversations. On the Mac, `acp-drive.py`, `hostile-wire.py` and both line drives pass. `preview-drive.py` and `turn-drive.py` pass here, and so does `hostile-wire.py`.
+- **The new code was broken on purpose in 24 ways,** and the tests catch all of them. The first pass let four through. Three were real gaps in the tests: an order check that passed with the newest session off the page, no cursor with a stray character after its
+  number, and no load without a list before it. The fourth was caught, but it crashed the suite on a missing directory, and those checks now fail cleanly. A recheck then ran an old binary: a test used `fn`, a keyword, as a variable name, the build failed, and the
+  mutation script looked for the compiler's errors after a space. It now checks the build's exit and deletes the binary first.
+- **Found on the way:** a relative store under `thoth acp` would have written every project's conversations into the session's repository. A build without the guard was driven, and the store and its lock landed there.
+- Replaying a 60-message session with two kept tool calls per reply takes 0.36 ms (`acp_load_replay_60msg`).
+- **Not run:** the real providers, iron, and a real editor. The driver and the schema stand in for one.
+
 ## [0.61.0] - 2026-12-21
 
 **A change is seen before it is approved.** The question for a model's edit named the path and nothing more: the change came after the answer, as `+3 -1`, and only the window drew it. Now the change stands with its question on every surface that asks, it can be

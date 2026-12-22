@@ -63,7 +63,8 @@ var _sess_cost_unpriced = 0;
 # (agent / hoosh / persistence / GUI) is unchanged. The switching COMMANDS + multi-conversation persistence land in
 # 0.33.1 — today one conversation is active and persists as before (the store is the foundation). A conversation
 # (88): [id@0, title@8 (cstr, 0 = untitled), created@16 (epoch s), updated@24 (epoch s), msgs@32 (vec of msg ptrs), dropped@40, recap@48,
-# covers@56, uid@64 (cstr, 0 = none yet), base@72 (what it was when the store last held it, 0 = never), all below].
+# covers@56, uid@64 (cstr, 0 = none yet), base@72 (what it was when the store last held it, 0 = never), cwd@88 (cstr, 0 = none: the directory an
+# editor's session works in, 0.62.0, ADR-0029), all below].
 var _conv_store = 0;         # vec of conversation ptrs, lazily created
 var _conv_active = 0;        # index of the active conversation
 var _sess_rewind_snap = 0;   # 0.34.0: /retry-/edit rewind snapshot (removed message ptrs) for a possible restore
@@ -71,13 +72,14 @@ var _sess_rewind_title = 0;  # 0.34.0: the active conversation's title at rewind
 var _conv_next_id = 1;       # monotonic conversation id
 var SESS_HIST_MAX = 60;      # max messages kept per conversation
 var SESS_HIST_STEP = 20;     # 0.59.0: how many of the oldest go when there are more
-var CONV_SZ = 88;
+var CONV_SZ = 96;
 var MSG_SZ = 120;            # bytes in a message record
 
 fn _conv_alloc(title) {
     var c = alloc(CONV_SZ);
     store64(c + 64, 0);
     store64(c + 72, 0);
+    store64(c + 88, 0);
     store64(c, _conv_next_id); _conv_next_id = _conv_next_id + 1;
     store64(c + 8, title);
     var now = clock_epoch_secs();
@@ -117,6 +119,22 @@ fn conv_updated(i) { return load64(_conv_at(i) + 24); }
 fn conv_msgs(i) { return load64(_conv_at(i) + 32); }
 fn conv_set_title(i, title) { store64(_conv_at(i) + 8, title); return 0; }
 fn conv_touch(i) { store64(_conv_at(i) + 24, clock_epoch_secs()); return 0; }
+# 0.62.0 (ADR-0029): an editor's session is a conversation with a directory, named by the conversation's id. conv_uid_of makes the id on first
+# ask; conv_uid_peek never does, so a scan does not hand ids to every conversation it passes.
+fn conv_cwd(i) { return load64(_conv_at(i) + 88); }
+fn conv_set_cwd(i, path) { store64(_conv_at(i) + 88, path); return 0; }
+fn conv_uid_of(i) { return _conv_uid(_conv_at(i)); }
+fn conv_uid_peek(i) { return load64(_conv_at(i) + 64); }
+fn conv_find_uid(uid) {
+    if (uid == 0) { return 0 - 1; }
+    var i = 0;
+    while (i < conv_count()) {
+        var u = load64(_conv_at(i) + 64);
+        if (u != 0) { if (streq(u, uid) == 1) { return i; } }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
 # 0.36.4: conv_dropped — messages this conversation LOST to the SESS_HIST_MAX cap (destructive, unrecoverable).
 # Distinct from the framer's byte-budget skip (hoosh_ctx_evicted), which loses nothing.
 fn conv_dropped(i) { return load64(_conv_at(i) + 40); }
@@ -211,6 +229,7 @@ fn conv_fork(i) {
         k = k + 1;
     }
     store64(c + 48, load64(src + 48));      # recap text — replaced wholesale, never edited, so sharing is safe
+    store64(c + 88, load64(src + 88));      # 0.62.0: the same project
     store64(c + 56, load64(src + 56));      # ...and the range it covers travels with it
     vec_push(_conv_store, c);
     _conv_active = vec_len(_conv_store) - 1;
@@ -288,6 +307,7 @@ fn conv_load_add(title) {
     var c = alloc(CONV_SZ);      # 0.36.4: MUST match _conv_alloc — a loaded conv is read by the same accessors
     store64(c + 64, 0);
     store64(c + 72, 0);
+    store64(c + 88, 0);
     store64(c, _conv_next_id); _conv_next_id = _conv_next_id + 1;
     store64(c + 8, title);
     var now = clock_epoch_secs();
@@ -1033,7 +1053,9 @@ fn _sess_write_file(path) {
     if (file_write(fd, SESS_FILE_MAGIC_V2, ml) != ml) { ok = 0 - 1; }
     var ho = 0;                                           # "\t<active>\n"
     store8(_sess_hdr_buf, 9); ho = 1;
-    ho = _sess_uint_into(_sess_hdr_buf, ho, conv_active());
+    var act = conv_active();
+    if (_sess_keep_uid != 0) { var ka = conv_find_uid(_sess_keep_uid); if (ka >= 0) { act = ka; } }   # 0.62.0: an editor's process leaves it as it found it
+    ho = _sess_uint_into(_sess_hdr_buf, ho, act);
     store8(_sess_hdr_buf + ho, 10); ho = ho + 1;
     if (file_write(fd, _sess_hdr_buf, ho) != ho) { ok = 0 - 1; }
     var nc = conv_count();
@@ -1051,6 +1073,8 @@ fn _sess_write_file(path) {
         if (tlen > 0) { if (file_write(fd, title, tlen) != tlen) { ok = 0 - 1; } }
         if (file_write(fd, "\n", 1) != 1) { ok = 0 - 1; }
         if (_sess_write_uid(fd, _conv_uid(_conv_at(ci))) < 0) { ok = 0 - 1; }   # 0.56.2
+        var cwdp = conv_cwd(ci);                           # 0.62.0: an editor's session keeps its directory
+        if (cwdp != 0) { if (_sess_write_frame(fd, "CWD", cwdp, strlen(cwdp)) < 0) { ok = 0 - 1; } }
         var msgs = conv_msgs(ci);
         var mn = vec_len(msgs);
         var mi = 0;
@@ -1078,6 +1102,10 @@ fn _sess_write_file(path) {
             if (load64(m + 96) > 0) { if (_sess_write_frame(fd, "WORK", load64(m + 88), load64(m + 96)) < 0) { ok = 0 - 1; } }   # 0.58.0: its tool rounds
             mi = mi + 1;
         }
+        # 0.62.0: when it was last used. After its messages, because loading each one touches the conversation's time.
+        var atb[32];
+        var atn = _sess_uint_into(&atb, 0, conv_updated(ci));
+        if (_sess_write_frame(fd, "AT", &atb, atn) < 0) { ok = 0 - 1; }
         ci = ci + 1;
     }
     if (ok < 0) { return atomic_tmp_abort(fd); }
@@ -1185,6 +1213,37 @@ fn _sess_load_uid(p, num) {
     store64(_conv_at(_conv_active) + 64, _sess_dup_bytes(_sess_read_buf + p, num));
     return 1;
 }
+# _sess_load_cwd / _sess_load_at (0.62.0): the frames that follow a UID. The file is an untrusted door: a directory is an absolute path of
+# printable bytes, and a time is digits. Anything else is left out, and the conversation simply has none.
+fn _sess_load_cwd(p, num) {
+    if ((num < 2) || (num > 4096) || (conv_count() == 0)) { return 0; }
+    if (load8(_sess_read_buf + p) != 47) { return 0; }
+    var i = 0;
+    while (i < num) {
+        var c = load8(_sess_read_buf + p + i) & 255;
+        if ((c < 32) || (c == 127)) { return 0; }
+        i = i + 1;
+    }
+    store64(_conv_at(_conv_active) + 88, _sess_dup_bytes(_sess_read_buf + p, num));
+    return 1;
+}
+fn _sess_load_at(p, num) {
+    if ((num < 1) || (num > 18) || (conv_count() == 0)) { return 0; }
+    var v = 0;
+    var i = 0;
+    while (i < num) {
+        var c = load8(_sess_read_buf + p + i) & 255;
+        if ((c < 48) || (c > 57)) { return 0; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    store64(_conv_at(_conv_active) + 24, v);
+    return 1;
+}
+# sess_keep_active (0.62.0): the conversation the store names as active, whichever this process is working in. An editor's process sets it to
+# what it found, so the operator's terminal resumes where it was. 0 clears it.
+var _sess_keep_uid = 0;
+fn sess_keep_active(uid) { _sess_keep_uid = uid; return 0; }
 fn _sess_tomb_add(c) {
     if ((_sess_path == 0) || (load64(c + 72) == 0)) { return 0; }      # never stored: there is nothing to keep away
     if (_sess_tombs == 0) { _sess_tombs = vec_new(); }
@@ -1329,6 +1388,8 @@ fn _sess_merge(path) {
                     store64(o + 32, load64(t + 32));
                     store64(o + 40, load64(t + 40));
                     store64(o + 48, 0); store64(o + 56, 0);
+                    store64(o + 24, load64(t + 24));                         # 0.62.0: when, and where
+                    if (load64(t + 88) != 0) { store64(o + 88, load64(t + 88)); }
                     if (at == _conv_active) { hoosh_compact_floor_clear(); }
                 } else {                                                 # both did
                     store64(o + 64, 0);
@@ -1594,11 +1655,15 @@ fn _sess_load_v2(mend, total) {
                                             if (num > 0) { session_history_reason_last_set(_sess_read_buf + p, num); var rl = _msg_reason_last(); if (rl != 0) { var rla = load64(rl + 48); if (rla != 0) { clean_text_n(rla + 8, load64(rla)); } } }
                                         } else { if ((tlen == 4) && (_sess_eqn(_sess_read_buf + tstart, "WORK", 4) == 1)) {
                                             session_history_work_last_set(_sess_read_buf + p, num);      # 0.58.0: the reply's tool rounds, if that is what they are
+                                        } else { if ((tlen == 3) && (_sess_eqn(_sess_read_buf + tstart, "CWD", 3) == 1)) {
+                                            _sess_load_cwd(p, num);                # 0.62.0: an editor's session's directory
+                                        } else { if ((tlen == 2) && (_sess_eqn(_sess_read_buf + tstart, "AT", 2) == 1)) {
+                                            _sess_load_at(p, num);                 # 0.62.0: when the conversation was last used
                                         } else { if (_sess_role_known(_sess_read_buf + tstart, tlen) == 1) {
                                                 if (conv_count() == 0) { conv_load_add(0); }   # a record before any CONV -> default conv
                                                 _session_history_append_ex(_sess_role_literal(_sess_read_buf + tstart, tlen), _sess_read_buf + p, num, model_ptr);
                                                 loaded = loaded + 1;
-                                            } } } } } } }
+                                            } } } } } } } } }
                             # 0.48.0: any other token is a frame this thoth does not know — a NEWER thoth's — and is
                             # SKIPPED with its payload, never loaded as a message. (Before this an unknown token read
                             # as a "user" record: a file with one new frame would have replayed that frame's bytes

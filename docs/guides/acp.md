@@ -19,6 +19,12 @@ Point your editor's custom-agent setting at the binary. In Zed:
 thoth reads the same `~/.thoth/config.cyml` as everywhere else, so `[hoosh]`, `[daimon]` and `[tron]` need no editor settings. A project's
 `.thoth/config.cyml` is read from the session's directory and may only tighten. Its stderr is the editor's log.
 
+**To keep sessions after the editor or thoth restarts,** set `[session].file` to an absolute path in `~/.thoth/config.cyml`, as the terminal
+uses it. The editor's sessions go into the same store as your terminal conversations, so a thread started in the editor shows in `/conversations`,
+and one continued in the terminal loads in the editor with what was added. Without the setting, sessions last as long as the process. A relative
+path is refused here, and thoth says so on stderr: this process moves into each session's directory, and would write the store into whichever
+project it was in last ([ADR-0029](../adr/0029-an-editors-session-is-a-conversation.md)).
+
 ## What it does
 
 | You do | The editor sees |
@@ -28,6 +34,8 @@ thoth reads the same `~/.thoth/config.cyml` as everywhere else, so `[hoosh]`, `[
 | Let the model use a tool | A tool call with its kind, its location and its arguments, then its result |
 | Reach a gated action | A permission request: allow once, allow for this session, or reject |
 | Press stop | The turn ends `cancelled`. A running command is stopped |
+| Open the history | Every session with something said in it, newest first, with its title (its first prompt) and when it was last used |
+| Reopen a past session | What was said, the thinking, each tool call with its arguments and result, and the replies, then the session takes prompts again |
 
 **What a permission answer means.** Only choosing an offered option allows anything. Dismissing the dialog, an error, or the editor going away
 denies. "For this session" covers that exact action, like `a` in the TUI.
@@ -46,7 +54,8 @@ A turn that failed, or came back with no reply and no reason, is a JSON-RPC erro
 
 ## What it does not do yet
 
-- `session/load`, images, audio, and embedded resources are not advertised. A block thoth did not advertise refuses the whole prompt.
+- Images, audio, and embedded resources are not advertised. A block thoth did not advertise refuses the whole prompt.
+- Sessions are not closed or deleted from the editor. `/delete` in the terminal removes one. A session nothing was said in is not kept.
 - Reading through the editor's buffers (`fs/*`) and showing commands in its terminal (`terminal/*`) are not used. thoth reads the disk and runs
   commands itself.
 - Slash commands are not offered: a prompt starting with `/` is plain text to the model.

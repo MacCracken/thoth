@@ -61,3 +61,7 @@ Three facts shaped the design:
 - **Trust `OUT_NULL` to keep stdout clean.** It covers what goes through `emit`, which is not everything. The purity would rest on a rule that
   a future `print` breaks silently.
 - **Escape rawInput always.** Simple and safe, and it hands every editor a string where the protocol's value is structure.
+
+## 0.62.0 update — sessions that are kept
+
+`initialize` now advertises `loadSession`, `session/list` and `session/resume`, because thoth has them ([ADR-0029](0029-an-editors-session-is-a-conversation.md)). A session is a conversation in the store, named by the conversation's id. The table of 64 is gone. A prompt still runs one at a time.

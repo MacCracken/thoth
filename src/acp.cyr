@@ -9,6 +9,7 @@
 #   tool calls       the events observer (events.cyr), as tool_call and tool_call_update
 #   a confirm        confirm_surface_set (gate.cyr), as session/request_permission
 #   Esc              session/cancel raises the same stop flag, read from the wait polls the window already uses
+#   a conversation   a session: its id is the conversation's, its directory is kept on it, and session/load replays it (0.62.0, ADR-0029)
 #
 # ⚠ STDOUT IS THE PROTOCOL, AND NOTHING ELSE MAY REACH IT. The spec makes that a MUST, and thoth has writers that ignore out_mode (emit_raw,
 # darshana, the stdlib's print). So the real stdout moves to a private fd, and fd 1 becomes stderr: a stray writer lands in the editor's log
@@ -25,7 +26,7 @@ var ACP_LINE_CAP = 4194304;       # one message. Larger is refused, and the byte
 var ACP_RBUF_CAP = 65536;
 var ACP_RESULT_CAP = 32768;       # a tool's result shown to the editor; the model's copy is unaffected
 var ACP_ARGS_CAP = 65536;         # arguments past this are not repeated to the editor
-var ACP_SESS_MAX = 64;
+var ACP_LIST_PAGE = 50;           # sessions a session/list page holds
 var ACP_TC_MAX = 64;
 var ACP_FD_IN = 100;
 var ACP_FD_OUT = 101;
@@ -63,6 +64,7 @@ var _acp_on = 0;
 
 var _acp_alloc_top = 0;           # parse arena for a message between turns
 var _acp_alloc_turn = 0;          # and for one read while a turn runs: the outer message's tree is still in use
+var _acp_alloc_replay = 0;        # and for a reply's kept tool rounds while a history is replayed
 
 # The id of the request being answered, copied: a turn parses other messages before its answer goes out.
 var _acp_id_kind = 0;
@@ -75,12 +77,11 @@ var _acp_want_id = 0;             # the request a reply is awaited for
 var _acp_got = 0;                 # 1 when it arrived
 var _acp_answer = 0;              # 0 deny, 1 once, 2 for the session
 
-var _acp_sess_id[64];
-var _acp_sess_conv[64];
-var _acp_sess_cwd[64];
-var _acp_sess_n = 0;
-var _acp_sess_cur = 0 - 1;        # the session whose prompt is running
-var _acp_sess_seq = 0;
+# 0.62.0 (ADR-0029): a session IS a conversation in the store, named by the conversation's id, with the directory it works in kept on it. There is no
+# table: a request finds its conversation by id each time, so a session another process made, or one this process made a hundred sessions ago, is found
+# the same way, and a merge that moves conversations in the store moves nothing here.
+var _acp_sid = 0;                 # the id of the session a prompt runs in, or whose history is replayed; 0 when neither
+var _acp_last_sid = 0;            # the id session/new last gave (the suite reads it)
 var _acp_cwd_now = 0;
 var _acp_mcp_unused = 0;          # servers the editor offered that thoth does not connect, said once at the next prompt
 
@@ -250,8 +251,8 @@ fn _acp_refuse(idv, code, msg) {
 # --- session/update ---------------------------------------------------------------------------------------------------------------
 
 fn _acp_cur_sid() {
-    if ((_acp_sess_cur < 0) || (_acp_sess_cur >= _acp_sess_n)) { return ""; }
-    return load64(&_acp_sess_id + _acp_sess_cur * 8);
+    if (_acp_sid == 0) { return ""; }
+    return _acp_sid;
 }
 fn _acp_update_open(kind) {
     _acp_begin();
@@ -397,6 +398,7 @@ fn _acp_buffers() {
     if (_acp_line == 0) { _acp_lcap = 65536; _acp_line = alloc(_acp_lcap); }
     if (_acp_alloc_top == 0) { _acp_alloc_top = arena_allocator_growable(65536); }
     if (_acp_alloc_turn == 0) { _acp_alloc_turn = arena_allocator_growable(65536); }
+    if (_acp_alloc_replay == 0) { _acp_alloc_replay = arena_allocator_growable(65536); }
     return 0;
 }
 # _acp_line_put: one byte of the message being gathered. Past the cap it is counted out, and the line answers as too long at its newline.
@@ -494,7 +496,8 @@ fn _acp_initialize(params) {
     _acp_result_open();
     _acp_puts("{\"protocolVersion\":");
     _acp_int(ACP_PROTOCOL);                                   # the one version here: the same as asked, or the latest it has
-    _acp_puts(",\"agentCapabilities\":{\"loadSession\":false,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false},");
+    _acp_puts(",\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{},\"resume\":{}},");   # 0.62.0
+    _acp_puts("\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false},");
     _acp_puts("\"mcpCapabilities\":{\"http\":false,\"sse\":false}},");
     _acp_puts("\"agentInfo\":{\"name\":\"thoth\",\"title\":\"Thoth\",\"version\":\"");
     _acp_esc_c(thoth_version());
@@ -519,51 +522,340 @@ fn _acp_enter_cwd(path) {
     }
     return 1;
 }
-fn _acp_session_new(params) {
-    if (_acp_sess_n >= ACP_SESS_MAX) { _acp_error(ACP_E_INTERNAL, "too many sessions in this process"); return 0; }
+# _acp_take_cwd: the session's directory from params, checked as session/new always checked it, or 0 with the error sent. `need_mcp` 1: mcpServers
+# must be there (session/new, session/load); 0: it may be left out (session/resume). Offered servers are counted, to be said once.
+fn _acp_take_cwd(params, need_mcp, what) {
     var cf = _acp_str_field(params, "cwd");
-    if (cf == 0) { _acp_error(ACP_E_PARAMS, "session/new needs a cwd"); return 0; }
+    if (cf == 0) { _acp_error(ACP_E_PARAMS, what); return 0; }
     var given = _acp_cstr(cf);
     if ((given == 0) || (load8(given) != 47)) { _acp_error(ACP_E_PARAMS, "cwd must be an absolute path"); return 0; }
     if (is_dir(str_from(given)) == 0) { _acp_error(ACP_E_PARAMS, "cwd is not a directory"); return 0; }
     var ms = bayan_json_v_obj_get_by_cstr(params, "mcpServers");
-    if ((ms == 0) || (bayan_json_v_tag(ms) != JTAG_ARR)) { _acp_error(ACP_E_PARAMS, "session/new needs an mcpServers array"); return 0; }
+    if ((ms != 0) && (bayan_json_v_tag(ms) == JTAG_NULL) && (need_mcp == 0)) { ms = 0; }
+    if ((ms == 0) && (need_mcp == 1)) { _acp_error(ACP_E_PARAMS, "mcpServers is required: an array, which may be empty"); return 0; }
+    if ((ms != 0) && (bayan_json_v_tag(ms) != JTAG_ARR)) { _acp_error(ACP_E_PARAMS, "mcpServers must be an array"); return 0; }
     var cwd = _fs_root_from(given);                           # owned, without trailing slashes. 0 for a `..` path or the disk root, which is no project
     if (cwd == 0) { _acp_error(ACP_E_PARAMS, "cwd must not be the disk root or hold a .. component"); return 0; }
+    if (ms != 0) { _acp_mcp_unused = _acp_mcp_unused + bayan_json_v_arr_len(ms); }
+    return cwd;
+}
+fn _acp_session_new(params) {
+    var cwd = _acp_take_cwd(params, 1, "session/new needs a cwd");
+    if (cwd == 0) { return 0; }
     if (_acp_enter_cwd(cwd) == 0) { _acp_error(ACP_E_INTERNAL, "could not enter cwd"); return 0; }
-    _acp_mcp_unused = _acp_mcp_unused + bayan_json_v_arr_len(ms);
-    _acp_sess_seq = _acp_sess_seq + 1;
-    var conv = conv_new();
-    var b = alloc(64);
-    if (b == 0) { _acp_error(ACP_E_INTERNAL, "out of memory"); return 0; }
-    var off = _append_cstr_cap(b, 0, 64, "thoth-");
-    off = _append_int(b, off, clock_now_ms());
-    store8(b + off, 45);
-    off = _append_int(b, off + 1, sys_getpid());
-    store8(b + off, 45);
-    off = _append_int(b, off + 1, _acp_sess_seq);
-    store8(b + off, 0);
-    store64(&_acp_sess_id + _acp_sess_n * 8, b);
-    store64(&_acp_sess_conv + _acp_sess_n * 8, conv);
-    store64(&_acp_sess_cwd + _acp_sess_n * 8, cwd);
-    _acp_sess_n = _acp_sess_n + 1;
+    var ci = conv_new();
+    conv_set_cwd(ci, cwd);
+    var id = conv_uid_of(ci);                                 # the conversation's own id, which the store keeps
+    _acp_last_sid = id;
     _acp_result_open();
     _acp_puts("{\"sessionId\":\"");
-    _acp_esc_c(b);
+    _acp_esc_c(id);
     _acp_puts("\"}}");
     _acp_send();
     return 0;
 }
-fn _acp_session_find(f) {
+# _acp_conv_of: the conversation a sessionId names, or -1. Only a conversation that has an id is a candidate: a scan never makes one.
+fn _acp_conv_of(f) {
     if (f == 0) { return 0 - 1; }
     var s = bayan_json_v_str(f);
+    var n = str_len(s);
+    if (n == 0) { return 0 - 1; }
     var i = 0;
-    while (i < _acp_sess_n) {
-        var c = load64(&_acp_sess_id + i * 8);
-        if ((strlen(c) == str_len(s)) && (memeq(c, str_data(s), str_len(s)) == 1)) { return i; }
+    while (i < conv_count()) {
+        var u = conv_uid_peek(i);
+        if (u != 0) { if ((strlen(u) == n) && (memeq(u, str_data(s), n) == 1)) { return i; } }
         i = i + 1;
     }
     return 0 - 1;
+}
+# _acp_conv_find: as _acp_conv_of, after a look at the store on disk when this process does not hold it: another editor's thoth may have made it.
+fn _acp_conv_find(f) {
+    var ci = _acp_conv_of(f);
+    if ((ci < 0) && (sess_persist_active() == 1)) {
+        sess_persist_save();                                  # a save folds in what others wrote since this process last did
+        ci = _acp_conv_of(f);
+    }
+    return ci;
+}
+fn _acp_no_session(f) {
+    var sc = 0;
+    if (f != 0) { sc = _acp_cstr(f); }
+    _acp_error_session(sc);
+    return 0;
+}
+# _acp_is_sid: 1 when the field names the session whose prompt runs.
+fn _acp_is_sid(f) {
+    if ((f == 0) || (_acp_sid == 0)) { return 0; }
+    var s = bayan_json_v_str(f);
+    if (strlen(_acp_sid) != str_len(s)) { return 0; }
+    return memeq(_acp_sid, str_data(s), str_len(s));
+}
+
+# --- a session's history (0.62.0) ------------------------------------------------------------------------------------------------------
+#
+# session/load replays the conversation as the updates a live turn would have sent: what the operator said, the thinking, the words beside each tool
+# call, each call with how it ended and what it gave back, and the reply. A reply's tool calls come from the rounds the turn sent ([hoosh].carry_tokens
+# keeps them), and from the short record every reply keeps when those are not there. Every byte goes through the escaper, as a live one does.
+
+fn _acp_hist_text(kind, p, n) {
+    if (n <= 0) { return 0; }
+    _acp_update_open(kind);
+    _acp_puts(",\"content\":{\"type\":\"text\",\"text\":\"");
+    _acp_esc(p, n);
+    _acp_puts("\"}");
+    _acp_update_close();
+    return 0;
+}
+# _acp_hist_call: one past tool call, whole. `res` is what it gave back, or 0 when that is not kept.
+fn _acp_hist_call(i, k, name, nn, args, ok, res, rn) {
+    _acp_update_open("tool_call");
+    _acp_puts(",\"toolCallId\":\"past-");
+    _acp_int(i);
+    _acp_puts("-");
+    _acp_int(k);
+    _acp_puts("\",\"title\":\"");
+    if (nn > 0) { _acp_esc(name, nn); } else { _acp_puts("(unnamed)"); }
+    _acp_puts("\",\"name\":\"");
+    if (nn > 0) { _acp_esc(name, nn); } else { _acp_puts("(unnamed)"); }
+    _acp_puts("\",\"kind\":\"");
+    var nm = 0;
+    if (nn > 0) { nm = alloc_via(_acp_alloc_replay, nn + 1); }
+    if (nm != 0) { memcpy(nm, name, nn); store8(nm + nn, 0); }
+    _acp_puts(_acp_tool_kind(nm));
+    _acp_puts("\",\"status\":\"");
+    if (ok == 1) { _acp_puts("completed"); } else { _acp_puts("failed"); }
+    _acp_puts("\"");
+    _acp_put_location(args);
+    _acp_put_args(args);
+    if ((res != 0) && (rn > 0)) {
+        var cut = 0;
+        if (rn > ACP_RESULT_CAP) { rn = ACP_RESULT_CAP; cut = 1; }
+        _acp_puts(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"");
+        _acp_esc(res, rn);
+        if (cut == 1) { _acp_puts("\\n(cut for this view; the model received all of it)"); }
+        _acp_puts("\"}}]");
+    }
+    _acp_update_close();
+    return 0;
+}
+# _acp_hist_ok: how call k of reply i ended, by the short record; 1 when that is not kept.
+fn _acp_hist_ok(i, k) {
+    if (k >= session_history_tool_count(i)) { return 1; }
+    if (session_history_tool_kind(i, k) == 0) { return 0; }   # roundlog's RL_DENIED: refused before it ran
+    return session_history_tool_ok(i, k);
+}
+fn _acp_jstr(v, key) {
+    var f = _acp_str_field(v, key);
+    if (f == 0) { return 0; }
+    return bayan_json_v_str(f);
+}
+# _acp_hist_work: reply i's tool rounds, from the JSON the turn sent. 1 when they were read, 0 when they are not kept or cannot be read.
+fn _acp_hist_work(i) {
+    var w = session_history_work(i);
+    var wn = session_history_work_len(i);
+    if ((w == 0) || (wn <= 0)) { return 0; }
+    reset_via(_acp_alloc_replay);
+    var b = alloc_via(_acp_alloc_replay, wn + 3);
+    if (b == 0) { return 0; }
+    store8(b, 91);
+    memcpy(b + 1, w, wn);
+    store8(b + wn + 1, 93);
+    store8(b + wn + 2, 0);
+    var v = bayan_json_v_parse_buf_a(_acp_alloc_replay, b, wn + 2);
+    if ((v == 0) || (bayan_json_v_tag(v) != JTAG_ARR)) { return 0; }
+    var ne = bayan_json_v_arr_len(v);
+    var k = 0;
+    var e = 0;
+    while (e < ne) {
+        var m = bayan_json_v_arr_get(v, e);
+        var role = _acp_jstr(m, "role");
+        if ((role != 0) && (str_eq_cstr(role, "assistant") == 1)) {
+            var said = _acp_jstr(m, "content");
+            if (said != 0) { _acp_hist_text("agent_message_chunk", str_data(said), str_len(said)); }
+            var tcs = bayan_json_v_obj_get_by_cstr(m, "tool_calls");
+            if ((tcs != 0) && (bayan_json_v_tag(tcs) == JTAG_ARR)) {
+                var tj = 0;
+                while (tj < bayan_json_v_arr_len(tcs)) {
+                    var tc = bayan_json_v_arr_get(tcs, tj);
+                    var fnv = bayan_json_v_obj_get_by_cstr(tc, "function");
+                    var nm = _acp_jstr(fnv, "name");
+                    var ar = _acp_jstr(fnv, "arguments");
+                    var args = 0;
+                    if (ar != 0) {
+                        args = alloc_via(_acp_alloc_replay, str_len(ar) + 1);
+                        if (args != 0) { memcpy(args, str_data(ar), str_len(ar)); store8(args + str_len(ar), 0); }
+                    }
+                    var res = 0;
+                    var rn = 0;
+                    var id = _acp_jstr(tc, "id");
+                    var q = e + 1;
+                    while ((id != 0) && (q < ne)) {                     # its result: the tool message that answers this id
+                        var rm = bayan_json_v_arr_get(v, q);
+                        var rid = _acp_jstr(rm, "tool_call_id");
+                        if ((rid != 0) && (str_len(rid) == str_len(id)) && (memeq(str_data(rid), str_data(id), str_len(id)) == 1)) {
+                            var rc = _acp_jstr(rm, "content");
+                            if (rc != 0) { res = str_data(rc); rn = str_len(rc); }
+                            q = ne;
+                        }
+                        q = q + 1;
+                    }
+                    var nmp = 0;
+                    var nmn = 0;
+                    if (nm != 0) { nmp = str_data(nm); nmn = str_len(nm); }
+                    _acp_hist_call(i, k, nmp, nmn, args, _acp_hist_ok(i, k), res, rn);
+                    k = k + 1;
+                    tj = tj + 1;
+                }
+            }
+        }
+        e = e + 1;
+    }
+    return 1;
+}
+# _acp_replay: the active conversation, as updates for the session being loaded.
+fn _acp_replay() {
+    var dropped = session_history_dropped();
+    if (dropped > 0) {
+        var m[128];
+        var o = _append_cstr_cap(&m, 0, 120, "(");
+        o = _append_int(&m, o, dropped);
+        o = _append_cstr_cap(&m, o, 120, " earlier messages of this conversation are no longer kept.)\n\n");
+        _acp_hist_text("agent_message_chunk", &m, o);
+    }
+    var i = 0;
+    while (i < session_history_len()) {
+        var role = session_history_role(i);
+        var c = session_history_content(i);
+        if (streq(role, "user") == 1) { _acp_hist_text("user_message_chunk", c, strlen(c)); }
+        else {
+            _acp_hist_text("agent_thought_chunk", session_history_reason(i), session_history_reason_len(i));
+            if (_acp_hist_work(i) == 0) {
+                var k = 0;
+                while (k < session_history_tool_count(i)) {
+                    var nm = session_history_tool_name(i, k);
+                    var nn = 0;
+                    if (nm != 0) { nn = strlen(nm); }
+                    _acp_hist_call(i, k, nm, nn, session_history_tool_args(i, k), _acp_hist_ok(i, k), 0, 0);
+                    k = k + 1;
+                }
+            }
+            _acp_hist_text("agent_message_chunk", c, strlen(c));
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# _acp_session_open: session/load (`replay` 1) and session/resume (0). The session takes the directory the client gives now.
+fn _acp_session_open(params, replay) {
+    var sf = _acp_str_field(params, "sessionId");
+    if (sf == 0) { _acp_error(ACP_E_PARAMS, "a sessionId is required"); return 0; }
+    var cwd = _acp_take_cwd(params, replay, "a cwd is required");
+    if (cwd == 0) { return 0; }
+    var ci = _acp_conv_find(sf);
+    if (ci < 0) { return _acp_no_session(sf); }
+    if (_acp_enter_cwd(cwd) == 0) { _acp_error(ACP_E_INTERNAL, "could not enter cwd"); return 0; }
+    ci = _acp_conv_of(sf);                                    # entering re-reads the config, which moves nothing in the store; asked again all the same
+    if (ci < 0) { return _acp_no_session(sf); }
+    conv_switch(ci);
+    conv_set_cwd(ci, cwd);
+    if (replay == 1) {
+        _acp_sid = conv_uid_of(ci);
+        _acp_replay();
+        _acp_sid = 0;
+    }
+    _acp_result_open();
+    _acp_puts("{}}");
+    _acp_send();
+    return 0;
+}
+
+# _acp_session_list: the editor's sessions, newest first: every conversation with a directory and something said in it, in pages.
+fn _acp_list_cursor(params) {
+    var cf = bayan_json_v_obj_get_by_cstr(params, "cursor");
+    if ((cf == 0) || (bayan_json_v_tag(cf) == JTAG_NULL)) { return 0; }
+    if (bayan_json_v_tag(cf) != JTAG_STR) { return 0 - 1; }
+    var s = bayan_json_v_str(cf);
+    var n = str_len(s);
+    if ((n < 2) || (n > 12) || (load8(str_data(s)) != 112)) { return 0 - 1; }    # "p<offset>"
+    var v = 0;
+    var i = 1;
+    while (i < n) {
+        var c = load8(str_data(s) + i);
+        if ((c < 48) || (c > 57)) { return 0 - 1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+fn _acp_session_list(params) {
+    var filter = 0;
+    var from = 0;
+    if (params != 0) {
+        var wf = bayan_json_v_obj_get_by_cstr(params, "cwd");
+        if ((wf != 0) && (bayan_json_v_tag(wf) != JTAG_NULL)) {
+            if (bayan_json_v_tag(wf) != JTAG_STR) { _acp_error(ACP_E_PARAMS, "cwd must be a string"); return 0; }
+            var given = _acp_cstr(wf);
+            if ((given == 0) || (load8(given) != 47)) { _acp_error(ACP_E_PARAMS, "cwd must be an absolute path"); return 0; }
+            filter = _fs_root_from(given);
+            if (filter == 0) { _acp_error(ACP_E_PARAMS, "cwd must not be the disk root or hold a .. component"); return 0; }
+        }
+        from = _acp_list_cursor(params);
+        if (from < 0) { _acp_error(ACP_E_PARAMS, "not a cursor this agent gave"); return 0; }
+    }
+    if (sess_persist_active() == 1) { sess_persist_save(); }  # what other thoths saved since this one last did
+    var n = conv_count();
+    var idx = alloc_via(_acp_alloc_top, n * 8 + 8);
+    if (idx == 0) { _acp_error(ACP_E_INTERNAL, "out of memory"); return 0; }
+    var k = 0;
+    var i = 0;
+    while (i < n) {
+        var cwd = conv_cwd(i);
+        if ((cwd != 0) && (vec_len(conv_msgs(i)) > 0) && (conv_uid_peek(i) != 0)) {
+            if ((filter == 0) || (streq(cwd, filter) == 1)) {
+                var j = k;                                    # newest first: insertion by when it was last used
+                while ((j > 0) && (conv_updated(load64(idx + (j - 1) * 8)) < conv_updated(i))) { store64(idx + j * 8, load64(idx + (j - 1) * 8)); j = j - 1; }
+                store64(idx + j * 8, i);
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    _acp_result_open();
+    _acp_puts("{\"sessions\":[");
+    var e = from;
+    var shown = 0;
+    while ((e < k) && (shown < ACP_LIST_PAGE)) {
+        var ci = load64(idx + e * 8);
+        if (shown > 0) { _acp_puts(","); }
+        _acp_puts("{\"sessionId\":\"");
+        _acp_esc_c(conv_uid_peek(ci));
+        _acp_puts("\",\"cwd\":\"");
+        _acp_esc_c(conv_cwd(ci));
+        _acp_puts("\"");
+        if (conv_title(ci) != 0) { _acp_puts(",\"title\":\""); _acp_esc_c(conv_title(ci)); _acp_puts("\""); }
+        var at = iso8601(conv_updated(ci));
+        if (at != 0) { _acp_puts(",\"updatedAt\":\""); _acp_esc_c(at); _acp_puts("\""); }
+        _acp_puts("}");
+        shown = shown + 1;
+        e = e + 1;
+    }
+    _acp_puts("]");
+    if (e < k) { _acp_puts(",\"nextCursor\":\"p"); _acp_int(e); _acp_puts("\""); }
+    _acp_puts("}}");
+    _acp_send();
+    return 0;
+}
+# _acp_info_update: the session's title and when it was last used, after a prompt, for the editor's list.
+fn _acp_info_update() {
+    var ci = conv_find_uid(_acp_sid);
+    if (ci < 0) { return 0; }
+    _acp_update_open("session_info_update");
+    if (conv_title(ci) != 0) { _acp_puts(",\"title\":\""); _acp_esc_c(conv_title(ci)); _acp_puts("\""); }
+    var at = iso8601(conv_updated(ci));
+    if (at != 0) { _acp_puts(",\"updatedAt\":\""); _acp_esc_c(at); _acp_puts("\""); }
+    _acp_update_close();
+    return 0;
 }
 
 # --- a prompt turn ---------------------------------------------------------------------------------------------------------------------
@@ -719,20 +1011,20 @@ fn _acp_run_turn(text) {
 }
 fn _acp_prompt(params) {
     var sf = _acp_str_field(params, "sessionId");
-    var si = _acp_session_find(sf);
-    if (si < 0) {
-        var sc = 0;
-        if (sf != 0) { sc = _acp_cstr(sf); }
-        _acp_error_session(sc);
-        return 0;
-    }
+    var si = _acp_conv_find(sf);
+    if ((si >= 0) && (conv_cwd(si) == 0)) { si = 0 - 1; }     # a conversation no editor opened is no session
+    if (si < 0) { return _acp_no_session(sf); }
     var blocks = bayan_json_v_obj_get_by_cstr(params, "prompt");
     if ((blocks == 0) || (bayan_json_v_tag(blocks) != JTAG_ARR)) { _acp_error(ACP_E_PARAMS, "session/prompt needs a prompt array"); return 0; }
     if (_acp_prompt_text(blocks) == 0) { return 0; }
-    if (_acp_enter_cwd(load64(&_acp_sess_cwd + si * 8)) == 0) { _acp_error(ACP_E_INTERNAL, "could not enter the session's cwd"); return 0; }
+    var cwd = _fs_root_from(conv_cwd(si));                    # the store is a door too: the directory it names is checked as a client's is
+    if ((cwd == 0) || (is_dir(str_from(cwd)) == 0)) { _acp_error(ACP_E_INTERNAL, "the session's directory is gone"); return 0; }
+    if (_acp_enter_cwd(cwd) == 0) { _acp_error(ACP_E_INTERNAL, "could not enter the session's cwd"); return 0; }
+    si = _acp_conv_of(sf);
+    if (si < 0) { return _acp_no_session(sf); }
     # The id is copied already, and the prompt text is in its own buffer: the turn reads other messages through the turn arena from here on.
-    conv_switch(load64(&_acp_sess_conv + si * 8));
-    _acp_sess_cur = si;
+    conv_switch(si);
+    _acp_sid = conv_uid_of(si);
     _acp_busy = 1;
     _acp_tc_head = 0;
     _acp_tc_n = 0;
@@ -753,8 +1045,9 @@ fn _acp_prompt(params) {
         _acp_say("\n\n");
         _acp_say(why);
     }
+    _acp_info_update();                                        # 0.62.0: its title and time, for the editor's list
     _acp_busy = 0;
-    _acp_sess_cur = 0 - 1;
+    _acp_sid = 0;
     if (stop == 0) {
         _acp_error(ACP_E_INTERNAL, ev_error_text(rc, 0, hoosh_finish_known()));
         return 0;
@@ -802,7 +1095,7 @@ fn _acp_handle(v) {
     if (idv == 0) {                                           # a notification: nothing is ever answered
         if (str_eq_cstr(m, "session/cancel") == 1) {
             var sf = _acp_str_field(params, "sessionId");
-            if ((_acp_busy == 1) && (_acp_session_find(sf) == _acp_sess_cur)) { intr_signal(); }
+            if ((_acp_busy == 1) && (_acp_is_sid(sf) == 1)) { intr_signal(); }
         }
         return 0;
     }
@@ -814,13 +1107,20 @@ fn _acp_handle(v) {
     if (str_eq_cstr(m, "initialize") == 1) { return _acp_initialize(params); }
     if (_acp_ready == 0) { _acp_error(ACP_E_REQUEST, "initialize comes first"); return 0; }
     if ((params == 0) || (bayan_json_v_tag(params) != JTAG_OBJ)) {
-        if ((str_eq_cstr(m, "session/new") == 1) || (str_eq_cstr(m, "session/prompt") == 1)) {
+        if ((str_eq_cstr(m, "session/new") == 1) || (str_eq_cstr(m, "session/prompt") == 1) || (str_eq_cstr(m, "session/load") == 1) || (str_eq_cstr(m, "session/resume") == 1)) {
             _acp_error(ACP_E_PARAMS, "params must be an object");
             return 0;
         }
     }
     if (str_eq_cstr(m, "session/new") == 1) { return _acp_session_new(params); }
     if (str_eq_cstr(m, "session/prompt") == 1) { return _acp_prompt(params); }
+    if (str_eq_cstr(m, "session/load") == 1) { return _acp_session_open(params, 1); }        # 0.62.0 (ADR-0029)
+    if (str_eq_cstr(m, "session/resume") == 1) { return _acp_session_open(params, 0); }
+    if (str_eq_cstr(m, "session/list") == 1) {
+        if ((params != 0) && (bayan_json_v_tag(params) != JTAG_OBJ) && (bayan_json_v_tag(params) != JTAG_NULL)) { _acp_error(ACP_E_PARAMS, "params must be an object"); return 0; }
+        if ((params != 0) && (bayan_json_v_tag(params) == JTAG_NULL)) { params = 0; }
+        return _acp_session_list(params);
+    }
     if (str_eq_cstr(m, "authenticate") == 1) { _acp_error(ACP_E_PARAMS, "this agent advertises no auth method"); return 0; }
     _acp_error(ACP_E_METHOD, "method not found");
     return 0;
@@ -948,8 +1248,27 @@ fn acp_run() {
     intr_check_hook_set(&_acp_poll);
     net_poll_set(&_acp_wait_poll);
     exec_wait_poll_set(&_acp_wait_poll);
+    # 0.62.0 (ADR-0029): with [session].file, the editor's sessions are kept in the operator's store, so another process can list and load them. The
+    # store's active conversation is left as it was: the terminal resumes where the operator left it.
+    var sp = config_session_file();
+    if ((sp != 0) && (load8(sp) != 47)) {
+        # A relative store names one per project, from wherever the process stands, and this process moves into every session's directory: it
+        # would write every project's conversations into whichever repository it was last in.
+        emit_err("thoth acp: a relative [session].file is not used here: this process moves between projects, and would write one project's store into another. Give it an absolute path to keep sessions\n");
+        sp = 0;
+    }
+    if (sp != 0) {
+        if (sess_persist_init(sp) < 0) {
+            emit_err("thoth acp: [session].file is not used (");
+            var why = sess_persist_why();
+            if (why == 0) { why = "it could not be read"; }
+            emit_err(why);
+            emit_err("): sessions last as long as this process\n");
+        } else { sess_keep_active(conv_uid_of(conv_active())); }
+    }
     hooks_session_start();
     while (_acp_eof == 0) { _acp_pump(1000); }
+    sess_persist_finish();
     jobs_session_end();                                  # 0.60.0 (gap 13)
     hooks_session_end();
     return 0;
@@ -964,8 +1283,8 @@ fn acp_test_reset(tap) {
     _acp_ready = 0;
     _acp_eof = 0;
     _acp_busy = 0;
-    _acp_sess_n = 0;
-    _acp_sess_cur = 0 - 1;
+    _acp_sid = 0;
+    _acp_last_sid = 0;
     _acp_cwd_now = 0;
     _acp_mcp_unused = 0;
     _acp_tc_head = 0;

@@ -142,8 +142,9 @@ terminal agents that could *produce* a screenshot as well as consume one.
 ### 6 · Agent Client Protocol (ACP) server mode — **partial** (F13)
 
 `thoth acp` serves ACP v1 over stdio since 0.56.0: prompts, streaming, tool calls and permissions through
-the existing turn ([ADR-0024](../adr/0024-acp-is-a-surface-not-a-second-loop.md)). What remains is on the
-roadmap: `session/load`, diffs, slash commands, `ask_user`, config options and usage.
+the existing turn ([ADR-0024](../adr/0024-acp-is-a-surface-not-a-second-loop.md)), and since 0.62.0 sessions that are kept, listed,
+loaded and resumed ([ADR-0029](../adr/0029-an-editors-session-is-a-conversation.md)). What remains is on the roadmap: diffs, slash commands,
+`ask_user`, config options and usage.
 
 ### 7 · Git write operations / worktrees — **confirmed-missing** (F11)
 

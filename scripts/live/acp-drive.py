@@ -119,7 +119,9 @@ def schema_check(def_name, v):
         raise Bad('%s: %s' % (def_name, e))
     Client.schema_ok += 1
 
-RESULT_DEF = {'initialize': 'InitializeResponse', 'session/new': 'NewSessionResponse', 'session/prompt': 'PromptResponse'}
+RESULT_DEF = {'initialize': 'InitializeResponse', 'session/new': 'NewSessionResponse', 'session/prompt': 'PromptResponse',
+              'session/load': 'LoadSessionResponse', 'session/resume': 'ResumeSessionResponse', 'session/list': 'ListSessionsResponse'}
+ISO = __import__('re').compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
 
 def shape_block(c):
     if not isinstance(c, dict) or c.get('type') != 'text' or not isinstance(c.get('text'), str):
@@ -132,8 +134,13 @@ def shape_update(u, sessions):
     if not isinstance(up, dict) or up.get('sessionUpdate') not in UPDATES:
         raise Bad('update variant: %r' % (up,))
     v = up['sessionUpdate']
-    if v in ('agent_message_chunk', 'agent_thought_chunk'):
+    if v in ('agent_message_chunk', 'agent_thought_chunk', 'user_message_chunk'):
         shape_block(up.get('content'))
+    if v == 'session_info_update':
+        if 'title' in up and not isinstance(up['title'], str):
+            raise Bad('session_info_update title: %r' % (up,))
+        if 'updatedAt' in up and not (isinstance(up['updatedAt'], str) and ISO.match(up['updatedAt'])):
+            raise Bad('session_info_update updatedAt: %r' % (up,))
     if v in ('tool_call', 'tool_call_update'):
         if not isinstance(up.get('toolCallId'), str) or not up['toolCallId']:
             raise Bad('toolCallId: %r' % (up,))
@@ -409,12 +416,14 @@ def run(env):
     res = (r or {}).get('result', {})
     check('initialize answers version 1', res.get('protocolVersion') == 1, r)
     check('...and names the agent', res.get('agentInfo', {}).get('name') == 'thoth' and res.get('agentInfo', {}).get('version'), r)
-    check('...and promises only what it has', res.get('agentCapabilities', {}).get('loadSession') is False and res.get('agentCapabilities', {}).get('promptCapabilities', {}).get('image') is False, r)
+    caps = res.get('agentCapabilities', {})
+    check('...and offers to load, list and resume sessions (0.62.0)', caps.get('loadSession') is True and caps.get('sessionCapabilities') == {'list': {}, 'resume': {}}, r)
+    check('...and promises only what it has', caps.get('promptCapabilities', {}).get('image') is False and 'close' not in caps.get('sessionCapabilities', {}), r)
     check('...and asks no auth', res.get('authMethods') == [], r)
     r = c.request('session/new', {'cwd': 'relative/dir', 'mcpServers': []})
     check('a relative cwd is invalid params', r and r.get('error', {}).get('code') == -32602, r)
     sid = c.new_session(one)
-    check('session/new gives an id', sid.startswith('thoth-'), sid)
+    check('session/new gives an id', isinstance(sid, str) and len(sid) == 16 and all(ch in '0123456789abcdef' for ch in sid), sid)
 
     # --- a plain turn --------------------------------------------------------------------------------------------------------------
     rsp, up, _ = c.turn(sid, 'hello')
@@ -570,7 +579,7 @@ def run(env):
 
     # --- garbage -------------------------------------------------------------------------------------------------------------------
     def ping(name):
-        r = c.request('session/load', {'sessionId': 'x', 'cwd': one, 'mcpServers': []}, secs=20)
+        r = c.request('session/close', {'sessionId': 'x'}, secs=20)
         check(name, r and r.get('error', {}).get('code') == -32601, r)
     junk = [
         ('garbage', b'not json at all\n'),
@@ -662,6 +671,72 @@ def run(env):
     check('a blocking reply arrives once', text_of(up).count('hello from stub') == 1, up)
     check('...and ends end_turn', stop_of(rsp) == 'end_turn', rsp)
     c.close()
+
+    # --- sessions that outlast the process (0.62.0) ---------------------------------------------------------------------------------
+    os.makedirs(LAB + '/home3/.thoth', exist_ok=True)
+    store = LAB + '/home3/.thoth/sessions'
+    open(LAB + '/home3/.thoth/config.cyml', 'w').write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "stub-model"\nstream = true\ntimeout_ms = 20000\n[session]\nfile = "%s"\n---\n' % (PORT, store))
+    env3 = dict(HOME=LAB + '/home3', PATH='/usr/bin:/bin', PWD=LAB + '/launch')
+    c = Client(env3, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    s = c.new_session(one)
+    mark = len(c.frames)
+    rsp, up, _ = c.turn(s, 'hello')
+    info = [u for u in up if u['sessionUpdate'] == 'session_info_update']
+    check('a prompt ends by naming the session and when it was used', info and info[-1].get('title') == 'hello' and ISO.match(info[-1].get('updatedAt', '')), info)
+    rsp, up, _ = c.turn(s, 'read: only-in-one.txt')
+    check('premise: a turn with a tool', stop_of(rsp) == 'end_turn', rsp)
+    r = c.request('session/list', {})
+    lst = (r or {}).get('result', {}).get('sessions', [])
+    mine = [x for x in lst if x.get('sessionId') == s]
+    check('session/list lists it', len(mine) == 1 and mine[0].get('cwd') == one and mine[0].get('title') == 'hello' and ISO.match(mine[0].get('updatedAt', '')), r)
+    r = c.request('session/list', {'cwd': two})
+    check('...and not under another directory', r and s not in json.dumps(r['result']), r)
+    s2 = c.new_session(two)
+    r = c.request('session/list', {'cwd': two})
+    check('a session nothing was said in is not listed', r and s2 not in json.dumps(r['result']), r)
+    check('...in clean JSON-RPC', c.violations == [], c.violations[:3])
+    check('...and it exits cleanly', c.close() == 0)
+    check('the store is the operator\'s own file', os.path.exists(store) and (os.stat(store).st_mode & 0o777) == 0o600, oct(os.stat(store).st_mode) if os.path.exists(store) else 'missing')
+    c = Client(env3, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    r = c.request('session/list', {'cwd': one})
+    check('another process lists the session', r and s in json.dumps(r['result']), r)
+    c.sessions.add(s)
+    mark = len(c.frames)
+    r = c.request('session/load', {'sessionId': s, 'cwd': one, 'mcpServers': []}, secs=20)
+    ups = [f['params']['update'] for f in c.frames[mark:] if f.get('method') == 'session/update']
+    kinds = [u['sessionUpdate'] for u in ups]
+    check('...and loads it: the answer comes after the history', r and r.get('result') == {} and c.frames.index(r) > max([c.frames.index(f) for f in c.frames[mark:] if f.get('method') == 'session/update'] or [0]), (r, kinds))
+    users = [u['content']['text'] for u in ups if u['sessionUpdate'] == 'user_message_chunk']
+    check('...what the operator said, in order', users == ['hello', 'read: only-in-one.txt'], users)
+    check('...and what the model said', text_of(ups).count('hello from stub') >= 1, kinds)
+    calls = [u for u in ups if u['sessionUpdate'] == 'tool_call']
+    check('...and the tool it called, ended, with its arguments', calls and calls[0].get('kind') == 'read' and calls[0].get('status') == 'completed' and calls[0].get('rawInput') == {'path': 'only-in-one.txt'}, calls)
+    check('...and what it gave back', calls and 'the-text-of-one' in json.dumps(calls[0].get('content')), calls)
+    rsp, up, _ = c.turn(s, 'hello')
+    check('a loaded session takes a prompt', stop_of(rsp) == 'end_turn', rsp)
+    sent = __import__('re').findall(r'msgs (\d+) reply', open(LAB + '/stub.log', errors='replace').read())
+    check('...and the model reads the conversation before it', sent and int(sent[-1]) > 3, sent[-3:])
+    mark = len(c.frames)
+    r = c.request('session/resume', {'sessionId': s, 'cwd': two}, secs=20)
+    check('session/resume answers with no history', r and r.get('result') == {} and not [f for f in c.frames[mark:] if f.get('method') == 'session/update'], r)
+    r = c.request('session/load', {'sessionId': '0000000000000000', 'cwd': one, 'mcpServers': []})
+    check('loading a session nobody made is -32002', r and r.get('error', {}).get('code') == -32002, r)
+    r = c.request('session/list', {'cursor': 'not-ours'})
+    check('a cursor thoth did not give is invalid params', r and r.get('error', {}).get('code') == -32602, r)
+    check('...all in clean JSON-RPC', c.violations == [], c.violations[:3])
+    check('...and it exits cleanly', c.close() == 0)
+    # a relative store would follow the process from project to project
+    os.makedirs(LAB + '/home4/.thoth', exist_ok=True)
+    open(LAB + '/home4/.thoth/config.cyml', 'w').write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "stub-model"\n[session]\nfile = "rel-sessions"\n---\n' % PORT)
+    c = Client(dict(HOME=LAB + '/home4', PATH='/usr/bin:/bin', PWD=LAB + '/launch'), LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    s4 = c.new_session(two)
+    rsp, up, _ = c.turn(s4, 'hello')
+    c.close()
+    check('a relative [session].file is refused, and said to be', b'relative [session].file is not used' in c.err, c.err[-300:])
+    check('...so no store lands in a project', not os.path.exists(two + '/rel-sessions') and not os.path.exists(LAB + '/launch/rel-sessions'))
 
     if DAIMON:
         c = Client(env, LAB + '/launch')

@@ -45,14 +45,14 @@ fn _at_ready() {
     _at_clear();
     return 0;
 }
-# _at_session: a ready client with one session in /tmp, called S. The id is `thoth-...-1`.
+# _at_session: a ready client with one session in /tmp, called S. Its id is the conversation's (0.62.0).
 fn _at_session() {
     _at_ready();
     acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
     _at_clear();
     return 0;
 }
-fn _at_sid() { return load64(&_acp_sess_id); }
+fn _at_sid() { return _acp_last_sid; }
 # _at_prompt: session/prompt with id 7 and the blocks given as raw JSON, in the first session.
 fn _at_prompt(blocks) {
     var b = alloc(65536);
@@ -207,7 +207,8 @@ fn test_acp_routing() {
     _at_clear();
     acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":99}}");
     assert_eq(_at_has("\"protocolVersion\":1,"), 1, "an unsupported version is answered with the latest");
-    assert_eq(_at_has("\"loadSession\":false"), 1, "session/load is not advertised");
+    assert_eq(_at_has("\"loadSession\":true"), 1, "session/load is advertised (0.62.0)");
+    assert_eq(_at_has("\"sessionCapabilities\":{\"list\":{},\"resume\":{}}"), 1, "...and list and resume");
     assert_eq(_at_has("\"image\":false"), 1, "nor images");
     assert_eq(_at_has("\"authMethods\":[]"), 1, "no auth is asked for");
     assert_eq(_at_has("\"name\":\"thoth\""), 1, "agentInfo names thoth");
@@ -237,7 +238,7 @@ fn test_acp_routing() {
     acp_test_line("{\"id\":1.5,\"method\":\"initialize\"}");
     assert_eq(_at_has("-32600"), 1, "a fractional id is refused");
     _at_clear();
-    acp_test_line("{\"id\":4,\"method\":\"session/load\",\"params\":{}}");
+    acp_test_line("{\"id\":4,\"method\":\"session/close\",\"params\":{}}");
     assert_eq(_at_has("-32601"), 1, "a method that is not offered is not found");
     _at_clear();
     acp_test_line("{\"id\":4,\"method\":\"authenticate\",\"params\":{\"methodId\":\"x\"}}");
@@ -287,6 +288,8 @@ fn test_acp_routing() {
 fn test_acp_sessions() {
     test_group("acp: session/new");
     _at_ready();
+    conv_cwd(0);                                              # the store's first conversation exists before counting
+    var c0 = conv_count();
     acp_test_line("{\"id\":2,\"method\":\"session/new\"}");
     assert_eq(_at_has("-32602"), 1, "no params");
     _at_clear();
@@ -310,27 +313,24 @@ fn test_acp_sessions() {
     _at_clear();
     acp_test_line("{\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp/../tmp\",\"mcpServers\":[]}}");
     assert_eq(_at_has("-32602"), 1, "a .. in the cwd");
-    assert_eq(_acp_sess_n, 0, "...and none of those made a session");
+    assert_eq(conv_count(), c0, "...and none of those made a session");
     _at_clear();
     acp_test_line("{\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp/\",\"mcpServers\":[]}}");
-    assert_eq(_at_has("\"sessionId\":\"thoth-"), 1, "a good one answers a sessionId");
-    assert_eq(_acp_sess_n, 1, "...and makes one session");
+    assert_eq(_at_has("\"sessionId\":\""), 1, "a good one answers a sessionId");
+    assert_eq(conv_count(), c0 + 1, "...and makes one conversation");
+    assert_streq(_at_sid(), conv_uid_peek(conv_count() - 1), "...whose id is the session's");
+    assert((conv_cwd(conv_count() - 1) != 0) && (streq(conv_cwd(conv_count() - 1), "/tmp") == 1), "...and which keeps the directory");
     assert_streq(_acp_cwd_now, "/tmp", "...and the trailing slash is gone");
     var first = _at_sid();
     _at_clear();
     acp_test_line("{\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[{\"name\":\"x\"}]}}");
-    assert_eq(_acp_sess_n, 2, "a second session");
-    assert_eq(streq(first, load64(&_acp_sess_id + 8)), 0, "...with its own id");
-    assert_neq(load64(&_acp_sess_conv), load64(&_acp_sess_conv + 8), "...and its own conversation");
+    assert_eq(conv_count(), c0 + 2, "a second session");
+    assert_eq(streq(first, _at_sid()), 0, "...with its own id");
     assert_eq(_acp_mcp_unused, 1, "an offered MCP server is counted, to be announced");
-    # The cap, and a request past it.
-    while (_acp_sess_n < ACP_SESS_MAX) {
-        acp_test_line("{\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
-    }
-    _at_clear();
-    acp_test_line("{\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
-    assert_eq(_at_has("-32603"), 1, "the session table has an end");
-    assert_eq(_acp_sess_n, ACP_SESS_MAX, "...and is not overrun");
+    # 0.62.0: no table, so no end to it but memory: the hundredth session is found as the first was.
+    var k = 0;
+    while (k < 100) { acp_test_line("{\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}"); k = k + 1; }
+    assert_eq(conv_count(), c0 + 102, "a hundred more sessions");
     return 0;
 }
 
@@ -426,7 +426,7 @@ fn test_acp_turn() {
     _at_session();
     _at_script = 1;
     _at_say("x");
-    assert_eq(_at_frames(), 3, "reasoning, reply, answer");
+    assert_eq(_at_frames(), 4, "reasoning, reply, the session's title and time, answer");
     assert_eq(_at_has("\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"mull\"}"), 1, "reasoning is a thought chunk");
     assert_eq(_at_has("\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}"), 1, "the reply is a message chunk");
     var sid_at = _ui_contains(_acp_tap, _at_sid());
@@ -441,7 +441,7 @@ fn test_acp_turn() {
     _at_clear();
     _at_script = 2;
     _at_say("x");
-    assert_eq(_at_frames(), 5, "two calls, two results, the answer");
+    assert_eq(_at_frames(), 6, "two calls, two results, the session's time, the answer");
     assert_eq(_at_has("\"toolCallId\":\"call-1\",\"title\":\"read_file\",\"name\":\"read_file\",\"kind\":\"read\",\"status\":\"in_progress\""), 1, "a call says what it is");
     assert_eq(_at_has("\"locations\":[{\"path\":\"/tmp/a.txt\"}]"), 1, "a file call says where, absolutely");
     assert_eq(_at_has("\"rawInput\":{\"path\":\"a.txt\"}"), 1, "arguments go as an object");
@@ -465,7 +465,7 @@ fn test_acp_turn() {
     assert_eq(_at_has("\"id\":77,\"error\""), 1, "another request during a turn is refused under its own id");
     assert_eq(_at_has("\"id\":\"str\",\"error\""), 1, "...string ids too, initialize included");
     assert_eq(_at_has("\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}"), 1, "...and the running prompt keeps its id");
-    assert_eq(_at_frames(), 3, "...three frames, all whole");
+    assert_eq(_at_frames(), 4, "...four frames, all whole");
     _at_clear();
     _at_script = 5;
     _at_say("x");
@@ -503,7 +503,7 @@ fn test_acp_turn() {
     _at_reply_len = 5;
     # Hostile strings. Each goes through the real callbacks and has to come out as one strict frame per update.
     _acp_busy = 1;
-    _acp_sess_cur = 0;
+    _acp_sid = _at_sid();
     var evil = "a\"b\\c\nd\re\tf\x1b[31m\x01";
     _acp_on_reply(evil, strlen(evil));
     assert_eq(_at_frames(), 1, "a reply full of control bytes is one frame");
@@ -597,7 +597,7 @@ fn test_acp_permission() {
     test_group("acp: a permission answer, and what it can allow");
     _at_session();
     _acp_busy = 1;
-    _acp_sess_cur = 0;
+    _acp_sid = _at_sid();
     _at_answer("\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}");
     assert_eq(_acp_confirm("run", "ls -la"), 1, "`once` allows once");
     assert_eq(_at_has("\"method\":\"session/request_permission\""), 1, "the question is a request");
@@ -782,6 +782,368 @@ fn test_acp_seams() {
     return 0;
 }
 
+# --- 0.62.0 (ADR-0029): a session is a conversation, listed, loaded and resumed ------------------------------------------------------------
+var _ah_dirs = 0;
+# _ah_dir: an absolute directory under build/ for these tests, made if missing. `k` picks one of three.
+fn _ah_dir(k) {
+    if (_ah_dirs == 0) {
+        _ah_dirs = alloc(3 * 8);
+        var cw = alloc(4096);
+        sys_getcwd(cw, 4096);
+        xmkdir("build/.thoth_ah", 0x1c0);
+        var i = 0;
+        while (i < 3) {
+            var d = alloc(4200);
+            var o = _append_cstr_cap(d, 0, 4200, cw);
+            o = _append_cstr_cap(d, o, 4200, "/build/.thoth_ah/d");
+            o = _append_int(d, o, i);
+            store8(d + o, 0);
+            xmkdir(d, 0x1c0);
+            store64(_ah_dirs + i * 8, d);
+            i = i + 1;
+        }
+    }
+    return load64(_ah_dirs + k * 8);
+}
+# _ah_req: one request line with `id`, `method` and the params object's inside, `body`, which may hold %S for the last session's id.
+fn _ah_req(id, method, body) {
+    var b = alloc(8192);
+    var o = _append_cstr_cap(b, 0, 8192, "{\"jsonrpc\":\"2.0\",\"id\":");
+    o = _append_int(b, o, id);
+    o = _append_cstr_cap(b, o, 8192, ",\"method\":\"");
+    o = _append_cstr_cap(b, o, 8192, method);
+    o = _append_cstr_cap(b, o, 8192, "\",\"params\":{");
+    var n = strlen(body);
+    var i = 0;
+    while (i < n) {
+        if ((load8(body + i) == 37) && (load8(body + i + 1) == 83)) { o = _append_cstr_cap(b, o, 8192, _at_sid()); i = i + 2; }
+        elif ((load8(body + i) == 37) && (load8(body + i + 1) == 68)) { o = _append_cstr_cap(b, o, 8192, _ah_dir(load8(body + i + 2) - 48)); i = i + 3; }
+        else { store8(b + o, load8(body + i)); o = o + 1; i = i + 1; }
+    }
+    o = _append_cstr_cap(b, o, 8192, "}}");
+    store8(b + o, 0);
+    acp_test_line(b);
+    return 0;
+}
+fn _ah_find(h, n, needle) {
+    var m = strlen(needle);
+    var i = 0;
+    while ((i + m) <= n) { if (memeq(h + i, needle, m) == 1) { return i; } i = i + 1; }
+    return 0 - 1;
+}
+fn _ah_say(role, text) { return session_history_append(role, text, strlen(text)); }
+fn _ah_history(work) {
+    _ah_say("user", "hello there");
+    _ah_say("assistant", "hi back");
+    session_history_reason_last_set("pondering", 9);
+    session_history_tool_last_add(1, 1, "read_file", "{\"path\":\"a.txt\"}");
+    if (work == 1) { var w = "{\"role\":\"assistant\",\"content\":\"let me look\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"file body\"}"; session_history_work_last_set(w, strlen(w)); }
+    return 0;
+}
+fn _ah_count(s) {
+    var n = 0;
+    var m = strlen(s);
+    var i = 0;
+    while ((i + m) <= _acp_tapn) { if (memeq(_acp_tap + i, s, m) == 1) { n = n + 1; } i = i + 1; }
+    return n;
+}
+fn test_acp_history() {
+    test_group("acp: a session is a conversation, listed, loaded and resumed (acp.cyr, 0.62.0)");
+    _at_ready();
+    var d0 = _ah_dir(0);
+    var d1 = _ah_dir(1);
+    _ah_req(2, "session/new", "\"cwd\":\"%D0\",\"mcpServers\":[]");
+    _ah_history(1);
+    var sid = _at_sid();
+    _at_clear();
+    # list
+    _ah_req(3, "session/list", "\"cwd\":\"%D0\"");
+    assert_eq(_at_has("\"sessionId\":\""), 1, "a session with something said in it is listed");
+    assert_eq(_at_has("\"title\":\"hello there\""), 1, "...titled by its first prompt");
+    assert_eq(_at_has("\"updatedAt\":\"20"), 1, "...with when it was last used");
+    assert_eq(_at_has("\"nextCursor\""), 0, "...and no more pages");
+    assert_eq(_at_frames(), 1, "...in one frame");
+    _at_clear();
+    _ah_req(3, "session/list", "\"cwd\":\"%D1\"");
+    assert_eq(_at_has("\"sessions\":[]"), 1, "another directory has none");
+    _at_clear();
+    _ah_req(2, "session/new", "\"cwd\":\"%D1\",\"mcpServers\":[]");
+    _at_clear();
+    _ah_req(3, "session/list", "\"cwd\":\"%D1\"");
+    assert_eq(_at_has("\"sessions\":[]"), 1, "a session nothing was said in is not listed");
+    _at_clear();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/list\"}");
+    assert_eq(_at_has(sid), 1, "with no filter, every directory's");
+    _at_clear();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/list\",\"params\":null}");
+    assert_eq(_at_has("\"result\":{\"sessions\":["), 1, "null params are no filter");
+    _at_clear();
+    _ah_req(3, "session/list", "\"cwd\":\"rel\"");
+    assert_eq(_at_has("-32602"), 1, "a relative filter is refused");
+    _at_clear();
+    _ah_req(3, "session/list", "\"cursor\":\"q1\"");
+    assert_eq(_at_has("-32602"), 1, "a cursor this agent did not give is refused");
+    _at_clear();
+    _ah_req(3, "session/list", "\"cursor\":\"p\"");
+    assert_eq(_at_has("-32602"), 1, "...an empty one too");
+    _at_clear();
+    _ah_req(3, "session/list", "\"cursor\":\"p1x\"");
+    assert_eq(_at_has("-32602"), 1, "...and one with more after its number");
+    _at_clear();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/list\",\"params\":[1]}");
+    assert_eq(_at_has("-32602"), 1, "params that are not an object are refused");
+    _at_clear();
+    # pages and order, in directory 2
+    var k = 0;
+    while (k < (ACP_LIST_PAGE + 5)) {
+        _ah_req(2, "session/new", "\"cwd\":\"%D2\",\"mcpServers\":[]");
+        _ah_say("user", "q");
+        store64(_conv_at(conv_active()) + 24, 1000 + k);
+        k = k + 1;
+    }
+    var newest = _at_sid();
+    _at_clear();
+    _ah_req(3, "session/list", "\"cwd\":\"%D2\"");
+    assert_eq(_ah_count("\"sessionId\""), ACP_LIST_PAGE, "a page holds ACP_LIST_PAGE sessions");
+    assert_eq(_at_has("\"nextCursor\":\"p50\""), 1, "...and names the next");
+    assert((_at_pos(newest) >= 0) && (_at_pos(newest) < _at_pos("\"updatedAt\":\"1970-01-01T00:17:33Z\"")), "newest first");
+    _at_clear();
+    _ah_req(3, "session/list", "\"cwd\":\"%D2\",\"cursor\":\"p50\"");
+    assert_eq(_ah_count("\"sessionId\""), 5, "the next page holds the rest");
+    assert_eq(_at_has("\"nextCursor\""), 0, "...and is the last");
+    _at_clear();
+    # load: the history as the updates a live turn sends
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/load\",\"params\":{\"sessionId\":\"nope\",\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("-32002"), 1, "an id no conversation has is no session");
+    _at_clear();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/load\",\"params\":{\"sessionId\":\"0000000000000000\",\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("-32002"), 1, "...one as long as a real id, too");
+    _at_clear();
+    var lb = alloc(4096);
+    var lo = _append_cstr_cap(lb, 0, 4096, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/load\",\"params\":{\"sessionId\":\"");
+    lo = _append_cstr_cap(lb, lo, 4096, sid);
+    var tail = _append_cstr_cap(lb, lo, 4096, "\",\"cwd\":\"/tmp\"}}");
+    store8(lb + tail, 0);
+    acp_test_line(lb);
+    assert_eq(_at_has("-32602"), 1, "a load without mcpServers is refused");
+    _at_clear();
+    tail = _append_cstr_cap(lb, lo, 4096, "\",\"cwd\":\"tmp\",\"mcpServers\":[]}}");
+    store8(lb + tail, 0);
+    acp_test_line(lb);
+    assert_eq(_at_has("-32602"), 1, "...and a relative cwd");
+    _at_clear();
+    tail = _append_cstr_cap(lb, lo, 4096, "\",\"cwd\":\"");
+    tail = _append_cstr_cap(lb, tail, 4096, d0);
+    tail = _append_cstr_cap(lb, tail, 4096, "\",\"mcpServers\":[]}}");
+    store8(lb + tail, 0);
+    acp_test_line(lb);
+    assert(_at_frames() >= 6, "a load is strict frames, one an update");
+    var pu = _at_pos("\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hello there\"}");
+    var pt = _at_pos("\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"pondering\"}");
+    var ps = _at_pos("\"text\":\"let me look\"");
+    var pc = _at_pos("\"toolCallId\":\"past-1-0\",\"title\":\"read_file\",\"name\":\"read_file\",\"kind\":\"read\",\"status\":\"completed\"");
+    var pr = _at_pos("\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hi back\"}");
+    var pe = _at_pos("\"id\":9,\"result\":{}");
+    assert(pu >= 0, "what the operator said is replayed as theirs");
+    assert((pu < pt) && (pt < ps) && (ps < pc) && (pc < pr) && (pr < pe), "...then the thinking, the words beside the call, the call, the reply, and the answer last");
+    assert_eq(_at_has("\"rawInput\":{\"path\":\"a.txt\"}"), 1, "the call keeps the arguments it was made with");
+    assert_eq(_at_has("\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"file body\"}}]"), 1, "...and what it gave back");
+    assert_eq(_at_has("\"locations\":[{\"path\":\""), 1, "...and where it looked");
+    assert_eq(_ah_count(sid), 5, "every update names the session");
+    assert((conv_cwd(conv_active()) != 0) && (streq(conv_cwd(conv_active()), d0) == 1), "the session takes the directory it is loaded in");
+    _at_clear();
+    # a reply whose rounds are not kept replays from the short record
+    _ah_req(2, "session/new", "\"cwd\":\"%D1\",\"mcpServers\":[]");
+    _ah_say("user", "run it");
+    _ah_say("assistant", "it failed");
+    session_history_tool_last_add(1, 0, "shell", "ls -la");
+    session_history_tool_last_add(0, 1, "edit", "a refused edit");
+    _at_clear();
+    _ah_req(9, "session/load", "\"sessionId\":\"%S\",\"cwd\":\"%D1\",\"mcpServers\":[]");
+    assert_eq(_at_has("\"toolCallId\":\"past-1-0\",\"title\":\"shell\",\"name\":\"shell\",\"kind\":\"execute\",\"status\":\"failed\""), 1, "a call that failed, from the short record");
+    assert_eq(_at_has("\"rawInput\":\"ls -la\""), 1, "...its arguments as the text kept");
+    assert_eq(_at_has("\"toolCallId\":\"past-1-1\",\"title\":\"edit\",\"name\":\"edit\",\"kind\":\"edit\",\"status\":\"failed\""), 1, "a call that was refused reads as failed");
+    assert(_at_frames() > 0, "...in strict frames");
+    _at_clear();
+    # hostile history: what the model or the operator said cannot break a frame
+    _ah_req(2, "session/new", "\"cwd\":\"%D1\",\"mcpServers\":[]");
+    var evil = "x\"}}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\r\x1b[2J\x01";
+    _ah_say("user", evil);
+    _ah_say("assistant", evil);
+    _at_clear();
+    _ah_req(9, "session/load", "\"sessionId\":\"%S\",\"cwd\":\"%D1\",\"mcpServers\":[]");
+    assert_eq(_at_frames(), 3, "a history of hostile bytes is two strict updates and the answer");
+    _at_clear();
+    # resume: the same, without the history
+    _ah_req(9, "session/resume", "\"sessionId\":\"nope\",\"cwd\":\"%D1\"");
+    assert_eq(_at_has("-32002"), 1, "resuming no session is refused");
+    _at_clear();
+    var rb = alloc(4096);
+    var ro = _append_cstr_cap(rb, 0, 4096, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"");
+    ro = _append_cstr_cap(rb, ro, 4096, sid);
+    ro = _append_cstr_cap(rb, ro, 4096, "\",\"cwd\":\"");
+    ro = _append_cstr_cap(rb, ro, 4096, d1);
+    ro = _append_cstr_cap(rb, ro, 4096, "\"}}");
+    store8(rb + ro, 0);
+    acp_test_line(rb);
+    assert_eq(_at_has("\"id\":9,\"result\":{}"), 1, "a resume answers, mcpServers or not");
+    assert_eq(_at_has("session/update"), 0, "...and replays nothing");
+    assert((conv_cwd(conv_find_uid(sid)) != 0) && (streq(conv_cwd(conv_find_uid(sid)), d1) == 1), "...and the session takes the new directory");
+    _at_clear();
+    # a conversation no editor opened is no session
+    var bare = conv_new();
+    var bid = conv_uid_of(bare);
+    var pb = alloc(4096);
+    var po = _append_cstr_cap(pb, 0, 4096, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"");
+    po = _append_cstr_cap(pb, po, 4096, bid);
+    po = _append_cstr_cap(pb, po, 4096, "\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}");
+    store8(pb + po, 0);
+    acp_test_line(pb);
+    assert_eq(_at_has("-32002"), 1, "a prompt to a conversation with no directory is refused");
+    _at_clear();
+    # a prompt ends with the session's title and time, for the editor's list
+    var qb = alloc(4096);
+    var qo = _append_cstr_cap(qb, 0, 4096, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"");
+    qo = _append_cstr_cap(qb, qo, 4096, sid);
+    qo = _append_cstr_cap(qb, qo, 4096, "\",\"prompt\":[{\"type\":\"text\",\"text\":\"again\"}]}}");
+    store8(qb + qo, 0);
+    acp_test_line(qb);
+    var pi = _at_pos("\"sessionUpdate\":\"session_info_update\",\"title\":\"hello there\",\"updatedAt\":\"");
+    assert(pi >= 0, "a prompt says the session's title and when it was used");
+    assert(pi < _at_pos("\"stopReason\""), "...before its answer");
+    assert_eq(_acp_sid, 0, "...and runs in no session once answered");
+    _at_clear();
+    return 0;
+}
+
+# The store: a session made by one process is listed and loaded by another, and keeps its directory and time across a restart.
+fn test_acp_store() {
+    test_group("acp: sessions in the operator's [session].file (acp.cyr + session.cyr, 0.62.0)");
+    #ifdef CYRIUS_TARGET_WIN
+    return 0;
+    #endif
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    var p = "build/.thoth_ah/store";
+    xunlink(p); xunlink("build/.thoth_ah/store.lock");
+    session_reset(); session_history_clear(); _sess_path = 0;
+    assert_eq(sess_persist_init(p), 0, "premise: a fresh store binds");
+    _at_ready();
+    var home = conv_uid_of(conv_active());
+    sess_keep_active(home);
+    sess_persist_save();
+    var pid = sys_fork();
+    if (pid == 0) {
+        _ah_req(2, "session/new", "\"cwd\":\"%D0\",\"mcpServers\":[]");
+        _ah_say("user", "from the other editor");
+        _ah_say("assistant", "noted");
+        store64(_conv_at(conv_active()) + 24, 4242);
+        sess_persist_save();
+        sys_exit_group(0);
+    }
+    var st[4];
+    sys_waitpid(pid, &st, 0);
+    _at_clear();
+    _ah_req(3, "session/list", "\"cwd\":\"%D0\"");
+    assert_eq(_at_has("\"title\":\"from the other editor\""), 1, "a session another process made is listed");
+    assert_eq(_at_has("\"updatedAt\":\"1970-01-01T01:10:42Z\""), 1, "...with the time it kept");
+    _at_clear();
+    var ci = 0 - 1;
+    var i = 0;
+    while (i < conv_count()) { if ((conv_title(i) != 0) && (streq(conv_title(i), "from the other editor") == 1)) { ci = i; } i = i + 1; }
+    assert(ci >= 0, "premise: it is in this process's store now");
+    var their = conv_uid_peek(ci);
+    var lb = alloc(4096);
+    var lo = _append_cstr_cap(lb, 0, 4096, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/load\",\"params\":{\"sessionId\":\"");
+    lo = _append_cstr_cap(lb, lo, 4096, their);
+    lo = _append_cstr_cap(lb, lo, 4096, "\",\"cwd\":\"");
+    lo = _append_cstr_cap(lb, lo, 4096, _ah_dir(0));
+    lo = _append_cstr_cap(lb, lo, 4096, "\",\"mcpServers\":[]}}");
+    store8(lb + lo, 0);
+    acp_test_line(lb);
+    assert_eq(_at_has("\"text\":\"from the other editor\""), 1, "...and loads, with its history");
+    _at_clear();
+    sess_persist_save();
+    # the other process goes on with it, somewhere else: its directory and time come over with its words
+    pid = sys_fork();
+    if (pid == 0) {
+        var oc = conv_find_uid(their);
+        conv_switch(oc);
+        _ah_say("user", "and more");
+        conv_set_cwd(oc, _ah_dir(1));
+        store64(_conv_at(oc) + 24, 5555);
+        sess_persist_save();
+        sys_exit_group(0);
+    }
+    sys_waitpid(pid, &st, 0);
+    sess_persist_save();
+    assert((conv_cwd(conv_find_uid(their)) != 0) && (streq(conv_cwd(conv_find_uid(their)), _ah_dir(1)) == 1), "a session another process moved on takes its new directory");
+    assert_eq(conv_updated(conv_find_uid(their)), 5555, "...and its time");
+    store64(_conv_at(conv_find_uid(their)) + 24, 4242);
+    conv_set_cwd(conv_find_uid(their), _ah_dir(0));
+    sess_persist_save();
+    # a load with no list before it looks at the store itself
+    pid = sys_fork();
+    if (pid == 0) {
+        _ah_req(2, "session/new", "\"cwd\":\"%D2\",\"mcpServers\":[]");
+        _ah_say("user", "made while nobody listed");
+        sess_persist_save();
+        sys_exit_group(0);
+    }
+    sys_waitpid(pid, &st, 0);
+    var fresh = 0;
+    var fb = alloc(65536);
+    var fsz = file_read_all(p, fb, 65535);
+    if (fsz > 0) {
+        store8(fb + fsz, 0);
+        var at = _ah_find(fb, fsz, "made while nobody listed");
+        var u = at;                                           # the title is in its CONV header, and its id is the first UID after it
+        while ((u >= 0) && ((u + 23) < fsz) && (memeq(fb + u, "UID\t16\n", 7) == 0)) { u = u + 1; }
+        if ((at > 0) && (u >= 0) && ((u + 23) < fsz)) { fresh = alloc(17); memcpy(fresh, fb + u + 7, 16); store8(fresh + 16, 0); }
+    }
+    assert(fresh != 0, "premise: the other process's session is in the store's file");
+    assert_eq(conv_find_uid(fresh), 0 - 1, "premise: this process has not read it");
+    var fl = alloc(4096);
+    var flo = _append_cstr_cap(fl, 0, 4096, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/load\",\"params\":{\"sessionId\":\"");
+    flo = _append_cstr_cap(fl, flo, 4096, fresh);
+    flo = _append_cstr_cap(fl, flo, 4096, "\",\"cwd\":\"");
+    flo = _append_cstr_cap(fl, flo, 4096, _ah_dir(2));
+    flo = _append_cstr_cap(fl, flo, 4096, "\",\"mcpServers\":[]}}");
+    store8(fl + flo, 0);
+    _at_clear();
+    acp_test_line(fl);
+    assert_eq(_at_has("\"text\":\"made while nobody listed\""), 1, "a session made since this process last looked loads all the same");
+    _at_clear();
+    # a restart: the directory, the time and the active conversation come back
+    session_reset(); session_history_clear(); _sess_path = 0; sess_keep_active(0);
+    assert(sess_persist_init(p) > 0, "premise: the store binds again");
+    var back = conv_find_uid(their);
+    assert(back >= 0, "the session is in the store");
+    assert((conv_cwd(back) != 0) && (streq(conv_cwd(back), _ah_dir(0)) == 1), "...with its directory");
+    assert_eq(conv_updated(back), 4242, "...and its time");
+    assert_streq(conv_uid_peek(conv_active()), home, "the store's active conversation is the one it was before the editor came");
+    session_reset(); session_history_clear(); _sess_path = 0;
+    # the frames are a door: a directory that is not absolute, and a time that is not digits, are left out
+    var good = "THOTH-SESSION-2\t0\nCONV\t1\nt\nUID\t16\n0123456789abcdef\nCWD\t4\n/tmp\nuser\t2\nhi\nAT\t2\n77\n";
+    xunlink(p);
+    file_write_all(p, good, strlen(good));
+    sys_chmod(p, 384);                                        # the operator's own: a store anyone else can read is refused
+    sess_persist_init(p);
+    assert((conv_cwd(0) != 0) && (streq(conv_cwd(0), "/tmp") == 1), "a stored directory loads");
+    assert_eq(conv_updated(0), 77, "...and a stored time");
+    session_reset(); session_history_clear(); _sess_path = 0;
+    var bad = "THOTH-SESSION-2\t0\nCONV\t1\nt\nUID\t16\nfedcba9876543210\nCWD\t7\nrel/dir\nuser\t2\nhi\nAT\t3\n12a\n";
+    xunlink(p);
+    file_write_all(p, bad, strlen(bad));
+    sys_chmod(p, 384);
+    sess_persist_init(p);
+    assert_eq(conv_cwd(0), 0, "a relative directory in the store is left out");
+    assert(conv_updated(0) > 1000, "...and a time that is not digits");
+    session_reset(); session_history_clear(); _sess_path = 0;
+    xunlink(p); xunlink("build/.thoth_ah/store.lock");
+    out_mode_set(sv_mode);
+    return 0;
+}
+
 fn test_acp() {
     test_acp_scan();
     test_acp_routing();
@@ -790,6 +1152,8 @@ fn test_acp() {
     test_acp_turn();
     test_acp_permission();
     test_acp_seams();
+    test_acp_history();     # 0.62.0
+    test_acp_store();
     _acp_turn_fn = 0;
     return 0;
 }
