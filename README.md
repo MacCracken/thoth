@@ -8,7 +8,7 @@ and iterates. Its signature move is being a **model-switching scribe** — it ca
 switch the backing model mid-session, routing a turn to a different LLM, tier,
 or provider when that serves the work.
 
-> **Status: 0.62.2 (pre-1.0).** The full AGNOS spine is wired, the agentic loop closes, and thoth reads *and
+> **Status: 0.62.3 (pre-1.0).** The full AGNOS spine is wired, the agentic loop closes, and thoth reads *and
 > writes* code. **It also runs on AGNOS** — the `--agnos` ELF loads and executes in ring 3 on the real kernel
 > (`./scripts/agnos-run.sh`). Real and usable daily; SemVer `0.x` while the surface still moves.
 
@@ -65,8 +65,8 @@ through the *same* gate, hook, jail and audit chain as the parent's — there is
 ([ADR-0018](docs/adr/0018-subagent-delegation-scoped-child-context.md)).
 
 **Ask-me-back.** With `[ask].enabled`, the model can stop mid-turn and ask you a question — suggested
-answers plus a free-text field — on the TUI, the desktop GUI or the line REPL; one-shot degrades
-honestly rather than blocking ([ADR-0020](docs/adr/0020-ask-user-the-tool-that-runs-toward-the-operator.md)).
+answers plus a free-text field — on the TUI, the desktop GUI, the line REPL, or as a form in an editor
+that renders them; one-shot degrades honestly rather than blocking ([ADR-0020](docs/adr/0020-ask-user-the-tool-that-runs-toward-the-operator.md)).
 
 **Security you can point at.** A t-ron-gated tool spine with a fail-closed confirm when no policy is loaded;
 **`[redact]`** strips secrets from tool results before they reach the feed, the transcript or the next
@@ -97,7 +97,7 @@ Memory layers the same way. What grants the model authority, bounds its spend or
 (`[shell].allow`, `[project].read_roots`, `[budget]`, `[pricing]`, `[hoosh].reasoning` / `max_tokens`, `[guard]`,
 `[redact]`, `[subagent]`) the local layer may only *tighten*, while `[shell].deny` unions and the authority keys are
 global-only ([ADR-0021](docs/adr/0021-authority-keys-are-global-only.md)) — authority never accumulates from the
-less-trusted side. Multi-target (re-measured at 0.62.2 on the 6.7.24 pin, a real turn, the hostile pass and the TUI on AGNOS included): x86_64 Linux ships;
+less-trusted side. Multi-target (re-measured at 0.62.3 on the 6.7.24 pin, a real turn, the hostile pass and the TUI on AGNOS included): x86_64 Linux ships;
 aarch64 Linux builds, all five test suites and the desktop window verified under `qemu-aarch64`; **AGNOS builds *and runs*** — the cross-built ELF loads and executes in ring 3 on
 the real kernel under QEMU (`./scripts/agnos-run.sh`), with the rich TUI on the console over agnsh (`--tui`); **macOS builds and runs** on Apple Silicon at the line tier
 (no BSD termios peer yet, so no rich TUI; the desktop window is Wayland, on Linux), with its full test suite passing natively; Windows is staged on POSIX-only paths in two vendored bundles (t-ron's signal half and parts of sit), none of which thoth

@@ -186,6 +186,7 @@ class Client:
         self.next = 1000
         self.violations = []
         self.sent = {}
+        self.forms = False
         os.set_blocking(self.p.stdout.fileno(), False)
         os.set_blocking(self.p.stderr.fileno(), False)
 
@@ -254,6 +255,18 @@ class Client:
                 if not pp['options'] or any(o['kind'] not in OPTKINDS or not o['name'] or not o['optionId'] for o in pp['options']):
                     raise Bad('permission options')
                 schema_check('RequestPermissionRequest', m['params'])
+            elif m.get('method') == 'elicitation/create' and self.forms:      # 0.62.3: only to a client that said it renders forms
+                pp = m['params']
+                if pp['sessionId'] not in self.sessions or pp['mode'] != 'form' or not isinstance(pp['message'], str) or not pp['message']:
+                    raise Bad('elicitation: %r' % (pp,))
+                props = pp['requestedSchema']['properties']
+                if pp['requestedSchema']['type'] != 'object' or set(props) - {'choice', 'answer'} or props['answer']['type'] != 'string':
+                    raise Bad('elicitation schema: %r' % (pp['requestedSchema'],))
+                schema_check('CreateElicitationRequest', pp)
+            elif m.get('method') == '$/cancel_request' and self.forms:
+                if 'id' in m or not isinstance(m['params'].get('requestId'), int):
+                    raise Bad('cancel_request: %r' % (m,))
+                schema_check('CancelRequestNotification', m['params'])
             elif 'method' in m:
                 raise Bad('a method thoth should not send: %s' % m['method'])
             elif 'result' not in m and 'error' not in m:
@@ -307,8 +320,10 @@ class Client:
                    'params': {'sessionId': sid, 'prompt': [{'type': 'text', 'text': text}]}})
         return self.next
 
-    def turn(self, sid, text, answer=None, secs=30):
-        """Run one prompt. `answer` picks the reply to a permission request: an optionId, 'cancelled', or a raw result. Returns (response, updates, permission requests)."""
+    def turn(self, sid, text, answer=None, secs=30, form=None):
+        """Run one prompt. `answer` picks the reply to a permission request: an optionId, 'cancelled', or a raw result. `form` is the result
+        sent to a question's form, and the forms are then in self.asked. Returns (response, updates, permission requests)."""
+        self.asked = []
         mark = len(self.frames)
         rid = self.prompt_async(sid, text)
         perms = []
@@ -327,6 +342,10 @@ class Client:
                         self.send({'jsonrpc': '2.0', 'id': f['id'], **answer})
                     elif answer:
                         self.send({'jsonrpc': '2.0', 'id': f['id'], 'result': {'outcome': {'outcome': 'selected', 'optionId': answer}}})
+                elif f.get('method') == 'elicitation/create':
+                    self.asked.append(f)
+                    if form is not None:
+                        self.send({'jsonrpc': '2.0', 'id': f['id'], 'result': form})
                 elif f.get('id') == rid and 'method' not in f:
                     resp = f
             if resp is None:
@@ -813,6 +832,63 @@ def run(env):
     c.close()
     check('a relative [session].file is refused, and said to be', b'relative [session].file is not used' in c.err, c.err[-300:])
     check('...so no store lands in a project', not os.path.exists(two + '/rel-sessions') and not os.path.exists(LAB + '/launch/rel-sessions'))
+
+    # --- the model's question, as a form (0.62.3) --------------------------------------------------------------------------------------
+    os.makedirs(LAB + '/home5/.thoth', exist_ok=True)
+    open(LAB + '/home5/.thoth/config.cyml', 'w').write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "stub-model"\n[ask]\nenabled = true\n---\n' % PORT)
+    env5 = dict(HOME=LAB + '/home5', PATH='/usr/bin:/bin', PWD=LAB + '/launch')
+    FORMS = {'protocolVersion': 1, 'clientCapabilities': {'elicitation': {'form': {}}}}
+    ASK = 'round: [["ask_user", {"question": "Which way?", "options": ["left", "right"]}]]'
+    FREE = 'round: [["ask_user", {"question": "What name?"}]]'
+    def told():
+        """What the model read as the last tool result."""
+        got = [l for l in open(LAB + '/stub.log', errors='replace') if l.startswith('TOOLRESULT')]
+        return got[-1] if got else ''
+    def shown(up):
+        done = [u for u in up if u['sessionUpdate'] == 'tool_call_update']
+        return (done[-1]['status'], json.dumps(done[-1].get('content'))) if done else (None, '')
+    c = Client(env5, LAB + '/launch')
+    c.forms = True
+    c.request('initialize', FORMS)
+    s = c.new_session(one)
+    rsp, up, perms = c.turn(s, ASK, form={'action': 'accept', 'content': {'choice': '2'}})
+    pp = c.asked[0]['params'] if c.asked else {}
+    calls = [u for u in up if u['sessionUpdate'] == 'tool_call']
+    check("the model's question reaches the editor as one form", len(c.asked) == 1 and pp.get('message') == 'Which way?' and perms == [], c.asked)
+    check('...tied to the call that asked', calls and pp.get('toolCallId') == calls[0]['toolCallId'], (pp.get('toolCallId'), calls))
+    check('...with its options to pick from, and a free answer', [o['title'] for o in pp.get('requestedSchema', {}).get('properties', {}).get('choice', {}).get('oneOf', [])] == ['left', 'right'] and 'answer' in pp['requestedSchema']['properties'], pp)
+    check('...and the choice goes back to the model as its words', 'right' in told() and 'left' not in told(), told())
+    check('...and is shown on the call', shown(up)[0] == 'completed' and 'right' in shown(up)[1], shown(up))
+    rsp, up, _ = c.turn(s, FREE, form={'action': 'accept', 'content': {'answer': 'Ptah, not Thoth'}})
+    check('a typed answer goes back as typed', 'Ptah, not Thoth' in told() and stop_of(rsp) == 'end_turn', told())
+    secret = 'AKIA' + 'IOSFODNN7' + 'EXAMPLE'
+    rsp, up, _ = c.turn(s, FREE, form={'action': 'accept', 'content': {'answer': 'use ' + secret + ' for it'}})
+    check('a key typed by mistake does not reach the model', secret not in told() and 'use ' in told(), told())
+    check("...nor the editor's record of the call", secret not in shown(up)[1] and 'use ' in shown(up)[1], shown(up))
+    rsp, up, _ = c.turn(s, ASK, form={'action': 'decline'})
+    check('a question declined is said to be, and the turn goes on', 'declined to answer' in told() and shown(up)[0] == 'failed' and stop_of(rsp) == 'end_turn', (told(), shown(up)))
+    mark = len(c.frames)
+    rid = c.prompt_async(s, FREE)
+    q = c.wait(lambda f: f.get('method') == 'elicitation/create', 15, mark)
+    c.send({'jsonrpc': '2.0', 'method': 'session/cancel', 'params': {'sessionId': s}})
+    r = c.wait(lambda f: f.get('id') == rid and 'method' not in f, 10, mark)
+    check('a stop with the form up ends the turn', q and stop_of(r) == 'cancelled', r)
+    downs = [f for f in c.frames[mark:] if f.get('method') == '$/cancel_request']
+    check('...and tells the editor to take that form down', q and len(downs) == 1 and downs[0]['params'].get('requestId') == q['id'], downs)
+    c.send({'jsonrpc': '2.0', 'id': q['id'] if q else 0, 'result': {'action': 'accept', 'content': {'answer': 'too late'}}})
+    rsp, up, _ = c.turn(s, FREE, form={'action': 'accept', 'content': {'answer': 'in time'}})
+    check('...and an answer that comes after it answers nothing', 'in time' in told() and 'too late' not in told(), told())
+    check('...all in clean JSON-RPC', c.violations == [], c.violations[:3])
+    mark = len(c.frames)
+    c.prompt_async(s, FREE)
+    c.wait(lambda f: f.get('method') == 'elicitation/create', 15, mark)
+    check('an editor that leaves with the form up ends the process cleanly', c.close() == 0, c.err[-300:])
+    c = Client(env5, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1, 'clientCapabilities': {'elicitation': {'form': None, 'url': {}}}})
+    s = c.new_session(one)
+    rsp, up, _ = c.turn(s, FREE, secs=15)
+    check('an editor without forms is sent none, and the model is told nobody could be asked', 'nobody could be asked' in told() and stop_of(rsp) == 'end_turn' and c.violations == [], (told(), c.violations[:2]))
+    c.close()
 
     if DAIMON:
         c = Client(env, LAB + '/launch')

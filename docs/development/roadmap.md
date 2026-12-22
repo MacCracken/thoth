@@ -131,7 +131,6 @@ None is scheduled. The next batch takes the number 23.
 `thoth acp` serves prompts, streaming, tool calls and permissions over stdio ([guide](../guides/acp.md), [ADR-0024](../adr/0024-acp-is-a-surface-not-a-second-loop.md)).
 The rest of the arc, in the order an editor feels it. **Gate:** none.
 
-- **`ask_user` through elicitation**, stable in v1 since July 2026.
 - **Config options**: model and persona switching, which is thoth's signature, as `config_option_update`. ACP is retiring modes, so no `current_mode_update`.
 - **`usage_update`**: context use and cost, from the tally the status bar has.
 - **The editor's `fs/*` and `terminal/*`** last, if at all: the v2 preview (2026-11-20) removes them.

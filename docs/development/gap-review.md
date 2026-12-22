@@ -144,8 +144,8 @@ terminal agents that could *produce* a screenshot as well as consume one.
 `thoth acp` serves ACP v1 over stdio since 0.56.0: prompts, streaming, tool calls and permissions through
 the existing turn ([ADR-0024](../adr/0024-acp-is-a-surface-not-a-second-loop.md)), and since 0.62.0 sessions that are kept, listed,
 loaded and resumed ([ADR-0029](../adr/0029-an-editors-session-is-a-conversation.md)), and since 0.62.1 an edit's diff in its permission
-request and on its call, and since 0.62.2 the slash commands that make sense in an editor. What remains is on the roadmap: `ask_user`, config
-options and usage.
+request and on its call, since 0.62.2 the slash commands that make sense in an editor, and since 0.62.3 the model's questions as forms. What remains is on the
+roadmap: config options and usage.
 
 ### 7 · Git write operations / worktrees — **confirmed-missing** (F11)
 

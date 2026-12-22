@@ -232,13 +232,14 @@ def main():
     stores = store_homes()
     repos = repo_homes()
     # An ACP session: its directory holds a file that the directory thoth is launched from does not, so reading it proves the cwd moved.
-    acph = home("acp", extra='\n[edit]\nenabled = true\n')
+    acph = home("acp", extra='\n[edit]\nenabled = true\n[ask]\nenabled = true\n')
     put(acph + "/work/only-here.txt", "THE-SESSION-DIRECTORY-FILE\n")
     tool("acp_read", "read_file", {"path": "only-here.txt"})
     tool("acp_make", "create_file", {"path": "acp-made.txt", "content": "MADE-WITH-PERMISSION\n"})
     tool("acp_no", "create_file", {"path": "acp-no.txt", "content": "MADE-WITHOUT-PERMISSION\n"})
     tool("acp_read_made", "read_file", {"path": "acp-made.txt"})
     tool("acp_read_no", "read_file", {"path": "acp-no.txt"})
+    tool("acp_ask", "ask_user", {"question": "Which way?", "options": ["north", "south-by-form"]})
     json.dump(TOOLS, open(WORK + "/tools.json", "w"))
     r = sh("cyrius", "build", "--agnos", "hostile.cyr", WORK + "/launcher", cwd=REPO + "/tests/agnos", capture_output=True)
     if r.returncode != 0:
@@ -300,7 +301,7 @@ def main():
                 return '{"jsonrpc":"2.0","id":%d,"result":{"outcome":{"outcome":"selected","optionId":"%s"}}}' % (i, opt)
             END = '"stopReason":"end_turn"'
             steps = [
-                req(1, "initialize", {"protocolVersion": 1}), '"protocolVersion":1',
+                req(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {"elicitation": {"form": {}}}}), '"protocolVersion":1',
                 req(2, "session/new", {"cwd": acph + "/work", "mcpServers": []}), '"sessionId":"',
                 prompt(3, idx["comments"][0]), END,
                 prompt(4, idx["acp_read"][0]), END,
@@ -313,6 +314,8 @@ def main():
                 prompt(7, idx["acp_no"][0]), "session/request_permission",
                 answer(2, "reject"), '"status":"failed"',
                 prompt(8, idx["acp_read_no"][0]), END,
+                prompt(17, idx["acp_ask"][0]), '"method":"elicitation/create"',      # 0.62.3: the model's question is a form, and its answer goes back
+                '{"jsonrpc":"2.0","id":3,"result":{"action":"accept","content":{"choice":"2"}}}', END,
                 req(13, "session/list", {}), '"sessions":[{"sessionId":"',          # 0.62.0: the session is listed, and its history replays
                 '{"jsonrpc":"2.0","id":14,"method":"session/load","params":{%s,"cwd":"%s","mcpServers":[]}}' % (sess, acph + "/work"), '"sessionUpdate":"user_message_chunk"',
                 '{"jsonrpc":"2.0","id":15,"method":"session/resume","params":{%s,"cwd":"%s"}}' % (sess, acph + "/work"), '"id":15,"result":{}',
@@ -433,6 +436,7 @@ ring3_seed_boot "{WORK}/H.img" "{WORK}/serial.log" "HOSTILE DONE" {BOOT_S} "{WOR
         if "FRAGMENT acp" in text: flagged.append(("acp", "stdout ended in a partial frame"))
         blob = json.dumps(frames)
         if "THE-SESSION-DIRECTORY-FILE" not in blob: flagged.append(("acp", "the session's directory was not used"))
+        if '"text": "south-by-form"' not in blob: flagged.append(("acp", "the form's answer did not come back on the call that asked"))
         if "MADE-WITH-PERMISSION" not in blob: flagged.append(("acp", "an allowed create did not happen"))
         if disk(acph + "/work/acp-made.txt") != "MADE-WITH-PERMISSION\n": flagged.append(("acp", "the allowed file is not on disk in the session's directory"))
         if disk(acph + "/work/acp-no.txt"): flagged.append(("acp", "a rejected create was written"))

@@ -33,6 +33,7 @@ project it was in last ([ADR-0029](../adr/0029-an-editors-session-is-a-conversat
 | Mention a file in the session's directory | The file attached, as an `@mention` typed in the TUI would be |
 | Let the model use a tool | A tool call with its kind, its location and its arguments, then its result |
 | Reach a gated action | A permission request: allow once, allow for this session, or reject |
+| Let the model ask you something | A form with the question: pick a suggested answer, or type your own. Needs `[ask].enabled`, and an editor that renders forms |
 | Let the model change a file | The permission request shows the change as a diff, and the finished call shows it again. A file over 1 MiB is named instead |
 | Press stop | The turn ends `cancelled`. A running command is stopped |
 | Open the history | Every session with something said in it, newest first, with its title (its first prompt) and when it was last used |
@@ -63,6 +64,9 @@ model as text. Commands that switch or delete conversations, or do what the edit
 **What a permission answer means.** Only choosing an offered option allows anything. Dismissing the dialog, an error, or the editor going away
 denies. "For this session" covers that exact action, like `a` in the TUI.
 
+**What a form's answer means.** The model reads what you type or pick, and it stays in the conversation, so put no password or key in it. Declining or dismissing the form
+tells the model you did not answer, and it goes on with an assumption it states. Pressing stop takes the form down with the turn. An editor that does not offer forms is sent none.
+
 **What each stop reason means.**
 
 | Stop reason | Why |
@@ -81,7 +85,6 @@ A turn that failed, or came back with no reply and no reason, is a JSON-RPC erro
 - Sessions are not closed or deleted from the editor. `/delete` in the terminal removes one. A session nothing was said in is not kept.
 - Reading through the editor's buffers (`fs/*`) and showing commands in its terminal (`terminal/*`) are not used. thoth reads the disk and runs
   commands itself.
-- The model's `ask_user` question has no route here and tells the model so.
 - **`mcpServers` from the editor are not connected.** thoth's tools come from daimon. It says so once, at the session's first prompt.
 - One prompt runs at a time per process. Another request during a turn is refused with `-32603` until you cancel the turn or it ends.
 

@@ -4,7 +4,7 @@
 
 ## Version
 
-**0.62.2**, 2026-12-21. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored. A running turn can be typed into, steered and stopped,
+**0.62.3**, 2026-12-21. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored. A running turn can be typed into, steered and stopped,
 a command can run in the background, a change is seen before it is approved (in an editor too), and an editor's sessions are kept, listed and reopened.
 
 ## Platforms
@@ -17,7 +17,7 @@ a command can run in the background, a change is seen before it is approved (in 
 | AGNOS x86_64 | the line tier, the TUI and `thoth acp` (sessions listed, loaded and resumed), under QEMU on 1.58.2; no shell, so no jobs; not yet on iron | 2026-12-21 |
 | Windows | nothing yet: it does not link. With nine names stubbed, a command runs; an edit stops at reading the file | 2026-12-21 |
 
-The suites hold 8,116 assertions. How each platform is checked is in the [verification pass](../guides/verification-pass.md).
+The suites hold 8,176 assertions. How each platform is checked is in the [verification pass](../guides/verification-pass.md).
 
 ## Toolchain and dependencies
 
@@ -42,4 +42,4 @@ The [roadmap](roadmap.md) has the detail.
 
 ## In progress
 
-Nothing. F13's next cut is the model's `ask_user` through ACP's elicitation. Every step on [the bar for daily use](roadmap.md#the-bar-for-daily-use) is built; what is left is its trial.
+Nothing. F13's next cut is switching the model and the persona from the editor (config options). Every step on [the bar for daily use](roadmap.md#the-bar-for-daily-use) is built; what is left is its trial.

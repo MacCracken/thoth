@@ -1418,6 +1418,190 @@ fn test_acp_projects() {
     return 0;
 }
 
+# --- 0.62.3: the model's question, as an editor's form --------------------------------------------------------------------------------------
+var _ae_other_ran = 0;
+fn _ae_other() { _ae_other_ran = 1; ask_cancel(); return 0; }
+fn _ae_ready(caps) {
+    _at_reset();
+    var b = alloc(1024);
+    var o = _append_cstr_cap(b, 0, 1024, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1");
+    o = _append_cstr_cap(b, o, 1024, caps);
+    o = _append_cstr_cap(b, o, 1024, "}}");
+    store8(b + o, 0);
+    acp_test_line(b);
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    _acp_busy = 1;
+    _acp_sid = _at_sid();
+    _at_clear();
+    return 0;
+}
+# _ae_ask: ask_user as a turn runs it, with `answer` (a response's inside) already on its way. Returns what the model reads.
+fn _ae_ask(args, answer) {
+    _at_clear();
+    ask_turn_reset();
+    intr_reset();
+    _acp_eof = 0;
+    _acp_rlen = 0;
+    _acp_rpos = 0;
+    _acp_on_tool_call("ask_user", args);
+    if (answer != 0) { _at_answer(answer); }
+    var r = ask_user_tool(args);
+    _acp_on_tool_result(1, r);
+    return r;
+}
+fn test_acp_ask() {
+    test_group("acp: the model's question, as an editor's form (acp.cyr, 0.62.3)");
+    var sv_en = _cfg_ask_enabled;
+    var sv_hook = _ask_hook;
+    var sv_mode = out_mode();
+    out_mode_set(OUT_NULL);                                   # as `thoth acp` runs: under any other mode a question with no hook reads the terminal
+    _cfg_ask_enabled = 1;
+    ask_hook_set(0);
+    var two = "{\"question\":\"Which way?\",\"options\":[\"left \\\"L\\\"\",\"right\"]}";
+    var free = "{\"question\":\"What name?\"}";
+    # who is asked: only an editor that said it renders forms
+    var no_form = alloc(4 * 8);
+    store64(no_form, ""); store64(no_form + 8, ",\"clientCapabilities\":{}");
+    store64(no_form + 16, ",\"clientCapabilities\":{\"elicitation\":{}}");
+    store64(no_form + 24, ",\"clientCapabilities\":{\"elicitation\":{\"form\":null,\"url\":{}}}");
+    var i = 0;
+    while (i < 4) {
+        _ae_ready(load64(no_form + i * 8));
+        var nr = _ae_ask(free, 0);
+        assert(_ui_contains(nr, "nobody could be asked") == 1, "an editor that did not offer forms is sent none, and the model is told");
+        assert_eq(_at_has("elicitation/create"), 0, "...and nothing goes out");
+        i = i + 1;
+    }
+    var forms = ",\"clientCapabilities\":{\"elicitation\":{\"form\":{}}}";
+    _ae_ready(forms);
+    # the form
+    var r = _ae_ask(two, "\"result\":{\"action\":\"accept\",\"content\":{\"choice\":\"2\"}}");
+    assert_streq(r, "right", "a choice comes back as the option it numbers");
+    assert_eq(_at_has("\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\""), 1, "the question is a request to the editor, in the session");
+    var tb = alloc(128);
+    var to = _append_cstr_cap(tb, 0, 128, "\"toolCallId\":\"call-");
+    to = _append_int(tb, to, _acp_tc_last);
+    to = _append_cstr_cap(tb, to, 128, "\",\"mode\":\"form\"");
+    store8(tb + to, 0);
+    assert_eq(_at_has(tb), 1, "...tied to the call that asked");
+    assert_eq(_at_has("\"mode\":\"form\",\"message\":\"Which way?\""), 1, "...a form, headed by the question");
+    assert_eq(_at_has("\"oneOf\":[{\"const\":\"1\",\"title\":\"left \\\"L\\\"\"},{\"const\":\"2\",\"title\":\"right\"}]"), 1, "...its options numbered, with the model's words as titles");
+    assert_eq(_at_has("\"answer\":{\"type\":\"string\",\"title\":\"Or answer in your own words\""), 1, "...and always a free answer beside them");
+    assert_eq(_at_has("no passwords, keys or other secrets"), 1, "...which says what not to put in it");
+    assert_eq(_at_has("\"required\""), 0, "...neither of them demanded");
+    assert(_at_frames() > 0, "...in strict frames");
+    r = _ae_ask(free, "\"result\":{\"action\":\"accept\",\"content\":{\"answer\":\"Ptah\"}}");
+    assert_streq(r, "Ptah", "a typed answer is the answer");
+    assert_eq(_at_has("\"choice\""), 0, "a question with no options offers no choice");
+    assert_eq(_at_has("\"required\":[\"answer\"]"), 1, "...and asks for the answer");
+    assert(_at_frames() > 0, "...in strict frames");
+    # what counts, when both are filled in, or neither
+    assert_streq(_ae_ask(two, "\"result\":{\"action\":\"accept\",\"content\":{\"choice\":\"1\",\"answer\":\"straight on\"}}"), "straight on", "typed words count before a choice");
+    assert_streq(_ae_ask(two, "\"result\":{\"action\":\"accept\",\"content\":{\"choice\":\"1\",\"answer\":\"  \"}}"), "left \"L\"", "...but blanks are no words");
+    assert_streq(_ae_ask(two, "\"result\":{\"action\":\"accept\",\"content\":{\"choice\":\"1\",\"answer\":null}}"), "left \"L\"", "...nor is null");
+    assert(_ui_contains(_ae_ask(two, "\"result\":{\"action\":\"accept\",\"content\":{}}"), "answered with nothing") == 1, "a form sent empty is an answer of nothing");
+    assert(_ui_contains(_ae_ask(two, "\"result\":{\"action\":\"accept\"}"), "answered with nothing") == 1, "...with no content at all, too");
+    # what is no answer
+    var none = alloc(16 * 8);
+    store64(none, "\"result\":{\"action\":\"decline\"}");
+    store64(none + 8, "\"result\":{\"action\":\"cancel\"}");
+    store64(none + 16, "\"result\":{\"action\":\"decline\",\"content\":{\"answer\":\"left\"}}");
+    store64(none + 24, "\"result\":{\"action\":\"_later\",\"content\":{\"answer\":\"left\"}}");
+    store64(none + 32, "\"result\":{\"content\":{\"answer\":\"left\"}}");
+    store64(none + 40, "\"result\":null");
+    store64(none + 48, "\"error\":{\"code\":-32601,\"message\":\"no\"}");
+    store64(none + 56, "\"result\":{\"action\":\"accept\",\"content\":{\"choice\":\"3\"}}");
+    store64(none + 64, "\"result\":{\"action\":\"accept\",\"content\":{\"choice\":\"0\"}}");
+    store64(none + 72, "\"result\":{\"action\":\"accept\",\"content\":{\"choice\":\"right\"}}");
+    store64(none + 80, "\"result\":{\"action\":\"accept\",\"content\":{\"choice\":2}}");
+    store64(none + 88, "\"result\":{\"action\":\"accept\",\"content\":{\"answer\":[\"left\"]}}");
+    store64(none + 96, "\"result\":{\"action\":\"accept\",\"content\":{\"answer\":\"le\\u0000ft\"}}");
+    store64(none + 104, "\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}");
+    store64(none + 112, "\"result\":{\"action\":\"accept\",\"content\":{\"choice\":\"12\"}}");
+    store64(none + 120, "\"result\":{\"action\":\"accept\",\"content\":{\"choice\":\"\"}}");
+    i = 0;
+    while (i < 16) {
+        r = _ae_ask(two, load64(none + i * 8));
+        assert(_ui_contains(r, "declined to answer") == 1, load64(none + i * 8));
+        i = i + 1;
+    }
+    # the editor goes away; it answers something else; the turn is stopped
+    r = _ae_ask(free, 0);
+    assert(_ui_contains(r, "declined") == 1, "an editor that goes away leaves the question unanswered");
+    assert_eq(_at_has("$/cancel_request"), 0, "...and nobody is there to take the form down");
+    _at_clear(); ask_turn_reset(); intr_reset(); _acp_eof = 0; _acp_rlen = 0; _acp_rpos = 0;
+    _at_feed("{\"jsonrpc\":\"2.0\",\"id\":999999,\"result\":{\"action\":\"accept\",\"content\":{\"answer\":\"not mine\"}}}");
+    assert(_ui_contains(ask_user_tool(free), "declined") == 1, "an answer to another request is not this one's");
+    _at_clear(); ask_turn_reset(); intr_reset(); _acp_eof = 0; _acp_rlen = 0; _acp_rpos = 0;
+    _at_feed(_at_cancel_line());
+    var want = _acp_req_seq + 1;
+    assert(_ui_contains(ask_user_tool(free), "declined") == 1, "a stop while the form is up leaves the question unanswered");
+    var cb = alloc(256);
+    var co = _append_cstr_cap(cb, 0, 256, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":");
+    co = _append_int(cb, co, want);
+    co = _append_cstr_cap(cb, co, 256, "}}");
+    store8(cb + co, 0);
+    assert_eq(_at_has(cb), 1, "...and tells the editor to take that form down");
+    assert_eq(intr_pending(), 1, "...and the turn is still being stopped");
+    _at_clear(); ask_turn_reset(); intr_reset(); _acp_eof = 0; _acp_rlen = 0; _acp_rpos = 0;
+    _at_answer("\"result\":{\"action\":\"accept\",\"content\":{\"answer\":\"go\"}}");
+    _at_feed(_at_cancel_line());
+    assert(_ui_contains(ask_user_tool(free), "declined") == 1, "a stop read beside the answer wins");
+    intr_reset();
+    # an answer longer than ask.cyr holds: cut between characters, and marked
+    var big = alloc(16384);
+    var bo = _append_cstr_cap(big, 0, 16384, "\"result\":{\"action\":\"accept\",\"content\":{\"answer\":\"x");
+    i = 0;
+    while (i < 3000) { store8(big + bo, 0xC3); store8(big + bo + 1, 0xA9); bo = bo + 2; i = i + 1; }
+    bo = _append_cstr_cap(big, bo, 16384, "\"}}");
+    store8(big + bo, 0);
+    _at_clear(); ask_turn_reset(); _acp_eof = 0; _acp_rlen = 0; _acp_rpos = 0;
+    var lb = alloc(16384);
+    var lo = _append_cstr_cap(lb, 0, 16384, "{\"jsonrpc\":\"2.0\",\"id\":");
+    lo = _append_int(lb, lo, _acp_req_seq + 1);
+    lo = _append_cstr_cap(lb, lo, 16384, ",");
+    lo = _append_cstr_cap(lb, lo, 16384, big);
+    lo = _append_cstr_cap(lb, lo, 16384, "}");
+    store8(lb + lo, 0);
+    _at_feed(lb);
+    r = ask_user_tool(free);
+    var rl = strlen(r);
+    var cl = strlen(ACP_ANSWER_CUT);
+    assert((rl > 1900) && (rl < ask_answer_cap()), "a long answer fills what ask.cyr holds");
+    assert_streq(r + rl - cl, ACP_ANSWER_CUT, "...and says it was cut");
+    assert_eq(load8(r + rl - cl - 1) & 255, 0xA9, "...after a whole character");
+    # neither kind of question can answer the other
+    _at_clear(); _acp_eof = 0; _acp_rlen = 0; _acp_rpos = 0;
+    _at_answer("\"result\":{\"action\":\"accept\",\"content\":{\"choice\":\"1\",\"answer\":\"once\"}}");
+    assert_eq(_acp_confirm("run", "ls"), 0, "a form's answer allows nothing");
+    _at_clear(); _acp_eof = 0; _acp_rlen = 0; _acp_rpos = 0;
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}");
+    assert_eq(_acp_confirm("run", "ls"), 1, "...and after a form, a permission is a permission again");
+    _at_clear(); _acp_eof = 0; _acp_rlen = 0; _acp_rpos = 0;
+    _at_answer("\"result\":{\"action\":\"accept\",\"content\":{\"answer\":\"yes, once\"}}");
+    assert_eq(ask_pose("Authorize something?", "no", "yes, once", 0), 0, "thoth's own question is never put as a form");
+    assert_eq(_at_has("elicitation/create"), 0, "...and none goes out");
+    _acp_busy = 0;
+    ask_turn_reset();
+    assert(_ui_contains(ask_user_tool(free), "declined") == 1, "outside a turn there is no session to ask in");
+    # the hook is this surface's, and only its own is taken back
+    assert(_ask_hook == &_acp_ask, "premise: an editor with forms holds the seam");
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+    assert_eq(_ask_hook, 0, "an editor that starts again without forms gives it back");
+    ask_hook_set(&_ae_other);
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+    assert(_ask_hook == &_ae_other, "another surface's is left alone");
+    ask_hook_set(sv_hook);
+    _cfg_ask_enabled = sv_en;
+    out_mode_set(sv_mode);
+    _acp_sid = 0;
+    _acp_elicit = 0;
+    ask_reset();
+    intr_reset();
+    _at_clear();
+    return 0;
+}
+
 fn test_acp() {
     test_acp_scan();
     test_acp_routing();
@@ -1431,6 +1615,7 @@ fn test_acp() {
     test_acp_diff();        # 0.62.1
     test_acp_commands();    # 0.62.2
     test_acp_projects();
+    test_acp_ask();         # 0.62.3
     _acp_turn_fn = 0;
     return 0;
 }

@@ -139,3 +139,17 @@ needs a live compositor and is the one part still pending an on-compositor confi
 ## 0.61.0 update — the TUI's answer is read raw
 
 The confirm bracket no longer goes to a cooked `read_line`. `_tui_read_answer` reads the answer with the keys raw, on a row of its own: Enter answers, Esc refuses, Ctrl-C refuses and stops the line, and PgUp, PgDn and the wheel page the feed above the question ([ADR-0028](0028-a-change-is-seen-before-it-is-approved.md)). The resolution rule and the bounds above are unchanged.
+
+## 0.62.3 update — the question reaches an editor
+
+`thoth acp` had nobody to ask: it runs under `OUT_NULL` with no hook, so the tool said so to the model. An editor that says at `initialize` that it renders forms (`clientCapabilities.elicitation.form`) now gets the question as `elicitation/create`,
+and `acp.cyr` claims the seam then, not before. An editor without forms keeps the honest refusal.
+
+- **The form** has a free-text answer, and a choice when the model suggested answers. It names the tool call that asked. Typed words count before a choice, as they do everywhere else.
+- **A choice comes back as its number.** The words are the model's, cut at a byte cap and escaped on the way out, so two could be equal, and one cut inside a character would not match what was stored.
+- **Only `accept` answers.** Decline, dismissal, an error, a choice nobody offered, a field that is not text, a stop, and the editor leaving all read as declined. A form sent empty is an answer of nothing.
+- **A stop takes the form down:** thoth sends `$/cancel_request` for it, and an answer that comes later finds nothing waiting.
+- **Thoth's own authorization is never a form.** It stays a permission request, so the two cannot be taken for each other, and neither one's reply can answer the other.
+- **A form must not ask for a secret.** ACP forbids it, and the model writes the question. The tool's description now tells the model, on every surface, and the field tells the operator that the model reads the answer. A key the redactor knows is
+  taken out before the model reads it, and out of the record the editor keeps. thoth does not judge the question itself: a filter on words like "password" would refuse questions about code that handles them.
+- **An answer longer than thoth holds** (2 KB) is cut between characters and says it was cut. The form states a limit of 2,000 characters.

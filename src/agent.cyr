@@ -805,7 +805,7 @@ fn agent_tools_add_ask(dst, tl) {
     var off = tl;
     if (tl == 0) { off = _append_cstr_cap(dst, off, cap, "["); }
     else { off = tl - 1; off = _append_cstr_cap(dst, off, cap, ","); }
-    off = _append_cstr_cap(dst, off, cap, "{\"type\":\"function\",\"function\":{\"name\":\"ask_user\",\"description\":\"Ask the human operator a question and WAIT for their answer. Use this ONLY for a decision you genuinely cannot make alone: an ambiguous requirement, a choice between approaches with real trade-offs, a missing fact that is not in the project, or confirmation before something hard to undo. Do NOT use it for anything you could answer by reading a file, running a search, or making a reasonable assumption and stating it - that wastes the person's attention. Ask ONE specific question at a time, and supply 'options' when there is a small set of sensible answers (the operator can always type something else instead). Your question budget for a turn is small, so spend it well.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\",\"description\":\"the question, phrased so a short answer settles it\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"optional suggested answers (at most 6); the operator may pick one or type their own\"}},\"required\":[\"question\"]}}}");
+    off = _append_cstr_cap(dst, off, cap, "{\"type\":\"function\",\"function\":{\"name\":\"ask_user\",\"description\":\"Ask the human operator a question and WAIT for their answer. Use this ONLY for a decision you genuinely cannot make alone: an ambiguous requirement, a choice between approaches with real trade-offs, a missing fact that is not in the project, or confirmation before something hard to undo. Do NOT use it for anything you could answer by reading a file, running a search, or making a reasonable assumption and stating it - that wastes the person's attention. Ask ONE specific question at a time, and supply 'options' when there is a small set of sensible answers (the operator can always type something else instead). Your question budget for a turn is small, so spend it well. Never ask for a password, a key, a token or any other secret: the answer comes to you and stays in the conversation.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"question\":{\"type\":\"string\",\"description\":\"the question, phrased so a short answer settles it\"},\"options\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"optional suggested answers (at most 6); the operator may pick one or type their own\"}},\"required\":[\"question\"]}}}");
     off = _append_cstr_cap(dst, off, cap, "]");
     store8(dst + off, 0);
     return off;
@@ -2119,6 +2119,7 @@ fn _agent_run_calls_serial(tcs, nc) {
             rl_kind = RL_ALLOWED;
             rl_ok = 1;
             if (ask_state() != 1) { rl_ok = 0; }        # declined / unreachable / refused -> not a success
+            res = _agent_redact_shown(res);             # 0.62.3: an editor shows the answer on the call, as it shows every other result
             ui_emit(ROLE_FAINT, "  result: "); emit(ui_sgr(ROLE_FAINT)); ofmt_int(strlen(res)); emit(ui_reset()); ui_emit(ROLE_FAINT, " bytes"); oprintln("");
         }
         elif (streq(nm, "delegate") == 1) {

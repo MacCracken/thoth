@@ -4,6 +4,44 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.62.3] - 2026-12-21
+
+**The model can ask you something in your editor.** With `[ask].enabled`, the model may stop and ask a question, in the terminal and the window. Under `thoth acp` there was no way to put it to you, so the model was told that nobody could be asked. An editor that
+renders forms now shows the question as one.
+
+**What changes for you:**
+
+- **A question from the model is a form in the editor.** Pick one of the answers it suggests, or type your own; typed words count before a pick. It needs `[ask].enabled`, and an editor that offers forms. In any other editor the model is told that
+  nobody could be asked, as before.
+- **Declining, or dismissing the form, lets the turn go on,** with an assumption the model states. Pressing stop takes the form down.
+- **The field says that the model reads the answer,** so no passwords or keys. A key thoth's redactor knows is taken out before the model sees it, and out of the record on the call.
+
+### Added
+
+- `elicitation/create` for `ask_user`, to a client that advertises `elicitation.form`, and `$/cancel_request` when a turn is stopped with the form up ([ADR-0020](docs/adr/0020-ask-user-the-tool-that-runs-toward-the-operator.md)'s update).
+
+### Changed
+
+- **`ask_user`'s description tells the model never to ask for a password, a key, a token or another secret,** on every surface.
+- **The answer shown on an `ask_user` call is redacted,** as every other tool's result is.
+
+### Known
+
+- **thoth does not judge the question.** The model writes it, and nothing stops one that ignores its instructions from asking for a secret.
+- **An answer over 2 KB is cut,** and says so. The form states a limit of 2,000 characters.
+
+### Verified
+
+- 1022 (gui) + 3047 (agent) + 2761 (core) + 1156 (tui) + 190 (render) = 8,176 assertions, 0 failures, on Linux (stdin closed, stdin open, and under a parent that reaps nothing) and under `qemu-aarch64`. A Raspberry Pi passes 8,174 (two core
+  checks do not run under its home directory), and macOS passes natively (8,114). `cyrius test`, run as CI runs it, writes 60 KB and no line over 1,317 bytes.
+- **Live:** `acp-drive.py` against the published ACP v1 schema, 150 steps and 19,409 frames. An editor with forms picks, types, declines, stops with the form up, answers too late, and leaves; a key typed by mistake reaches neither the model nor the call's
+  record; and an editor without forms is sent none. The same steps fail twelve times on 0.62.2.
+- **On AGNOS** (1.58.2): the ring-3 ACP client answers a form, and finds the answer on the call that asked: 22 steps, 73 frames, none bad. Ring 3, `--turn`, `--tui` (80 checks) and `--hostile` (0 flagged) all pass.
+- `hostile-wire.py` passes here and on the Mac, and so do `acp-drive.py` (145 steps there, with no daimon) and the line halves of `preview-drive.py` and `turn-drive.py`. Both pass whole here, and so does `cache-front.py`, since a tool's description
+  changed: 85 % read from the cache, as before. The terminal's own `ask_user`, a pick and a typed answer, still works in a pty.
+- **The new code was broken on purpose in 21 ways,** and the tests catch all of them. The first pass let two through: no choice of two digits was tried, and the call's id was looked for where another frame has it too.
+- **Not run:** the real providers, iron, and a real editor.
+
 ## [0.62.2] - 2026-12-21
 
 **An editor is offered thoth's commands, and edits work in a second project.** An editor showed nothing after a `/`, and a line starting with one went to the model as text. Now a session is told the thirteen commands that make sense beside an

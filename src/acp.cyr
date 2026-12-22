@@ -1511,6 +1511,33 @@ fn _acp_is_write_verb(v) {
 # suggested answers, a choice among them. Only `accept` answers. The typed answer counts first; a choice counts only if it is one thoth offered.
 # Decline, cancel, an error, a malformed reply, a cancel of the turn and the client going away all leave the question unanswered, which
 # ask_user reports to the model as declined. The question and the options are ask.cyr's cleaned copies, and they go through the escaper.
+#
+# A choice comes back as its number, not its words: the words are the model's, cut at a byte cap and escaped on the way out, so two could be
+# equal, and one cut inside a character would not come back as it was stored.
+#
+# ACP forbids a form that asks for a secret. The model writes the question, so it is told that where the tool is described (agent.cyr), and the
+# operator is told on the field, where the answer is typed. What the redactor knows is taken out of the answer before the model reads it.
+var ACP_ANSWER_MAX = 2000;                                    # characters the form is told to take. ask.cyr holds ASK_ANS_CAP bytes
+var ACP_ANSWER_NOTE = "The model reads this, and it stays in the conversation: no passwords, keys or other secrets.";
+var ACP_ANSWER_CUT = " (cut here: the answer was longer than thoth takes)";
+# _acp_put_answer_field: the free-text field, titled `title`.
+fn _acp_put_answer_field(title) {
+    _acp_puts("\"answer\":{\"type\":\"string\",\"title\":\"");
+    _acp_esc_c(title);
+    _acp_puts("\",\"description\":\"");
+    _acp_esc_c(ACP_ANSWER_NOTE);
+    _acp_puts("\",\"maxLength\":");
+    _acp_int(ACP_ANSWER_MAX);
+    _acp_puts("}");
+    return 0;
+}
+# _acp_odd_field: 1 when the form's field is there and is neither a string nor null: not what was asked for, so not an answer.
+fn _acp_odd_field(ct, key) {
+    var f = bayan_json_v_obj_get_by_cstr(ct, key);
+    if (f == 0) { return 0; }
+    if ((bayan_json_v_tag(f) == JTAG_STR) || (bayan_json_v_tag(f) == JTAG_NULL)) { return 0; }
+    return 1;
+}
 fn _acp_take_elicit(v) {
     ask_cancel();                                             # unless an accept below says otherwise
     var res = bayan_json_v_obj_get_by_cstr(v, "result");
@@ -1519,6 +1546,7 @@ fn _acp_take_elicit(v) {
     if ((act == 0) || (str_eq_cstr(bayan_json_v_str(act), "accept") == 0)) { return 0; }
     var ct = bayan_json_v_obj_get_by_cstr(res, "content");
     if ((ct == 0) || (bayan_json_v_tag(ct) != JTAG_OBJ)) { ask_set_answer(""); return 0; }
+    if ((_acp_odd_field(ct, "answer") == 1) || (_acp_odd_field(ct, "choice") == 1)) { return 0; }
     var af = _acp_str_field(ct, "answer");
     if (af != 0) {
         var a = bayan_json_v_str(af);
@@ -1532,9 +1560,15 @@ fn _acp_take_elicit(v) {
             i = i + 1;
         }
         if (blank == 0) {
-            var t = alloc_via(_acp_alloc_turn, n + 1);
+            var t = alloc_via(_acp_alloc_turn, n + strlen(ACP_ANSWER_CUT) + 1);
             if (t == 0) { return 0; }
             memcpy(t, str_data(a), n);
+            if (n >= ask_answer_cap()) {                          # a client that ignored maxLength: cut between characters, and say so
+                n = ask_answer_cap() - 1 - strlen(ACP_ANSWER_CUT);
+                while ((n > 0) && ((load8(t + n) & 0xC0) == 0x80)) { n = n - 1; }
+                memcpy(t + n, ACP_ANSWER_CUT, strlen(ACP_ANSWER_CUT));
+                n = n + strlen(ACP_ANSWER_CUT);
+            }
             store8(t + n, 0);
             ask_set_answer(t);
             return 0;
@@ -1543,13 +1577,10 @@ fn _acp_take_elicit(v) {
     var cf = _acp_str_field(ct, "choice");
     if (cf != 0) {
         var ch = bayan_json_v_str(cf);
-        var k = 0;
-        while (k < ask_option_count()) {
-            var o = ask_option_at(k);
-            if ((strlen(o) == str_len(ch)) && (memeq(o, str_data(ch), str_len(ch)) == 1)) { ask_pick_option(k); return 0; }
-            k = k + 1;
-        }
-        return 0;                                                 # a choice nobody offered is no answer
+        if (str_len(ch) != 1) { return 0; }                       # a choice nobody offered is no answer
+        var k = load8(str_data(ch)) - 49;                         # "1" is the first
+        if ((k >= 0) && (k < ask_option_count())) { ask_pick_option(k); }
+        return 0;
     }
     ask_set_answer("");                                           # accepted, and left empty
     return 0;
@@ -1579,22 +1610,32 @@ fn _acp_ask() {
         while (i < n) {
             if (i > 0) { _acp_puts(","); }
             _acp_puts("{\"const\":\"");
-            _acp_esc_c(ask_option_at(i));
+            _acp_int(i + 1);
             _acp_puts("\",\"title\":\"");
             _acp_esc_c(ask_option_at(i));
             _acp_puts("\"}");
             i = i + 1;
         }
-        _acp_puts("]},\"answer\":{\"type\":\"string\",\"title\":\"Or answer in your own words\"}}}}}");
+        _acp_puts("]},");
+        _acp_put_answer_field("Or answer in your own words");
+        _acp_puts("}}}}");
     } else {
-        _acp_puts("\"answer\":{\"type\":\"string\",\"title\":\"Your answer\"}},\"required\":[\"answer\"]}}}");
+        _acp_put_answer_field("Your answer");
+        _acp_puts("},\"required\":[\"answer\"]}}}");
     }
     _acp_send();
     while ((_acp_got == 0) && (_acp_eof == 0) && (intr_pending() == 0)) { _acp_pump(100); }
-    _acp_want_id = 0;
+    var id = _acp_want_id;
+    _acp_want_id = 0;                                             # an answer that comes after this finds nothing waiting
     _acp_want_kind = ACP_WANT_PERMISSION;
-    if (_acp_got == 0) { ask_cancel(); return 0; }
-    if (intr_pending() == 1) { ask_cancel(); }                    # a cancel read in the same batch as an answer: the cancel wins
+    if ((_acp_got == 0) && (_acp_eof == 0)) {                     # the turn was stopped with the form still up: the editor may take it down
+        _acp_begin();
+        _acp_puts(",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":");
+        _acp_int(id);
+        _acp_puts("}}");
+        _acp_send();
+    }
+    if ((_acp_got == 0) || (intr_pending() == 1)) { ask_cancel(); }   # a cancel read in the same batch as an answer: the cancel wins
     return 0;
 }
 
