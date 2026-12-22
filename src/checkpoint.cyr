@@ -49,11 +49,40 @@ var _ckpt_made = 0;               # CKPT_MAX * 8 — for a new file whose direct
 var _ckpt_made_next = 0 - 1;
 var _ckpt_pathbuf = 0;            # scratch for building `.thoth/checkpoints/NNNN.snap`
 var _ckpt_ready = 0;              # 1 once the directory exists (or we know it cannot)
+# 0.62.2: the project each entry was taken in, and the one the directory was last made in. A thoth an editor drives moves into each session's
+# directory: the directory was made in the first project only, so every edit of an existing file in a second one was refused, and /rewind would
+# have read one project's entries against another's files. An undo is of the project it is asked in.
+var _ckpt_root = 0;               # CKPT_MAX * 8 — project_root_display() when the entry was taken
+var _ckpt_ready_root = 0;
 
 fn ckpt_count() { return _ckpt_n; }
 fn ckpt_path_at(i) { if (i < 0) { return ""; } if (i >= _ckpt_n) { return ""; } return _ckpt_paths + i * CKPT_PATH_CAP; }
 fn ckpt_snap_at(i) { if (i < 0) { return 0 - 1; } if (i >= _ckpt_n) { return 0 - 1; } return load64(_ckpt_snap + i * 8); }
 fn ckpt_turn_at(i) { if (i < 0) { return 0; } if (i >= _ckpt_n) { return 0; } return load64(_ckpt_turn + i * 8); }
+# ckpt_here (0.62.2): 1 when entry `i` was taken in the project thoth works in now. An entry, or a now, with no known root is here: a process that
+# never moved has one project.
+fn ckpt_here(i) {
+    if ((i < 0) || (i >= _ckpt_n) || (_ckpt_root == 0)) { return 0; }
+    var r = load64(_ckpt_root + i * 8);
+    var c = project_root_display();
+    if ((r == 0) || (c == 0) || (r == c)) { return 1; }
+    return streq(r, c);
+}
+fn ckpt_count_here() {
+    var n = 0;
+    var i = 0;
+    while (i < _ckpt_n) { if (ckpt_here(i) == 1) { n = n + 1; } i = i + 1; }
+    return n;
+}
+# ckpt_nth_here: the index of this project's k-th entry (from 0, oldest first), or -1.
+fn ckpt_nth_here(k) {
+    var i = 0;
+    while (i < _ckpt_n) {
+        if (ckpt_here(i) == 1) { if (k == 0) { return i; } k = k - 1; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
 
 # ckpt_reset: drop the index. Called by /reset — the writes belong to the conversation being cleared.
 # The snapshot FILES are left alone: deleting them buys nothing and an unlink loop over paths built from
@@ -67,6 +96,8 @@ fn _ckpt_bufs() {
     if (_ckpt_after == 0) { _ckpt_after = alloc(CKPT_MAX * 32); }
     if (_ckpt_state == 0) { _ckpt_state = alloc(CKPT_MAX); }
     if (_ckpt_made == 0) { _ckpt_made = alloc(CKPT_MAX * 8); }
+    if (_ckpt_root == 0) { _ckpt_root = alloc(CKPT_MAX * 8); }
+    if (_ckpt_root == 0) { return 0; }
     if ((_ckpt_after == 0) || (_ckpt_state == 0) || (_ckpt_made == 0)) { return 0; }
     if (_ckpt_pathbuf == 0) { _ckpt_pathbuf = alloc(CKPT_PATH_CAP); }
     if (_ckpt_paths == 0) { return 0; }
@@ -96,7 +127,12 @@ fn _ckpt_load(p) {
 
 # _ckpt_dir_ensure: make `.thoth/checkpoints/` if it is not there. 1 on success.
 fn _ckpt_dir_ensure() {
-    if (_ckpt_ready == 1) { return 1; }
+    var root = project_root_display();
+    if (_ckpt_ready == 1) {
+        if (root == _ckpt_ready_root) { return 1; }
+        if ((root != 0) && (_ckpt_ready_root != 0)) { if (streq(root, _ckpt_ready_root) == 1) { return 1; } }
+    }
+    _ckpt_ready = 0;                                    # 0.62.2: another project, so its own directory, and its own check for a link
     # 0.53.3: a checked-in `.thoth/checkpoints -> ../../elsewhere` took the snapshots (repository bytes) out of the project.
     if (_project_no_symlink(".thoth/checkpoints") == 0) { return 0; }
     xmkdir(fs_path(".thoth"), 448);             # 0700 — thoth's own state; may already exist, ignore the result
@@ -104,6 +140,7 @@ fn _ckpt_dir_ensure() {
         if (is_dir(str_from(fs_path(".thoth/checkpoints"))) == 0) { return 0; }
     }
     _ckpt_ready = 1;
+    _ckpt_ready_root = root;
     return 1;
 }
 
@@ -166,6 +203,7 @@ fn ckpt_capture(path, turn) {
             store64(_ckpt_snap + (s - 1) * 8, load64(_ckpt_snap + s * 8));
             store64(_ckpt_turn + (s - 1) * 8, load64(_ckpt_turn + s * 8));
             store64(_ckpt_made + (s - 1) * 8, load64(_ckpt_made + s * 8));
+            store64(_ckpt_root + (s - 1) * 8, load64(_ckpt_root + s * 8));
             memcpy(_ckpt_after + (s - 1) * 32, _ckpt_after + s * 32, 32);
             store8(_ckpt_state + (s - 1), load8(_ckpt_state + s));
             s = s + 1;
@@ -180,6 +218,7 @@ fn ckpt_capture(path, turn) {
     store64(_ckpt_turn + _ckpt_n * 8, turn);
     store8(_ckpt_state + _ckpt_n, CKPT_OPEN);
     store64(_ckpt_made + _ckpt_n * 8, made);
+    store64(_ckpt_root + _ckpt_n * 8, project_root_display());
     _ckpt_n = _ckpt_n + 1;
     _ckpt_taken = _ckpt_taken + 1;
     return 1;
@@ -248,6 +287,7 @@ fn _ckpt_drop(i) {
         store64(_ckpt_snap + (s - 1) * 8, load64(_ckpt_snap + s * 8));
         store64(_ckpt_turn + (s - 1) * 8, load64(_ckpt_turn + s * 8));
         store64(_ckpt_made + (s - 1) * 8, load64(_ckpt_made + s * 8));
+        store64(_ckpt_root + (s - 1) * 8, load64(_ckpt_root + s * 8));
         memcpy(_ckpt_after + (s - 1) * 32, _ckpt_after + s * 32, 32);
         store8(_ckpt_state + (s - 1), load8(_ckpt_state + s));
         s = s + 1;
@@ -286,6 +326,7 @@ fn ckpt_restore_one(i) {
     if (i < 0) { return 0; }
     if (i >= _ckpt_n) { return 0; }
     if (_ckpt_bufs() == 0) { return 0; }
+    if (ckpt_here(i) == 0) { return 0; }                # 0.62.2: another project's write is undone in that project
     var path = _ckpt_paths + i * CKPT_PATH_CAP;
     var seq = load64(_ckpt_snap + i * 8);
     # 0.53.3: the path was jailed when it was written, not now: a directory swapped for a link since then had /rewind empty
@@ -329,7 +370,7 @@ fn ckpt_restore_turn(turn) {
     if (_ckpt_bufs() == 0) { return 0; }
     var i = _ckpt_n - 1;
     while (i >= 0) {
-        if (load64(_ckpt_turn + i * 8) == turn) {
+        if ((load64(_ckpt_turn + i * 8) == turn) && (ckpt_here(i) == 1)) {
             var r = ckpt_restore_one(i);              # an entry that is undone leaves, and the ones above it have been seen already
             if (r == 1) { done = done + 1; }
             elif (r == CKPT_CHANGED) { _ckpt_changed = _ckpt_changed + 1; }
@@ -344,7 +385,7 @@ fn ckpt_restore_turn(turn) {
 fn ckpt_last_turn() {
     var i = _ckpt_n - 1;
     while (i >= 0) {
-        if (load8(_ckpt_state + i) != CKPT_HELD) { return load64(_ckpt_turn + i * 8); }
+        if ((load8(_ckpt_state + i) != CKPT_HELD) && (ckpt_here(i) == 1)) { return load64(_ckpt_turn + i * 8); }
         i = i - 1;
     }
     return 0 - 1;

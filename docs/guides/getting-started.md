@@ -214,7 +214,7 @@ posture, made real (see [ADR-0001](../adr/0001-os-agnostic-agnos-primary.md) and
 - `src/mpick.cyr` — the Ctrl-P model-picker palette (0.47.0: rows join the catalog's `owned_by` to hoosh's provider-health table).
 - `src/fsearch.cyr` — in-feed search.
 - `src/search.cyr` — the jailed `search` tool: a regular expression that also matches its own text, path globs, and sit's ignore rules. A line is given to the regular-expression engine only when it holds text every match must (`_search_musts`), because the engine is fifteen times slower than looking for text.
-- `src/checkpoint.cyr` — the file-snapshot store behind `/rewind` (a pre-edit copy per model write, 0.40.0).
+- `src/checkpoint.cyr` — the file-snapshot store behind `/rewind` (a pre-edit copy per model write, 0.40.0), each copy kept with the project it was taken in (0.62.2).
 - `src/ask.cyr` — the `ask_user` tool ([ADR-0020](../adr/0020-ask-user-the-tool-that-runs-toward-the-operator.md)): the model asks YOU a question mid-turn and blocks for the answer. Off by default (`[ask].enabled`).
 - `src/gui/gask.cyr` — the T3 question modal (view-builder + key fold; the blocking poll loop is in `gpresent`).
 - `src/gui/gcmd.cyr` — slash-command output cards (0.46.0): the window routes a slash line through the command

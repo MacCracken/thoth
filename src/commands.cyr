@@ -2331,7 +2331,7 @@ fn _rewind_kept_row(i) {
 fn _rewind_kept_note(t) {
     var i = 0;
     while (i < ckpt_count()) {
-        if ((ckpt_turn_at(i) == t) && (ckpt_held_at(i) == 1)) { _rewind_kept_row(i); }
+        if ((ckpt_turn_at(i) == t) && (ckpt_held_at(i) == 1) && (ckpt_here(i) == 1)) { _rewind_kept_row(i); }
         i = i + 1;
     }
     return 0;
@@ -2347,7 +2347,7 @@ fn _rewind_kept_note(t) {
 # rewriting history would leave the model's transcript claiming a change that is no longer on disk;
 # keeping the transcript means the next turn can see it was reverted and say why.
 fn cmd_rewind(line) {
-    var n = ckpt_count();
+    var n = ckpt_count_here();                                # 0.62.2: this project's writes, numbered among themselves
     var arg = arg_after(line);
     if (arg == 0) {
         if (n == 0) {
@@ -2358,11 +2358,12 @@ fn cmd_rewind(line) {
         ui_emit(ROLE_ACCENT, "file checkpoints ("); ofmt_int(n); ui_emit(ROLE_ACCENT, ", newest last):"); oprintln("");
         var i = 0;
         while (i < n) {
+            var g = ckpt_nth_here(i);
             emit("  "); ofmt_int(i + 1); emit(". ");
-            ui_emit(ROLE_FAINT, "turn "); ofmt_int(ckpt_turn_at(i)); emit("  ");
-            emit_clean_line(ckpt_path_at(i));             # 0.45.2: the model's own path; the restore keeps the raw bytes
-            if (ckpt_snap_at(i) < 0) { ui_emit(ROLE_GREEN, "  (created — rewind removes it)"); }
-            if (ckpt_held_at(i) == 1) { ui_emit(ROLE_MUTED, "  (changed since, left alone)"); }
+            ui_emit(ROLE_FAINT, "turn "); ofmt_int(ckpt_turn_at(g)); emit("  ");
+            emit_clean_line(ckpt_path_at(g));             # 0.45.2: the model's own path; the restore keeps the raw bytes
+            if (ckpt_snap_at(g) < 0) { ui_emit(ROLE_GREEN, "  (created — rewind removes it)"); }
+            if (ckpt_held_at(g) == 1) { ui_emit(ROLE_MUTED, "  (changed since, left alone)"); }
             oprintln("");
             i = i + 1;
         }
@@ -2401,10 +2402,11 @@ fn cmd_rewind(line) {
     }
     var k = atoi(arg);
     if ((k < 1) || (k > n)) { emit("no checkpoint "); ofmt_int(k); emit(" — there are "); ofmt_int(n); oprintln("."); return 0; }
+    var gk = ckpt_nth_here(k - 1);
     var kp = alloc(CKPT_PATH_CAP);                            # the entry leaves the index when it is undone, and its path with it
-    if (kp != 0) { memcpy(kp, ckpt_path_at(k - 1), CKPT_PATH_CAP); }
-    var kr = ckpt_restore_one(k - 1);
-    if (kr == CKPT_CHANGED) { _rewind_kept_row(k - 1); return 0; }
+    if (kp != 0) { memcpy(kp, ckpt_path_at(gk), CKPT_PATH_CAP); }
+    var kr = ckpt_restore_one(gk);
+    if (kr == CKPT_CHANGED) { _rewind_kept_row(gk); return 0; }
     if (kr == 0) { ui_emit(ROLE_RED, "rewind failed"); ui_emit(ROLE_FAINT, " — the snapshot could not be read back"); oprintln(""); return 0; }
     emit("rewound "); if (kp != 0) { emit_clean_line(kp); } oprintln("");
     return 0;

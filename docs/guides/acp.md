@@ -38,6 +38,28 @@ project it was in last ([ADR-0029](../adr/0029-an-editors-session-is-a-conversat
 | Open the history | Every session with something said in it, newest first, with its title (its first prompt) and when it was last used |
 | Reopen a past session | What was said, the thinking, each tool call with its arguments and result, and the replies, then the session takes prompts again |
 
+**Slash commands.** The editor offers thoth's commands after a `/`:
+
+| Command | What it does |
+|---|---|
+| `/context` | What fills the model's context window now |
+| `/compact [keep]` | Summarizes the older turns and stops sending them |
+| `/rewind [n\|last]` | Undoes the model's file writes in this project; bare, it lists them |
+| `/retry` | Runs your last message again for a fresh reply |
+| `/diff [path]` | What changed against HEAD, as hunks |
+| `/git [path]` | The branch and the changed files, or one file's diff |
+| `/jobs [id\|stop …]` | The background jobs the model started |
+| `/grants [clear]` | The actions allowed for this session |
+| `/tools` | The tools the model is offered, and whether each is pinned |
+| `/audit` | The authorization record |
+| `/models [provider]` | The providers and their health; with one, its models and rates |
+| `/state` | This session's model, seams, budget and stores |
+| `/reload` | Reads the configuration again |
+
+A command's output comes back as one message in a code fence, with no colour. `/tools trust` and `/audit export` are refused here: the first accepts changed tool
+definitions for every session you have, and the second writes a file wherever it is told. Run them in the terminal. Any other line starting with `/` goes to the
+model as text. Commands that switch or delete conversations, or do what the editor does itself (files, a terminal, quitting), are not offered.
+
 **What a permission answer means.** Only choosing an offered option allows anything. Dismissing the dialog, an error, or the editor going away
 denies. "For this session" covers that exact action, like `a` in the TUI.
 
@@ -59,7 +81,6 @@ A turn that failed, or came back with no reply and no reason, is a JSON-RPC erro
 - Sessions are not closed or deleted from the editor. `/delete` in the terminal removes one. A session nothing was said in is not kept.
 - Reading through the editor's buffers (`fs/*`) and showing commands in its terminal (`terminal/*`) are not used. thoth reads the disk and runs
   commands itself.
-- Slash commands are not offered: a prompt starting with `/` is plain text to the model.
 - The model's `ask_user` question has no route here and tells the model so.
 - **`mcpServers` from the editor are not connected.** thoth's tools come from daimon. It says so once, at the session's first prompt.
 - One prompt runs at a time per process. Another request during a turn is refused with `-32603` until you cancel the turn or it ends.

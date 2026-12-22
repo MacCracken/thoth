@@ -6,6 +6,8 @@ type: state
 
 # Documentation Health — thoth
 
+> **An editor's commands (0.62.2)** (2026-12-21): ADR-0024's second update, `guides/acp.md` (the commands, what is refused), `getting-started.md` (a module row), `verification-pass.md` (V-10), the roadmap (F13's command bullet out), both gap-review twins (gap 6), `state.md`, CHANGELOG and the stamps.
+
 > **An editor sees the change (0.62.1)** (2026-12-21): ADR-0028's update, `guides/acp.md` (a row), `verification-pass.md` (V-10), the roadmap (F13's diff bullet out), both gap-review twins (gap 6), `state.md`, CHANGELOG and the stamps. After CI held its Test step: `writing-tests.md` (a test's stdout reaches CI's log).
 
 > **An editor's sessions are kept (0.62.0)** (2026-12-21): ADR-0029 and its index line, an update on ADR-0024, `guides/acp.md` (keeping sessions, two rows, what it does not do), README (a sentence), the config example (`thoth acp` binds `[session].file`), `verification-pass.md` (V-10: kept sessions, the check across surfaces), the roadmap (F13's first bullet out), both gap-review twins (gap 6), `state.md`, CHANGELOG and the stamps.

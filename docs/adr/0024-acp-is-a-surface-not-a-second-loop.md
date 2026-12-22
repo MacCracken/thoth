@@ -65,3 +65,12 @@ Three facts shaped the design:
 ## 0.62.0 update — sessions that are kept
 
 `initialize` now advertises `loadSession`, `session/list` and `session/resume`, because thoth has them ([ADR-0029](0029-an-editors-session-is-a-conversation.md)). A session is a conversation in the store, named by the conversation's id. The table of 64 is gone. A prompt still runs one at a time.
+
+## 0.62.2 update — the commands an editor is offered
+
+`available_commands_update` follows each new, loaded or resumed session, and lists thirteen of thoth's slash commands. They are the ones that report on the session or act on it without changing which conversation is the session, and without doing what the editor
+already does (its buffers, its terminal, its own threads). A prompt whose first line starts with one runs it under a capture: the surface's ring sink is borrowed, every escape is taken out, and the output is one message in a code fence. `/retry` is a
+turn, and streams as one. What the model says while a command runs, such as a `/compact` summary, is not sent as the reply. Two acts of authority are refused here, as they are to a repository's alias: `/tools trust` and `/audit export`.
+
+The checkpoint store learned where it is at the same time. It was one per process, keyed by relative paths. An editor's thoth works in each session's directory in turn, so the checkpoint directory was made in the first project only, and every edit of an existing file in a
+second project was refused. Each checkpoint now records its project. The directory is made per project, and `/rewind` lists and undoes the writes of the project it is asked in.

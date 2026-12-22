@@ -233,6 +233,8 @@ That is a ring-3 client in `tests/agnos/hostile.cyr`, the `A` row, which keeps s
 and resumes the session it made.
 
 An edit's diff (0.62.1): the driver allows one edit, rejects another and makes a new file, and holds each permission request and each finished call to the diff it should carry.
+Slash commands (0.62.2): the driver checks the list a session is told, runs `/rewind`, `/rewind last` and `/diff`, has `/tools trust` refused and `/quit` go to the model,
+and edits a file in a second project, which 0.62.1 refused. On AGNOS the `A` row ends with `/context`.
 On AGNOS, the `A` row's create waits for the diff in its permission request.
 
 Kept sessions (0.62.0): the driver's last section runs two processes on one `[session].file`. The first makes a session and prompts it, and the second lists, loads,

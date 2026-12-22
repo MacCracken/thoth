@@ -319,6 +319,7 @@ def main():
                 '{"jsonrpc":"2.0","id":9,"method":"session/prompt","params":{"sessionId":"nope","prompt":[]}}', "-32002",
                 "this is not json", "-32700",
                 '{"jsonrpc":"2.0","id":10,"method":"session/close","params":{}}', "-32601",
+                prompt(16, 0).replace('"text":"wire:0"', '"text":"/context"'), '"text":"```"}',   # 0.62.2: an offered command runs, fenced
             ]
             RUNS.append("\t".join(["A", "acp", "120000", acph, acph + "/proj", "/bin/thoth acp"] + steps))
             CLASS["acp"] = ("acp", "acp")

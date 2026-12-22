@@ -10,6 +10,7 @@
 #   a confirm        confirm_surface_set (gate.cyr), as session/request_permission
 #   Esc              session/cancel raises the same stop flag, read from the wait polls the window already uses
 #   a conversation   a session: its id is the conversation's, its directory is kept on it, and session/load replays it (0.62.0, ADR-0029)
+#   a slash command  the ones that make sense in an editor, advertised, run under a capture, their output one fenced message (0.62.2)
 #
 # ⚠ STDOUT IS THE PROTOCOL, AND NOTHING ELSE MAY REACH IT. The spec makes that a MUST, and thoth has writers that ignore out_mode (emit_raw,
 # darshana, the stdlib's print). So the real stdout moves to a private fd, and fd 1 becomes stderr: a stray writer lands in the editor's log
@@ -85,6 +86,7 @@ var _acp_sid = 0;                 # the id of the session a prompt runs in, or w
 var _acp_last_sid = 0;            # the id session/new last gave (the suite reads it)
 var _acp_cwd_now = 0;
 var _acp_mcp_unused = 0;          # servers the editor offered that thoth does not connect, said once at the next prompt
+var _acp_quiet = 0;               # 0.62.2: 1 while a command runs under the capture: what the model says then (a /compact summary) is not the reply
 
 var _acp_tc_q[64];                # tool calls in flight, oldest first: results come back in call order
 var _acp_tc_w[64];                # 0.62.1: beside each, 1 when it writes a file (edit, create_file): its result then carries the change
@@ -271,7 +273,7 @@ fn _acp_update_close() {
     return 0;
 }
 fn _acp_chunk(kind, p, n) {
-    if ((n <= 0) || (_acp_busy == 0)) { return 0; }
+    if ((n <= 0) || (_acp_busy == 0) || (_acp_quiet == 1)) { return 0; }
     if (subagent_active() > 0) { return 0; }                  # a delegated child's words are its result, reported on the delegate call
     _acp_update_open(kind);
     _acp_puts(",\"content\":{\"type\":\"text\",\"text\":\"");
@@ -606,6 +608,7 @@ fn _acp_session_new(params) {
     _acp_esc_c(id);
     _acp_puts("\"}}");
     _acp_send();
+    _acp_commands_for(id);                                    # 0.62.2: after the answer, so the editor knows the session it names
     return 0;
 }
 # _acp_conv_of: the conversation a sessionId names, or -1. Only a conversation that has an id is a candidate: a scan never makes one.
@@ -800,6 +803,215 @@ fn _acp_replay() {
     return 0;
 }
 
+# --- slash commands (0.62.2) --------------------------------------------------------------------------------------------------------------
+#
+# The commands that make sense beside an editor: they report on the session or act on it, and none of them changes which conversation is the
+# session, or does what the editor already does (its buffers, its terminal, its own list of threads). The editor offers them after a `/`, and
+# sends the line as a prompt. A prompt whose first line starts with one runs it: under a capture, its output cleaned of every escape and sent
+# as one message in a code fence, because a command's columns are its meaning. /retry is a turn, and streams as one. Two acts of authority
+# are refused here, as they are to an alias: /tools trust and /audit export. Any other line starting with `/` is still text for the model.
+var ACP_CMD_N = 13;
+fn _acp_cmd_name(i) {
+    if (i == 0) { return "context"; }
+    if (i == 1) { return "compact"; }
+    if (i == 2) { return "rewind"; }
+    if (i == 3) { return "retry"; }
+    if (i == 4) { return "diff"; }
+    if (i == 5) { return "git"; }
+    if (i == 6) { return "jobs"; }
+    if (i == 7) { return "grants"; }
+    if (i == 8) { return "tools"; }
+    if (i == 9) { return "audit"; }
+    if (i == 10) { return "models"; }
+    if (i == 11) { return "state"; }
+    return "reload";
+}
+fn _acp_cmd_desc(i) {
+    if (i == 0) { return "What fills the model's context window now"; }
+    if (i == 1) { return "Summarize the older turns and stop sending them"; }
+    if (i == 2) { return "Undo the model's file writes in this project; bare, list them"; }
+    if (i == 3) { return "Run your last message again for a fresh reply"; }
+    if (i == 4) { return "What changed against HEAD, as hunks"; }
+    if (i == 5) { return "The branch and the changed files, or one file's diff"; }
+    if (i == 6) { return "The background jobs the model started"; }
+    if (i == 7) { return "The actions allowed for this session"; }
+    if (i == 8) { return "The tools the model is offered, and whether each is pinned"; }
+    if (i == 9) { return "The authorization record"; }
+    if (i == 10) { return "The providers and their health; with one, its models and rates"; }
+    if (i == 11) { return "This session's model, seams, budget and stores"; }
+    return "Read the configuration again";
+}
+fn _acp_cmd_hint(i) {
+    if (i == 1) { return "how many recent turns to keep (6)"; }
+    if (i == 2) { return "a number from the list, or last"; }
+    if (i == 4) { return "a path, or nothing for every file"; }
+    if (i == 5) { return "a path, or nothing"; }
+    if (i == 6) { return "a job's id, or stop <id|all>"; }
+    if (i == 7) { return "clear, or nothing"; }
+    if (i == 10) { return "a provider, or nothing"; }
+    return 0;
+}
+# _acp_commands_update: the list, for the session named by _acp_sid.
+fn _acp_commands_update() {
+    _acp_update_open("available_commands_update");
+    _acp_puts(",\"availableCommands\":[");
+    var i = 0;
+    while (i < ACP_CMD_N) {
+        if (i > 0) { _acp_puts(","); }
+        _acp_puts("{\"name\":\"");
+        _acp_puts(_acp_cmd_name(i));
+        _acp_puts("\",\"description\":\"");
+        _acp_esc_c(_acp_cmd_desc(i));
+        _acp_puts("\"");
+        if (_acp_cmd_hint(i) != 0) { _acp_puts(",\"input\":{\"hint\":\""); _acp_esc_c(_acp_cmd_hint(i)); _acp_puts("\"}"); }
+        _acp_puts("}");
+        i = i + 1;
+    }
+    _acp_puts("]");
+    _acp_update_close();
+    return 0;
+}
+fn _acp_commands_for(id) {
+    var sv = _acp_sid;
+    _acp_sid = id;
+    _acp_commands_update();
+    _acp_sid = sv;
+    return 0;
+}
+# _acp_cmd_match: the advertised command the `n` bytes at `p` start with, or -1. The name ends at a space, a tab, or the end.
+fn _acp_cmd_match(p, n) {
+    if ((n < 2) || (load8(p) != 47)) { return 0 - 1; }
+    var i = 0;
+    while (i < ACP_CMD_N) {
+        var nm = _acp_cmd_name(i);
+        var l = strlen(nm);
+        if ((n >= (l + 1)) && (memeq(p + 1, nm, l) == 1)) {
+            if (n == (l + 1)) { return i; }
+            var c = load8(p + 1 + l);
+            if ((c == 32) || (c == 9)) { return i; }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+# The capture: what the command prints, into a buffer of our own while the ring sink is borrowed.
+var ACP_CAP_MAX = 524288;
+var _acp_cap = 0;
+var _acp_cap_n = 0;
+var _acp_cap_cut = 0;
+fn _acp_cap_sink(p, n) {
+    if (_acp_cap == 0) { _acp_cap = alloc(ACP_CAP_MAX + 1); }
+    if (_acp_cap == 0) { _acp_cap_cut = 1; return 0; }
+    var room = ACP_CAP_MAX - _acp_cap_n;
+    if (n > room) { n = room; _acp_cap_cut = 1; }
+    if (n > 0) { memcpy(_acp_cap + _acp_cap_n, p, n); _acp_cap_n = _acp_cap_n + n; }
+    return 0;
+}
+# _acp_cap_clean: in place, every escape sequence out (CSI, OSC, and the two-byte kind), every control byte but a newline and a tab, and a
+# carriage return. What is left is text, whatever the surface's tier made of the colours. Returns the new length.
+fn _acp_cap_clean(p, n) {
+    var r = 0;
+    var w = 0;
+    while (r < n) {
+        var c = load8(p + r) & 255;
+        if (c == 27) {
+            r = r + 1;
+            if (r < n) {
+                var k = load8(p + r) & 255;
+                if (k == 91) {                                    # CSI: parameters and intermediates, then one final byte
+                    r = r + 1;
+                    while ((r < n) && (((load8(p + r) & 255) < 64) || ((load8(p + r) & 255) > 126))) { r = r + 1; }
+                    r = r + 1;
+                } elif (k == 93) {                                # OSC: to BEL or ESC backslash
+                    r = r + 1;
+                    var go = 1;
+                    while ((r < n) && (go == 1)) {
+                        var o = load8(p + r) & 255;
+                        if (o == 7) { go = 0; }
+                        elif ((o == 27) && ((r + 1) < n) && ((load8(p + r + 1) & 255) == 92)) { r = r + 1; go = 0; }
+                        r = r + 1;
+                    }
+                } else {                                          # ESC, any intermediates (ESC ( B), and a final byte
+                    while ((r < n) && ((load8(p + r) & 255) >= 32) && ((load8(p + r) & 255) <= 47)) { r = r + 1; }
+                    r = r + 1;
+                }
+            }
+        } elif ((c == 10) || (c == 9) || ((c >= 32) && (c != 127))) {
+            store8(p + w, c);
+            w = w + 1;
+            r = r + 1;
+        } else { r = r + 1; }
+    }
+    return w;
+}
+# _acp_say_fenced: `n` bytes as one message, in a fence longer than any run of backticks inside it.
+fn _acp_say_fenced(p, n) {
+    var run = 0;
+    var best = 0;
+    var i = 0;
+    while (i < n) {
+        if (load8(p + i) == 96) { run = run + 1; if (run > best) { best = run; } } else { run = 0; }
+        i = i + 1;
+    }
+    var f = best + 1;
+    if (f < 3) { f = 3; }
+    var fb[32];
+    if (f > 30) { f = 30; }
+    var k = 0;
+    while (k < f) { store8(&fb + k, 96); k = k + 1; }
+    _acp_chunk("agent_message_chunk", &fb, f);
+    _acp_say("text\n");
+    _acp_chunk("agent_message_chunk", p, n);
+    if ((n > 0) && (load8(p + n - 1) != 10)) { _acp_say("\n"); }
+    _acp_chunk("agent_message_chunk", &fb, f);
+    return 0;
+}
+# _acp_run_cmd: command `ci` on its line (NUL-terminated, the prompt's first line). Returns the stop reason, or 0 when a turn it ran failed.
+fn _acp_run_cmd(ci, line, rest) {
+    var arg = arg_after(line);
+    if ((ci == 8) && (arg != 0)) {
+        if ((strlen(arg) >= 5) && (memeq(arg, "trust", 5) == 1)) {
+            _acp_say("`/tools trust` accepts changed tool definitions for every session of yours. Run it in the terminal, where it is shown what changed.");
+            return "end_turn";
+        }
+    }
+    if ((ci == 9) && (arg != 0)) {
+        if ((strlen(arg) >= 6) && (memeq(arg, "export", 6) == 1)) {
+            _acp_say("`/audit export` writes a file wherever it is told. Run it in the terminal.");
+            return "end_turn";
+        }
+    }
+    if (ci == 3) {                                                # /retry: a turn, streamed as one
+        if (session_last_user_index() < 0) { _acp_say("Nothing to retry: nothing has been said in this session yet."); return "end_turn"; }
+        if (seam_status(SEAM_HOOSH) == SEAM_ABSENT) { _acp_say("No model is wired ([hoosh].url), so there is nothing to retry with. The last reply is kept."); return "end_turn"; }
+        agent_stop_why_clear();
+        var rc = cmd_regenerate();
+        var stop = _acp_stop_reason(rc);
+        var why = agent_stop_why();
+        if ((stop != 0) && (why != 0) && (streq(stop, "cancelled") == 0)) { _acp_say("\n\n"); _acp_say(why); }
+        return stop;
+    }
+    _acp_cap_n = 0;
+    _acp_cap_cut = 0;
+    var sink = out_ring_sink();
+    var mode = out_mode();
+    out_ring_sink_set(&_acp_cap_sink);
+    out_mode_set(OUT_RING);
+    _acp_quiet = 1;
+    dispatch(line);
+    _acp_quiet = 0;
+    out_mode_set(mode);
+    out_ring_sink_set(sink);
+    var n = 0;
+    if (_acp_cap != 0) { n = _acp_cap_clean(_acp_cap, _acp_cap_n); }
+    if (n == 0) { _acp_say("(nothing to show)"); }
+    else { _acp_say_fenced(_acp_cap, n); }
+    if (_acp_cap_cut == 1) { _acp_say("(the output was longer than this view, and was cut)"); }
+    if (rest == 1) { _acp_say("\n(only the command's line was used; the rest of the prompt was not)"); }
+    if (intr_pending() == 1) { return "cancelled"; }
+    return "end_turn";
+}
+
 # _acp_session_open: session/load (`replay` 1) and session/resume (0). The session takes the directory the client gives now.
 fn _acp_session_open(params, replay) {
     var sf = _acp_str_field(params, "sessionId");
@@ -821,6 +1033,7 @@ fn _acp_session_open(params, replay) {
     _acp_result_open();
     _acp_puts("{}}");
     _acp_send();
+    _acp_commands_for(conv_uid_of(ci));                       # 0.62.2
     return 0;
 }
 
@@ -1092,12 +1305,27 @@ fn _acp_prompt(params) {
         _acp_mcp_unused = 0;
     }
     # The id register outlives the turn: a message read meanwhile that needs an answer of its own goes through _acp_refuse, which puts it back.
-    var rc = _acp_run_turn(_acp_ptext);
-    var why = agent_stop_why();
-    var stop = _acp_stop_reason(rc);
-    if ((stop != 0) && (why != 0) && (streq(stop, "cancelled") == 0)) {
-        _acp_say("\n\n");
-        _acp_say(why);
+    var rc = 0;
+    var stop = 0;
+    var fl = 0;
+    while ((fl < _acp_pn) && (load8(_acp_ptext + fl) != 10)) { fl = fl + 1; }
+    var cmd = _acp_cmd_match(_acp_ptext, fl);
+    if (cmd >= 0) {                                           # 0.62.2: a slash command the editor was offered
+        var rest = 0;
+        var q = fl;
+        while (q < _acp_pn) { if ((load8(_acp_ptext + q) & 255) > 32) { rest = 1; } q = q + 1; }
+        store8(_acp_ptext + fl, 0);
+        var e = fl;
+        while ((e > 0) && ((load8(_acp_ptext + e - 1) == 32) || (load8(_acp_ptext + e - 1) == 9))) { e = e - 1; store8(_acp_ptext + e, 0); }
+        stop = _acp_run_cmd(cmd, _acp_ptext, rest);
+    } else {
+        rc = _acp_run_turn(_acp_ptext);
+        var why = agent_stop_why();
+        stop = _acp_stop_reason(rc);
+        if ((stop != 0) && (why != 0) && (streq(stop, "cancelled") == 0)) {
+            _acp_say("\n\n");
+            _acp_say(why);
+        }
     }
     _acp_info_update();                                        # 0.62.0: its title and time, for the editor's list
     _acp_busy = 0;

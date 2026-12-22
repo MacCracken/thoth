@@ -949,7 +949,8 @@ fn test_acp_history() {
     assert_eq(_at_has("\"rawInput\":{\"path\":\"a.txt\"}"), 1, "the call keeps the arguments it was made with");
     assert_eq(_at_has("\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"file body\"}}]"), 1, "...and what it gave back");
     assert_eq(_at_has("\"locations\":[{\"path\":\""), 1, "...and where it looked");
-    assert_eq(_ah_count(sid), 5, "every update names the session");
+    assert_eq(_ah_count(sid), 6, "every update names the session, the command list after the answer included (0.62.2)");
+    assert(_at_pos("\"sessionUpdate\":\"available_commands_update\"") > pe, "...which comes after the history and the answer");
     assert((conv_cwd(conv_active()) != 0) && (streq(conv_cwd(conv_active()), d0) == 1), "the session takes the directory it is loaded in");
     _at_clear();
     # a reply whose rounds are not kept replays from the short record
@@ -972,7 +973,7 @@ fn test_acp_history() {
     _ah_say("assistant", evil);
     _at_clear();
     _ah_req(9, "session/load", "\"sessionId\":\"%S\",\"cwd\":\"%D1\",\"mcpServers\":[]");
-    assert_eq(_at_frames(), 3, "a history of hostile bytes is two strict updates and the answer");
+    assert_eq(_at_frames(), 4, "a history of hostile bytes is two strict updates, the answer and the command list");
     _at_clear();
     # resume: the same, without the history
     _ah_req(9, "session/resume", "\"sessionId\":\"nope\",\"cwd\":\"%D1\"");
@@ -987,7 +988,8 @@ fn test_acp_history() {
     store8(rb + ro, 0);
     acp_test_line(rb);
     assert_eq(_at_has("\"id\":9,\"result\":{}"), 1, "a resume answers, mcpServers or not");
-    assert_eq(_at_has("session/update"), 0, "...and replays nothing");
+    assert_eq(_at_has("_message_chunk"), 0, "...and replays nothing");
+    assert_eq(_at_has("available_commands_update"), 1, "...but tells the session its commands (0.62.2)");
     assert((conv_cwd(conv_find_uid(sid)) != 0) && (streq(conv_cwd(conv_find_uid(sid)), d1) == 1), "...and the session takes the new directory");
     _at_clear();
     # a conversation no editor opened is no session
@@ -1273,6 +1275,149 @@ fn test_acp_diff() {
     return 0;
 }
 
+# --- 0.62.2: the slash commands an editor is offered, and checkpoints that know their project ---------------------------------------------
+fn _ac_prompt(text) {
+    var b = alloc(4096);
+    var o = _append_cstr_cap(b, 0, 4096, "[{\"type\":\"text\",\"text\":\"");
+    o = _append_cstr_cap(b, o, 4096, text);
+    o = _append_cstr_cap(b, o, 4096, "\"}]");
+    store8(b + o, 0);
+    store8(_at_text, 0);
+    _at_prompt(b);
+    return 0;
+}
+fn test_acp_commands() {
+    test_group("acp: the slash commands an editor is offered (acp.cyr, 0.62.2)");
+    _at_ready();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    var pr = _at_pos("\"id\":2,\"result\":{\"sessionId\"");
+    var pu = _at_pos("\"sessionUpdate\":\"available_commands_update\"");
+    assert((pr >= 0) && (pu > pr), "a new session is told its commands, after its answer");
+    assert_eq(_ad_count("{\"name\":\""), ACP_CMD_N, "...all of them");
+    assert_eq(_at_has("{\"name\":\"rewind\",\"description\":\"Undo the model's file writes in this project; bare, list them\",\"input\":{\"hint\":\"a number from the list, or last\"}}"), 1, "...a command that takes input says what");
+    assert_eq(_at_has("{\"name\":\"retry\",\"description\":\"Run your last message again for a fresh reply\"}"), 1, "...one that takes none says nothing");
+    assert_eq(_at_has("\"name\":\"quit\""), 0, "...and what makes no sense in an editor is not offered");
+    assert(_at_frames() > 0, "...in strict frames");
+    _at_clear();
+    var sink0 = out_ring_sink();
+    var mode0 = out_mode();
+    _ac_prompt("/context");
+    assert_eq(strlen(_at_text), 0, "an offered command runs here, and the model is not asked");
+    assert_eq(out_ring_sink(), sink0, "...and the output sink it borrowed is put back");
+    assert_eq(out_mode(), mode0, "...and the output mode");
+    assert_eq(_at_has("\"text\":\"```\"}"), 1, "...its output in a fence");
+    assert_eq(_at_has("\"stopReason\":\"end_turn\""), 1, "...and the turn ends as any does");
+    assert(_at_frames() > 0, "...in strict frames");
+    _at_clear();
+    _ac_prompt("/grants  ");
+    assert_eq(strlen(_at_text), 0, "trailing blanks are no argument");
+    assert_eq(_at_has("\"text\":\"```\"}"), 1, "...and it runs");
+    _at_clear();
+    _ac_prompt("/tools trust everything");
+    assert_eq(_at_has("Run it in the terminal"), 1, "/tools trust is refused here");
+    assert_eq(strlen(_at_text), 0, "...and nothing is asked of the model");
+    _at_clear();
+    _ac_prompt("/audit export /tmp/x");
+    assert_eq(_at_has("writes a file wherever it is told"), 1, "/audit export is refused here");
+    _at_clear();
+    _ac_prompt("/retry");
+    assert_eq(_at_has("Nothing to retry"), 1, "/retry with nothing said says so");
+    _at_clear();
+    _ac_prompt("/quit");
+    assert_streq(_at_text, "/quit", "a command not offered is text for the model");
+    _at_clear();
+    _ac_prompt("/contextual words");
+    assert_streq(_at_text, "/contextual words", "...and so is a word that only begins with one");
+    _at_clear();
+    _at_prompt("[{\"type\":\"text\",\"text\":\"/jobs\"},{\"type\":\"text\",\"text\":\"and more\"}]");
+    assert_eq(_at_has("only the command's line was used"), 1, "the rest of a prompt beside a command is named as unused");
+    _at_clear();
+    # the cleaner and the fence
+    var raw = alloc(128);
+    var src = "a\x1b[31mb\x1b]0;title\x07c\x1b(Bd\re\x01f\tg\n";
+    var sn = strlen(src);
+    memcpy(raw, src, sn);
+    var cn = _acp_cap_clean(raw, sn);
+    store8(raw + cn, 0);
+    assert_streq(raw, "abcdef\tg\n", "a command's output keeps its text and loses every escape and control byte");
+    _acp_busy = 1;
+    _acp_sid = _at_sid();
+    _acp_quiet = 1;
+    _acp_on_reply("summary text", 12);
+    assert_eq(_at_has("summary text"), 0, "what the model says while a command runs (a /compact summary) is not the reply");
+    _acp_quiet = 0;
+    _acp_say_fenced("x```y", 5);
+    assert_eq(_at_has("\"text\":\"````\"}"), 1, "a fence is longer than any run of backticks inside it");
+    _acp_busy = 0;
+    _acp_sid = 0;
+    _at_clear();
+    return 0;
+}
+
+# Two projects in one process, as an editor's thoth has them: each makes its own checkpoint directory, and /rewind is of the project it is in.
+fn test_acp_projects() {
+    test_group("acp: checkpoints in two projects (checkpoint.cyr, 0.62.2)");
+    #ifdef CYRIUS_TARGET_WIN
+    return 0;
+    #endif
+    var sv_root = project_root_display();
+    var cw = alloc(4096);
+    sys_getcwd(cw, 4096);
+    var p1 = alloc(4200); var o1 = _append_cstr_cap(p1, 0, 4200, cw); o1 = _append_cstr_cap(p1, o1, 4200, "/build/.thoth_ap/p1"); store8(p1 + o1, 0);
+    var p2 = alloc(4200); var o2 = _append_cstr_cap(p2, 0, 4200, cw); o2 = _append_cstr_cap(p2, o2, 4200, "/build/.thoth_ap/p2"); store8(p2 + o2, 0);
+    var st[16];
+    var ob = alloc(256);
+    exec_shell_capture("rm -rf build/.thoth_ap && mkdir -p build/.thoth_ap/p1 build/.thoth_ap/p2 && printf 'one\\n' > build/.thoth_ap/p1/f.txt && printf 'two\\n' > build/.thoth_ap/p2/f.txt", ob, 255, 10000, &st);
+    ckpt_reset();
+    sys_chdir(p1);
+    project_root_moved(p1);
+    assert_eq(ckpt_capture("f.txt", 7), 1, "premise: a checkpoint in the first project");
+    file_write_all("f.txt", "ONE\n", 4);
+    ckpt_wrote("ONE\n", 4);
+    sys_chdir(p2);
+    project_root_moved(p2);
+    assert_eq(ckpt_capture("f.txt", 8), 1, "the second project gets a checkpoint of its own");
+    assert_eq(is_dir(str_from(".thoth/checkpoints")), 1, "...in its own directory");
+    file_write_all("f.txt", "TWO\n", 4);
+    ckpt_wrote("TWO\n", 4);
+    assert_eq(ckpt_count_here(), 1, "each project sees its own writes");
+    assert_eq(ckpt_last_turn(), 8, "...the last of them");
+    assert_eq(ckpt_restore_turn(7), 0, "the other project's turn is not undone here");
+    assert_eq(ckpt_restore_failed(), 0, "...nor counted as a write that could not be undone");
+    assert_eq(ckpt_restore_one(0), 0, "...nor its entry, asked for by place");
+    feed_clear();
+    var svm = out_mode();
+    out_mode_set(OUT_RING);
+    cmd_rewind("/rewind");
+    feed_flush_pending();
+    out_mode_set(svm);
+    var seen7 = 0; var seen8 = 0; var one = 0;
+    var li = 0;
+    while (li < feed_count()) {
+        var lp = feed_line_ptr(li); var ll = feed_line_len(li);
+        if (_t_count_sub(lp, ll, "turn 7", 6) > 0) { seen7 = 1; }
+        if (_t_count_sub(lp, ll, "turn 8", 6) > 0) { seen8 = 1; }
+        if (_t_count_sub(lp, ll, "checkpoints (1,", 15) > 0) { one = 1; }
+        li = li + 1;
+    }
+    feed_clear();
+    assert((seen8 == 1) && (seen7 == 0) && (one == 1), "/rewind lists this project's writes, numbered among themselves");
+    var b = alloc(64);
+    var n = file_read_all("f.txt", b, 63); store8(b + n, 0);
+    assert_streq(b, "TWO\n", "...and nothing here changed");
+    sys_chdir(p1);
+    project_root_moved(p1);
+    assert_eq(ckpt_last_turn(), 7, "back in the first, its own turn is the last");
+    assert_eq(ckpt_restore_turn(7), 1, "...and undone there");
+    n = file_read_all("f.txt", b, 63); store8(b + n, 0);
+    assert_streq(b, "one\n", "...from its own snapshot");
+    sys_chdir(cw);
+    project_root_moved(sv_root);
+    ckpt_reset();
+    exec_shell_capture("rm -rf build/.thoth_ap", ob, 255, 10000, &st);
+    return 0;
+}
+
 fn test_acp() {
     test_acp_scan();
     test_acp_routing();
@@ -1284,6 +1429,8 @@ fn test_acp() {
     test_acp_history();     # 0.62.0
     test_acp_store();
     test_acp_diff();        # 0.62.1
+    test_acp_commands();    # 0.62.2
+    test_acp_projects();
     _acp_turn_fn = 0;
     return 0;
 }

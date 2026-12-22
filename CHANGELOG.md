@@ -4,6 +4,40 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.62.2] - 2026-12-21
+
+**An editor is offered thoth's commands, and edits work in a second project.** An editor showed nothing after a `/`, and a line starting with one went to the model as text. Now a session is told the thirteen commands that make sense beside an
+editor, and they run there. Writing this turned up a bug from 0.56.0: an editor's thoth made its checkpoint directory in the first project it worked in only, so every edit of an existing file in any other project was refused.
+
+**What changes for you:**
+
+- **The editor offers `/context`, `/compact`, `/rewind`, `/retry`, `/diff`, `/git`, `/jobs`, `/grants`, `/tools`, `/audit`, `/models`, `/state` and `/reload`.** Each answers with one message in a code fence, without colour. `/retry` streams a fresh
+  reply, as any prompt does.
+- **`/tools trust` and `/audit export` are refused in the editor.** The first accepts changed tool definitions for every session, and the second writes a file wherever it is told; run them in the terminal. Any other line starting with `/` still goes
+  to the model.
+- **Edits work in every project an editor opens,** and `/rewind` there lists and undoes that project's writes only.
+
+### Added
+
+- `available_commands_update` after `session/new`, `session/load` and `session/resume`, and the commands it lists ([ADR-0024](docs/adr/0024-acp-is-a-surface-not-a-second-loop.md)'s update).
+
+### Fixed
+
+- **An editor's thoth refused every edit of an existing file outside its first project** ("could not checkpoint the file first"). The checkpoint directory was made once per process, and its check for a link was made there only. Both are per project now.
+- **`/rewind` in a thoth that had worked in several projects** listed every project's writes, and numbered them together. It lists the current project's. An undo of another project's write is refused, and is not counted as a failure.
+
+### Verified
+
+- 1022 (gui) + 2987 (agent) + 2761 (core) + 1156 (tui) + 190 (render) = 8,116 assertions, 0 failures, on Linux (stdin closed, stdin open, and under a parent that reaps nothing) and under `qemu-aarch64`. A Raspberry Pi passes 8,114 (two core
+  checks do not run under its home directory), and macOS passes natively (8,054). `cyrius test`, run as CI runs it, writes 59 KB and no line over 1,317 bytes.
+- **Live:** `acp-drive.py` (131 steps) against the published ACP v1 schema, 19,348 frames. A session is told its commands. `/rewind` lists the writes and `/rewind last` removes the file the last turn made. `/diff` answers fenced, `/tools trust` is refused, and
+  `/quit` reaches the model. An edit in a second project is made, and `/rewind` there lists only it. The same edit on 0.62.1 was refused, reproduced before the fix.
+- **On AGNOS** (1.58.2): the ring-3 ACP client ends with `/context`, fenced: 20 steps, 64 frames, none bad. Ring 3, `--turn`, `--tui` (80 checks) and `--hostile` (0 flagged) all pass.
+- `hostile-wire.py` passes here and on the Mac, and so do `acp-drive.py` (130 steps there, with no daimon) and the line half of `preview-drive.py`. `preview-drive.py` and `turn-drive.py` pass here.
+- **The new code was broken on purpose in 19 ways,** and the tests catch all of them. The first pass let one through. Undoing another project's turn was refused one level down, but was counted as a write that could not be undone, which `/rewind` reports
+  as an incomplete undo. It is filtered out before that now, with a test.
+- **Not run:** the real providers, iron, and a real editor.
+
 ## [0.62.1] - 2026-12-21
 
 **An editor shows the change before you approve it.** Since 0.61.0 the terminal and the window show an edit's change with its question. An editor driving `thoth acp` still got only `edit a.txt`. Now the permission request carries the change as a diff, which the

@@ -148,6 +148,13 @@ def shape_update(u, sessions):
     v = up['sessionUpdate']
     if v in ('agent_message_chunk', 'agent_thought_chunk', 'user_message_chunk'):
         shape_block(up.get('content'))
+    if v == 'available_commands_update':
+        cmds = up.get('availableCommands')
+        if not isinstance(cmds, list) or not cmds or any(not isinstance(x.get('name'), str) or x['name'].startswith('/') or not isinstance(x.get('description'), str) for x in cmds):
+            raise Bad('available_commands_update: %r' % (up,))
+        for x in cmds:
+            if 'input' in x and not isinstance((x['input'] or {}).get('hint'), str):
+                raise Bad('command input: %r' % (x,))
     if v == 'session_info_update':
         if 'title' in up and not isinstance(up['title'], str):
             raise Bad('session_info_update title: %r' % (up,))
@@ -255,6 +262,8 @@ class Client:
                 schema_check('Error', m['error'])
             elif self.sent.get(m.get('id')) in RESULT_DEF:
                 schema_check(RESULT_DEF[self.sent[m['id']]], m['result'])
+                if self.sent[m['id']] == 'session/new' and isinstance(m['result'].get('sessionId'), str):
+                    self.sessions.add(m['result']['sessionId'])      # 0.62.2: its command list follows the answer, in the same read
         except (ValueError, KeyError, TypeError, Bad) as e:
             self.violations.append((repr(e), line[:300]))
             return
@@ -378,6 +387,7 @@ enabled = true
 ''' % (PORT, daimon))
     open(LAB + '/one/only-in-one.txt', 'w').write('the-text-of-one\n')
     open(LAB + '/one/editme.txt', 'w').write('line\nbefore\n')
+    open(LAB + '/two/editme2.txt', 'w').write('second\n')
     open(LAB + '/two/only-in-two.txt', 'w').write('the-text-of-two\n')
     open(LAB + '/one/AGENTS.md', 'w').write('agents-note-of-one\n')
     open(LAB + '/outside.txt', 'w').write('the-text-outside\n')
@@ -614,6 +624,34 @@ def run(env):
     check('a new file is a change from nothing', cd and cd[0].get('oldText') is None and cd[0].get('newText') == 'new\n', cd)
     check('...made', open(one + '/made.txt').read() == 'new\n' if os.path.exists(one + '/made.txt') else False)
 
+    # --- the slash commands an editor is offered (0.62.2) -----------------------------------------------------------------------------
+    cu = [f['params']['update'] for f in c.frames if f.get('method') == 'session/update' and f['params']['update']['sessionUpdate'] == 'available_commands_update' and f['params']['sessionId'] == sid]
+    names = [x['name'] for x in cu[0]['availableCommands']] if cu else []
+    check('a session is told its commands', {'rewind', 'diff', 'retry', 'context', 'compact'} <= set(names) and 'quit' not in names, names)
+    def fenced(up):
+        t = text_of(up)
+        return t.startswith('```') and t.rstrip().endswith('```'), t
+    rsp, up, _ = c.turn(sid, '/rewind')
+    ok, t = fenced(up)
+    check('/rewind lists the writes, fenced', ok and 'editme.txt' in t and 'made.txt' in t and stop_of(rsp) == 'end_turn', t[:400])
+    rsp, up, _ = c.turn(sid, '/rewind last')
+    check('/rewind last undoes the last turn that wrote: the new file goes', not os.path.exists(one + '/made.txt'), text_of(up)[:300])
+    rsp, up, _ = c.turn(sid, '/diff')
+    ok, t = fenced(up)
+    check('/diff answers, fenced, here with no repository to compare', ok and 'no git' in t, t[:300])
+    rsp, up, _ = c.turn(sid, '/tools trust x')
+    check('/tools trust is the terminal\'s', 'Run it in the terminal' in text_of(up), text_of(up)[:300])
+    m0 = len(open(LAB + '/stub.log', errors='replace').read())
+    rsp, up, _ = c.turn(sid, '/quit')
+    check('a command not offered goes to the model', 'POST' in open(LAB + '/stub.log', errors='replace').read()[m0:] and 'hello from stub' in text_of(up), text_of(up)[:200])
+    s2b = c.new_session(two)
+    rsp, up, perms = c.turn(s2b, 'round: [["edit", {"path": "editme2.txt", "old_string": "second", "new_string": "SECOND"}]]', answer='once')
+    done = [u for u in up if u['sessionUpdate'] == 'tool_call_update']
+    check('an edit in a second project is made (0.62.1 refused it: no checkpoint directory there)', done and done[0]['status'] == 'completed' and open(two + '/editme2.txt').read() == 'SECOND\n', done)
+    rsp, up, _ = c.turn(s2b, '/rewind')
+    t = text_of(up)
+    check('...and /rewind there lists that project\'s writes only', 'editme2.txt' in t and 'editme.txt' not in t.replace('editme2.txt', ''), t[:400])
+
     # --- garbage -------------------------------------------------------------------------------------------------------------------
     def ping(name):
         r = c.request('session/close', {'sessionId': 'x'}, secs=20)
@@ -744,7 +782,8 @@ def run(env):
     r = c.request('session/load', {'sessionId': s, 'cwd': one, 'mcpServers': []}, secs=20)
     ups = [f['params']['update'] for f in c.frames[mark:] if f.get('method') == 'session/update']
     kinds = [u['sessionUpdate'] for u in ups]
-    check('...and loads it: the answer comes after the history', r and r.get('result') == {} and c.frames.index(r) > max([c.frames.index(f) for f in c.frames[mark:] if f.get('method') == 'session/update'] or [0]), (r, kinds))
+    hist = [f for f in c.frames[mark:] if f.get('method') == 'session/update' and f['params']['update']['sessionUpdate'] != 'available_commands_update']
+    check('...and loads it: the answer comes after the history', r and r.get('result') == {} and c.frames.index(r) > max([c.frames.index(f) for f in hist] or [0]), (r, kinds))
     users = [u['content']['text'] for u in ups if u['sessionUpdate'] == 'user_message_chunk']
     check('...what the operator said, in order', users == ['hello', 'read: only-in-one.txt'], users)
     check('...and what the model said', text_of(ups).count('hello from stub') >= 1, kinds)
@@ -757,7 +796,7 @@ def run(env):
     check('...and the model reads the conversation before it', sent and int(sent[-1]) > 3, sent[-3:])
     mark = len(c.frames)
     r = c.request('session/resume', {'sessionId': s, 'cwd': two}, secs=20)
-    check('session/resume answers with no history', r and r.get('result') == {} and not [f for f in c.frames[mark:] if f.get('method') == 'session/update'], r)
+    check('session/resume answers with no history', r and r.get('result') == {} and not [f for f in c.frames[mark:] if f.get('method') == 'session/update' and f['params']['update']['sessionUpdate'] != 'available_commands_update'], r)
     r = c.request('session/load', {'sessionId': '0000000000000000', 'cwd': one, 'mcpServers': []})
     check('loading a session nobody made is -32002', r and r.get('error', {}).get('code') == -32002, r)
     r = c.request('session/list', {'cursor': 'not-ours'})
