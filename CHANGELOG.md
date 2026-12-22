@@ -4,6 +4,36 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.62.1] - 2026-12-21
+
+**An editor shows the change before you approve it.** Since 0.61.0 the terminal and the window show an edit's change with its question. An editor driving `thoth acp` still got only `edit a.txt`. Now the permission request carries the change as a diff, which the
+editor draws, and the finished call shows it again.
+
+**What changes for you:**
+
+- **The editor's approval shows the diff** for `edit` and `create_file`: the whole file before and after, with its path. For a new file there is no text before.
+- **The call shows it again once the write is made.** A write that was refused, or that failed, shows only why.
+- **A file over 1 MiB, before or after,** is named as too large to show here instead.
+
+### Added
+
+- `diff` content, with the tool's kind and location, in `session/request_permission` for a write, and on the write's `tool_call_update` once it is made ([ADR-0028](docs/adr/0028-a-change-is-seen-before-it-is-approved.md)'s update).
+
+### Known
+
+- **A reopened session shows past edits by their arguments and result,** not as diffs: the store does not keep the files as they were.
+
+### Verified
+
+- 1022 (gui) + 2948 (agent) + 2761 (core) + 1156 (tui) + 190 (render) = 8,077 assertions, 0 failures, on Linux (stdin closed, stdin open, and under a parent that reaps nothing) and under `qemu-aarch64`. A Raspberry Pi passes 8,075 (two core
+  checks do not run under its home directory), and macOS passes natively (8,015).
+- **Live:** `acp-drive.py` (123 steps) against the published ACP v1 schema, 19,297 frames. An edit allowed through the editor carries its diff in the question and on the call, and the file is as shown. A rejected edit shows its diff in the question, its call fails with
+  none, and nothing is written. A new file's diff has no text before it.
+- **On AGNOS** (1.58.2): the ring-3 ACP client's create waits for its diff in the permission request, 19 steps, 54 frames, none bad. Ring 3, `--turn`, `--tui` (80 checks) and `--hostile` (0 flagged) all pass.
+- `hostile-wire.py` passes here and on the Mac, and so do `acp-drive.py` (122 steps there, with no daimon) and the line half of `preview-drive.py`. `preview-drive.py` and `turn-drive.py` pass here.
+- **The new code was broken on purpose in 9 ways,** and the tests catch all of them. The first pass let one through: a new preview did not clear the last one's texts, which no write could reach but a question could. It has a test now.
+- **Not run:** the real providers, iron, and a real editor.
+
 ## [0.62.0] - 2026-12-21
 
 **An editor's sessions are kept.** `thoth acp` kept its sessions in memory under ids it made up per process, so restarting the editor or thoth lost every thread, and a process that had opened 64 sessions could open no more. Now a session is a conversation in your

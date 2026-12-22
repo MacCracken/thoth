@@ -49,3 +49,9 @@ The field shows the change in the approval itself. Claude Code's permission dial
 - **A pager for the change, apart from the feed.** A second modal over the question. The feed already scrolls and keeps the change as the record.
 - **The cooked question, with the diff printed above it.** A change longer than the screen could not be read back: the alternate screen has no scrollback.
 - **Lock the file for the question.** Nothing on every platform locks against an editor, and the operator may be the one changing it. Comparing is enough to refuse.
+
+## 0.62.1 update — the editor's cut
+
+An editor is asked through `session/request_permission`, and since 0.62.1 the request carries the change: a `diff` with the whole file before and after (no text before, for a new file), the call's kind and its location. The editor draws the diff
+from those. The call's result carries the diff again once the write is made, and a refused or failed write carries only why. A question shows the change only when it names the file the change was worked out for. A file over 1 MiB before
+or after is named as too large to show, in the diff's place. The preview record keeps the two texts for this, pointing into the writer's buffers until the preview ends, as its lines do.

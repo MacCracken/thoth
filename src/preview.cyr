@@ -25,6 +25,10 @@ var _pv_cut = 0;              # lines of the change that are not held
 var _pv_new = 0;              # 1: the change makes a new file
 var _pv_whole = 0;            # 1: too large to align line by line, so it is the old lines and then the new
 var _pv_gen = 0;              # moves with every preview, for a front end's repaint
+var _pv_ob = 0;               # 0.62.1: the whole texts, before and after, for a surface that shows a change whole (ACP's diff); the writer's buffers
+var _pv_ol = 0;
+var _pv_nb = 0;
+var _pv_nl = 0;
 
 fn _pv_alloc() {
     if (_pv == 0) { _pv = alloc(PREVIEW_MAX * PV_SZ); }
@@ -37,6 +41,7 @@ fn _pv_alloc() {
 fn preview_begin(path, newfile) {
     if (_pv_alloc() == 0) { return 0; }
     _pv_n = 0; _pv_adds = 0; _pv_dels = 0; _pv_cut = 0; _pv_whole = 0;
+    _pv_ob = 0; _pv_ol = 0; _pv_nb = 0; _pv_nl = 0;
     _pv_new = 0;
     if (newfile == 1) { _pv_new = 1; }
     var n = strlen(path);
@@ -64,6 +69,16 @@ fn preview_add(kind, lineno, p, n) {
     return 1;
 }
 fn preview_counts(adds, dels) { _pv_adds = adds; _pv_dels = dels; return 0; }
+# preview_bodies_set (0.62.1): the file as it is and as it would be. They stay the writer's buffers, valid until preview_end, like the lines.
+fn preview_bodies_set(ob, ol, nb, nl) {
+    if (_pv_active == 0) { return 0; }
+    _pv_ob = ob; _pv_ol = ol; _pv_nb = nb; _pv_nl = nl;
+    return 1;
+}
+fn preview_old() { return _pv_ob; }
+fn preview_old_len() { return _pv_ol; }
+fn preview_new() { return _pv_nb; }
+fn preview_new_len() { return _pv_nl; }
 fn preview_whole_set() { _pv_whole = 1; return 0; }
 fn preview_end() { _pv_active = 0; _pv_gen = _pv_gen + 1; return 0; }
 

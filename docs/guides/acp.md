@@ -33,6 +33,7 @@ project it was in last ([ADR-0029](../adr/0029-an-editors-session-is-a-conversat
 | Mention a file in the session's directory | The file attached, as an `@mention` typed in the TUI would be |
 | Let the model use a tool | A tool call with its kind, its location and its arguments, then its result |
 | Reach a gated action | A permission request: allow once, allow for this session, or reject |
+| Let the model change a file | The permission request shows the change as a diff, and the finished call shows it again. A file over 1 MiB is named instead |
 | Press stop | The turn ends `cancelled`. A running command is stopped |
 | Open the history | Every session with something said in it, newest first, with its title (its first prompt) and when it was last used |
 | Reopen a past session | What was said, the thinking, each tool call with its arguments and result, and the replies, then the session takes prompts again |

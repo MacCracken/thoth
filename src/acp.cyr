@@ -26,6 +26,7 @@ var ACP_LINE_CAP = 4194304;       # one message. Larger is refused, and the byte
 var ACP_RBUF_CAP = 65536;
 var ACP_RESULT_CAP = 32768;       # a tool's result shown to the editor; the model's copy is unaffected
 var ACP_ARGS_CAP = 65536;         # arguments past this are not repeated to the editor
+var ACP_DIFF_CAP = 1048576;       # 0.62.1: a file larger than this, before or after, is not sent whole as a diff; a note says so
 var ACP_LIST_PAGE = 50;           # sessions a session/list page holds
 var ACP_TC_MAX = 64;
 var ACP_FD_IN = 100;
@@ -86,6 +87,7 @@ var _acp_cwd_now = 0;
 var _acp_mcp_unused = 0;          # servers the editor offered that thoth does not connect, said once at the next prompt
 
 var _acp_tc_q[64];                # tool calls in flight, oldest first: results come back in call order
+var _acp_tc_w[64];                # 0.62.1: beside each, 1 when it writes a file (edit, create_file): its result then carries the change
 var _acp_tc_head = 0;
 var _acp_tc_n = 0;
 var _acp_tc_seq = 0;
@@ -347,7 +349,11 @@ fn _acp_on_tool_call(name, args) {
     _acp_tc_seq = _acp_tc_seq + 1;
     _acp_tc_last = _acp_tc_seq;
     if (_acp_tc_n < ACP_TC_MAX) {
-        store64(&_acp_tc_q + ((_acp_tc_head + _acp_tc_n) % ACP_TC_MAX) * 8, _acp_tc_seq);
+        var slot = (_acp_tc_head + _acp_tc_n) % ACP_TC_MAX;
+        store64(&_acp_tc_q + slot * 8, _acp_tc_seq);
+        var wr = 0;
+        if ((name != 0) && ((streq(name, "edit") == 1) || (streq(name, "create_file") == 1))) { wr = 1; }
+        store64(&_acp_tc_w + slot * 8, wr);
         _acp_tc_n = _acp_tc_n + 1;
     }
     var nm = name;
@@ -367,9 +373,44 @@ fn _acp_on_tool_call(name, args) {
     _acp_update_close();
     return 0;
 }
+# --- a change, shown whole (0.62.1, ADR-0028's ACP cut) ---------------------------------------------------------------------------------
+# An editor draws a diff from the whole file before and after, so thoth sends both: with the permission question for a write, and on the call
+# once the write is made. A path is the session's, made absolute. A file past ACP_DIFF_CAP is named instead, as too large to show here.
+fn _acp_put_abs(path) {
+    if ((load8(path) != 47) && (_acp_cwd_now != 0)) {
+        _acp_esc_c(_acp_cwd_now);
+        _acp_puts("/");
+    }
+    _acp_esc_c(path);
+    return 0;
+}
+# _acp_put_change: one content item. `newfile` 1: the file did not exist, and oldText is null.
+fn _acp_put_change(path, ob, ol, nb, nl, newfile) {
+    if ((ol > ACP_DIFF_CAP) || (nl > ACP_DIFF_CAP)) {
+        _acp_puts("{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"(the change to ");
+        _acp_esc_c(path);
+        _acp_puts(" is too large to show here: ");
+        _acp_int(ol);
+        _acp_puts(" bytes before, ");
+        _acp_int(nl);
+        _acp_puts(" after)\"}}");
+        return 0;
+    }
+    _acp_puts("{\"type\":\"diff\",\"path\":\"");
+    _acp_put_abs(path);
+    _acp_puts("\",\"oldText\":");
+    if (newfile == 1) { _acp_puts("null"); }
+    else { _acp_puts("\""); _acp_esc(ob, ol); _acp_puts("\""); }
+    _acp_puts(",\"newText\":\"");
+    _acp_esc(nb, nl);
+    _acp_puts("\"}");
+    return 1;
+}
+
 fn _acp_on_tool_result(ok, text) {
     if ((_acp_busy == 0) || (_acp_tc_n == 0)) { return 0; }
     var seq = load64(&_acp_tc_q + _acp_tc_head * 8);
+    var wr = load64(&_acp_tc_w + _acp_tc_head * 8);
     _acp_tc_head = (_acp_tc_head + 1) % ACP_TC_MAX;
     _acp_tc_n = _acp_tc_n - 1;
     _acp_update_open("tool_call_update");
@@ -378,14 +419,27 @@ fn _acp_on_tool_result(ok, text) {
     _acp_puts("\",\"status\":\"");
     if (ok == 1) { _acp_puts("completed"); } else { _acp_puts("failed"); }
     _acp_puts("\"");
-    if (text != 0) {
-        var n = strlen(text);
-        var cut = 0;
-        if (n > ACP_RESULT_CAP) { n = ACP_RESULT_CAP; cut = 1; }
-        _acp_puts(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"");
-        _acp_esc(text, n);
-        if (cut == 1) { _acp_puts("\\n(cut for this view; the model received all of it)"); }
-        _acp_puts("\"}}]");
+    # 0.62.1: a write that was made carries the change, from what the write kept; one that was not made carries only why
+    var change = 0;
+    if ((wr == 1) && (ok == 1) && (edit_last_ok() == 1)) { change = 1; }
+    if ((text != 0) || (change == 1)) {
+        _acp_puts(",\"content\":[");
+        if (change == 1) {
+            var nf = 0;
+            if (edit_last_old_len() == 0) { nf = 1; }               # create_file: there was no file before
+            _acp_put_change(edit_last_path(), edit_last_old(), edit_last_old_len(), edit_last_new(), edit_last_new_len(), nf);
+            if (text != 0) { _acp_puts(","); }
+        }
+        if (text != 0) {
+            var n = strlen(text);
+            var cut = 0;
+            if (n > ACP_RESULT_CAP) { n = ACP_RESULT_CAP; cut = 1; }
+            _acp_puts("{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"");
+            _acp_esc(text, n);
+            if (cut == 1) { _acp_puts("\\n(cut for this view; the model received all of it)"); }
+            _acp_puts("\"}}");
+        }
+        _acp_puts("]");
     }
     _acp_update_close();
     return 0;
@@ -1179,7 +1233,17 @@ fn _acp_confirm(verb, obj) {
     _acp_esc_c(verb);
     _acp_puts(" ");
     _acp_esc_c(obj);
-    _acp_puts("\"},\"options\":[{\"optionId\":\"once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},");
+    _acp_puts("\"");
+    # 0.62.1: a write is asked about with the change it would make, so the editor can show it in the question. Only when the question names
+    # the file the change was worked out for: any other question shows none.
+    if ((preview_active() == 1) && (preview_new() != 0) && (_acp_is_write_verb(verb) == 1) && (streq(obj, preview_path()) == 1)) {
+        _acp_puts(",\"kind\":\"edit\",\"locations\":[{\"path\":\"");
+        _acp_put_abs(preview_path());
+        _acp_puts("\"}],\"content\":[");
+        _acp_put_change(preview_path(), preview_old(), preview_old_len(), preview_new(), preview_new_len(), preview_new_file());
+        _acp_puts("]");
+    }
+    _acp_puts("},\"options\":[{\"optionId\":\"once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},");
     _acp_puts("{\"optionId\":\"session\",\"name\":\"Allow for this session\",\"kind\":\"allow_always\"},");
     _acp_puts("{\"optionId\":\"reject\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}}");
     _acp_send();
@@ -1187,6 +1251,11 @@ fn _acp_confirm(verb, obj) {
     _acp_want_id = 0;
     if (intr_pending() == 1) { return 0; }                    # a cancel read in the same batch as an allow: the cancel wins
     return _acp_answer;
+}
+
+fn _acp_is_write_verb(v) {
+    if ((streq(v, "edit") == 1) || (streq(v, "create") == 1)) { return 1; }
+    return 0;
 }
 
 # The wait polls: while a turn waits on the network or a command, drain stdin so a cancel is seen.

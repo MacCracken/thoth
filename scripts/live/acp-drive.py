@@ -127,6 +127,18 @@ def shape_block(c):
     if not isinstance(c, dict) or c.get('type') != 'text' or not isinstance(c.get('text'), str):
         raise Bad('content block: %r' % (c,))
 
+def shape_tool_content(c):
+    """One item of a tool call's content: text, or (0.62.1) a diff of a whole file."""
+    if c.get('type') == 'diff':
+        if not isinstance(c.get('path'), str) or not c['path'].startswith('/') or not isinstance(c.get('newText'), str):
+            raise Bad('diff: %r' % (c,))
+        if c.get('oldText') is not None and not isinstance(c['oldText'], str):
+            raise Bad('diff oldText: %r' % (c,))
+        return
+    if c.get('type') != 'content':
+        raise Bad('tool content: %r' % (c,))
+    shape_block(c.get('content'))
+
 def shape_update(u, sessions):
     if u.get('sessionId') not in sessions:
         raise Bad('update for a session nobody opened: %r' % (u.get('sessionId'),))
@@ -153,10 +165,8 @@ def shape_update(u, sessions):
         for loc in up.get('locations', []):
             if not isinstance(loc.get('path'), str) or not loc['path'].startswith('/'):
                 raise Bad('location: %r' % (loc,))
-        for c in up.get('content', []):
-            if c.get('type') != 'content':
-                raise Bad('tool content: %r' % (c,))
-            shape_block(c.get('content'))
+        for c in up.get('content') or []:
+            shape_tool_content(c)
 
 class Client:
     schema_ok = 0
@@ -232,6 +242,8 @@ class Client:
                     raise Bad('permission for an unknown session')
                 if not isinstance(pp['toolCall'].get('toolCallId'), str):
                     raise Bad('permission toolCall')
+                for c in pp['toolCall'].get('content') or []:
+                    shape_tool_content(c)
                 if not pp['options'] or any(o['kind'] not in OPTKINDS or not o['name'] or not o['optionId'] for o in pp['options']):
                     raise Bad('permission options')
                 schema_check('RequestPermissionRequest', m['params'])
@@ -358,11 +370,14 @@ stream = true
 timeout_ms = 20000
 [shell]
 enabled = true
+[edit]
+enabled = true
 [memory]
 enabled = true
 %s---
 ''' % (PORT, daimon))
     open(LAB + '/one/only-in-one.txt', 'w').write('the-text-of-one\n')
+    open(LAB + '/one/editme.txt', 'w').write('line\nbefore\n')
     open(LAB + '/two/only-in-two.txt', 'w').write('the-text-of-two\n')
     open(LAB + '/one/AGENTS.md', 'w').write('agents-note-of-one\n')
     open(LAB + '/outside.txt', 'w').write('the-text-outside\n')
@@ -576,6 +591,28 @@ def run(env):
     c.send({'jsonrpc': '2.0', 'id': rid, 'method': 'session/prompt', 'params': {'sessionId': sid, 'prompt': [{'type': 'image', 'data': 'AAAA', 'mimeType': 'image/png'}]}})
     r = c.wait(lambda f: f.get('id') == rid, 10)
     check('an image block is refused', r and r.get('error', {}).get('code') == -32602, r)
+
+    # --- a write's change, with its question and on its call (0.62.1) ----------------------------------------------------------------
+    def edit_round(old, new):
+        return 'round: [["edit", {"path": "editme.txt", "old_string": "%s", "new_string": "%s"}]]' % (old, new)
+    rsp, up, perms = c.turn(sid, edit_round('before', 'after'), answer='once')
+    tc = perms[0]['params']['toolCall'] if perms else {}
+    diffs = [x for x in tc.get('content', []) if x.get('type') == 'diff']
+    check('an edit is asked about with its change', len(diffs) == 1 and tc.get('kind') == 'edit' and tc.get('locations') == [{'path': one + '/editme.txt'}], tc)
+    check('...the whole file before and after', diffs and diffs[0].get('path') == one + '/editme.txt' and diffs[0].get('oldText') == 'line\nbefore\n' and diffs[0].get('newText') == 'line\nafter\n', diffs)
+    done = [u for u in up if u['sessionUpdate'] == 'tool_call_update']
+    dd = [x for x in (done[0].get('content') or []) if x.get('type') == 'diff'] if done else []
+    check('...and the call, made, carries it', done and done[0]['status'] == 'completed' and dd and dd[0].get('newText') == 'line\nafter\n', done)
+    check('...and the file is as shown', open(one + '/editme.txt').read() == 'line\nafter\n')
+    rsp, up, perms = c.turn(sid, edit_round('after', 'never'), answer='reject')
+    done = [u for u in up if u['sessionUpdate'] == 'tool_call_update']
+    check('a refused edit is shown in its question', perms and [x for x in perms[0]['params']['toolCall'].get('content', []) if x.get('type') == 'diff'], perms)
+    check('...and on no call', done and done[0]['status'] == 'failed' and not [x for x in (done[0].get('content') or []) if x.get('type') == 'diff'], done)
+    check('...and nothing is written', open(one + '/editme.txt').read() == 'line\nafter\n')
+    rsp, up, perms = c.turn(sid, 'round: [["create_file", {"path": "made.txt", "content": "new\\n"}]]', answer='once')
+    cd = [x for x in perms[0]['params']['toolCall'].get('content', []) if x.get('type') == 'diff'] if perms else []
+    check('a new file is a change from nothing', cd and cd[0].get('oldText') is None and cd[0].get('newText') == 'new\n', cd)
+    check('...made', open(one + '/made.txt').read() == 'new\n' if os.path.exists(one + '/made.txt') else False)
 
     # --- garbage -------------------------------------------------------------------------------------------------------------------
     def ping(name):

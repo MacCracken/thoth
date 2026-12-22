@@ -1144,6 +1144,130 @@ fn test_acp_store() {
     return 0;
 }
 
+# --- 0.62.1: a write's change, with its question and on its call ---------------------------------------------------------------------------
+var _ad_cwd = 0;
+fn _ad_count(s) {
+    var n = 0;
+    var m = strlen(s);
+    var i = 0;
+    while ((i + m) <= _acp_tapn) { if (memeq(_acp_tap + i, s, m) == 1) { n = n + 1; } i = i + 1; }
+    return n;
+}
+# _ad_write: one write call through the real tool, as a turn runs it: announced, asked through the editor with `answer`, and reported.
+fn _ad_write(name, args, answer) {
+    _acp_on_tool_call(name, args);
+    _at_answer(answer);
+    var res = 0;
+    if (streq(name, "edit") == 1) { res = edit_tool(args); } else { res = create_file_tool(args); }
+    _acp_on_tool_result(edit_last_ok(), res);
+    return res;
+}
+fn _ad_has_path(prefix, rel, suffix) {
+    var b = alloc(8192);
+    var o = _append_cstr_cap(b, 0, 8192, prefix);
+    o = _append_cstr_cap(b, o, 8192, _ad_cwd);
+    o = _append_cstr_cap(b, o, 8192, "/");
+    o = _append_cstr_cap(b, o, 8192, rel);
+    o = _append_cstr_cap(b, o, 8192, suffix);
+    store8(b + o, 0);
+    return _at_has(b);
+}
+fn test_acp_diff() {
+    test_group("acp: a write's change, with its question and on its call (acp.cyr, 0.62.1)");
+    if (_ad_cwd == 0) { _ad_cwd = alloc(4096); sys_getcwd(_ad_cwd, 4096); }
+    _at_ready();
+    var nb = alloc(8192);
+    var no = _append_cstr_cap(nb, 0, 8192, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"");
+    no = _append_cstr_cap(nb, no, 8192, _ad_cwd);
+    no = _append_cstr_cap(nb, no, 8192, "\",\"mcpServers\":[]}}");
+    store8(nb + no, 0);
+    acp_test_line(nb);
+    _at_clear();
+    var sv_tron = _gate_tron;
+    _gate_tron = 0;
+    grants_clear();
+    ckpt_reset();
+    confirm_surface_set(&_acp_confirm);
+    _acp_busy = 1;
+    _acp_sid = _at_sid();
+    var p = "build/.thoth_acpd.txt";
+    xunlink(p);
+    file_write_all(p, "alpha\nbeta\n", 11);
+    # allowed: the question shows the change, and so does the call once it is made
+    _ad_write("edit", "{\"path\":\"build/.thoth_acpd.txt\",\"old_string\":\"beta\",\"new_string\":\"BETA\"}", "\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}");
+    var pq = _at_pos("\"method\":\"session/request_permission\"");
+    assert(pq >= 0, "premise: the edit was asked about");
+    assert_eq(_ad_has_path(",\"kind\":\"edit\",\"locations\":[{\"path\":\"", "build/.thoth_acpd.txt", "\"}],\"content\":[{\"type\":\"diff\",\"path\":\""), 1, "the question carries the change, its kind and where");
+    assert_eq(_at_has("\"oldText\":\"alpha\\nbeta\\n\",\"newText\":\"alpha\\nBETA\\n\"}]},\"options\""), 1, "...the whole file before and after");
+    var pu = _at_pos("\"sessionUpdate\":\"tool_call_update\"");
+    assert(pu > pq, "premise: the call was reported after");
+    assert_eq(_ad_count("\"type\":\"diff\""), 2, "the call made carries the change too");
+    assert(_at_pos("\"status\":\"completed\",\"content\":[{\"type\":\"diff\"") > pu, "...first, then what the tool said");
+    assert(_at_frames() > 0, "...all in strict frames");
+    var b = alloc(64);
+    var n = file_read_all(p, b, 63);
+    store8(b + n, 0);
+    assert(streq(b, "alpha\nBETA\n") == 1, "premise: the edit was made");
+    _at_clear();
+    # rejected: the question still shows it; the call carries none
+    _ad_write("edit", "{\"path\":\"build/.thoth_acpd.txt\",\"old_string\":\"alpha\",\"new_string\":\"ALPHA\"}", "\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject\"}}");
+    assert_eq(_ad_count("\"type\":\"diff\""), 1, "a refused change is shown in the question and on no call");
+    assert_eq(_at_has("\"status\":\"failed\""), 1, "...which failed");
+    _at_clear();
+    # a new file: no text before it
+    xunlink("build/.thoth_acpd_new.txt");
+    _ad_write("create_file", "{\"path\":\"build/.thoth_acpd_new.txt\",\"content\":\"fresh\\n\"}", "\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}");
+    assert_eq(_ad_count("\"oldText\":null,\"newText\":\"fresh\\n\""), 2, "a new file is a change from nothing, in the question and on the call");
+    _at_clear();
+    # a call that writes nothing carries no change, whatever the last write left
+    _acp_on_tool_call("read_file", "{\"path\":\"build/.thoth_acpd.txt\"}");
+    _acp_on_tool_result(1, "alpha");
+    assert_eq(_at_has("\"type\":\"diff\""), 0, "a read carries no change");
+    _at_clear();
+    # a question about something else carries none, while a change is held
+    preview_begin("build/.thoth_acpd.txt", 0);
+    preview_bodies_set("a", 1, "b", 1);
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject\"}}");
+    _acp_confirm("run", "ls -la");
+    assert_eq(_at_has("\"type\":\"diff\""), 0, "a question about a command shows no change");
+    _at_clear();
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject\"}}");
+    _acp_confirm("edit", "build/other.txt");
+    assert_eq(_at_has("\"type\":\"diff\""), 0, "...nor one about another file");
+    _at_clear();
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject\"}}");
+    _acp_confirm("run", "build/.thoth_acpd.txt");
+    assert_eq(_at_has("\"type\":\"diff\""), 0, "...nor one that names the file but writes nothing");
+    preview_end();
+    _at_clear();
+    preview_begin("build/.thoth_acpd.txt", 0);                  # a change held with no texts of its own shows none, not the last one's
+    _at_answer("\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject\"}}");
+    _acp_confirm("edit", "build/.thoth_acpd.txt");
+    assert_eq(_at_has("\"type\":\"diff\""), 0, "a held change without its texts shows none");
+    preview_end();
+    _at_clear();
+    # too large to send whole: named instead
+    var big = alloc(ACP_DIFF_CAP + 4096);
+    var k = 0;
+    while (k < (ACP_DIFF_CAP + 100)) { store8(big + k, 120); k = k + 1; }
+    store8(big + k, 10);
+    memcpy(big + k + 1, "tail\n", 5);
+    xunlink(p);
+    file_write_all(p, big, k + 6);
+    _ad_write("edit", "{\"path\":\"build/.thoth_acpd.txt\",\"old_string\":\"tail\",\"new_string\":\"TAIL\"}", "\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"once\"}}");
+    assert_eq(_at_has("\"type\":\"diff\""), 0, "a file past the cap is not sent whole");
+    assert_eq(_ad_count("is too large to show here: "), 2, "...and the question and the call say why");
+    assert(_at_frames() > 0, "...in strict frames");
+    _at_clear();
+    xunlink(p); xunlink("build/.thoth_acpd_new.txt");
+    ckpt_reset();
+    confirm_surface_set(0);
+    _gate_tron = sv_tron;
+    _acp_busy = 0;
+    _acp_sid = 0;
+    return 0;
+}
+
 fn test_acp() {
     test_acp_scan();
     test_acp_routing();
@@ -1154,6 +1278,7 @@ fn test_acp() {
     test_acp_seams();
     test_acp_history();     # 0.62.0
     test_acp_store();
+    test_acp_diff();        # 0.62.1
     _acp_turn_fn = 0;
     return 0;
 }

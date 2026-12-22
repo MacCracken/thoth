@@ -307,7 +307,7 @@ def main():
                 req(11, "session/new", {"cwd": acph + "/proj", "mcpServers": []}), '"sessionId":"',   # the process moves, and must move back
                 prompt(12, idx["silent_mid"][0]), "partial",
                 '{"jsonrpc":"2.0","method":"session/cancel","params":{%s}}' % sess, '"stopReason":"cancelled"',
-                prompt(5, idx["acp_make"][0]), "session/request_permission",
+                prompt(5, idx["acp_make"][0]), '"oldText":null,"newText":"MADE-WITH-PERMISSION\\n"',   # 0.62.1: the question carries the change
                 answer(1, "once"), END,
                 prompt(6, idx["acp_read_made"][0]), END,
                 prompt(7, idx["acp_no"][0]), "session/request_permission",
