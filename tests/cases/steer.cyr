@@ -212,12 +212,11 @@ fn test_jobs() {
     var j3 = job_find(id3);
     sleep_ms(100);
     var pg = load64(j3 + J_PID);
-    assert_eq(sys_kill(0 - pg, 0), 0, "premise: its group lives");
+    assert(_prc_group_live(pg) > 0, "premise: its group lives");
     assert_eq(job_stop(j3), 1, "it is stopped");
     assert_eq(job_state(j3), JOB_STOPPED, "...and says so");
-    var t = 0;
-    while ((t < 2000) && (sys_kill(0 - pg, 0) == 0)) { sleep_ms(10); t = t + 10; }
-    assert(sys_kill(0 - pg, 0) != 0, "nothing of its group is left, the sleep behind '&' included");
+    # alive, not present: a container's init that is slow to reap (CI's is) keeps a killed process's zombie in its group, and a zombie runs nothing
+    assert_eq(_prc_group_gone(pg, 3000), 1, "nothing of its group is alive, the sleep behind '&' included");
     assert_eq(job_stop(j3), 0, "stopping it again does nothing");
     # a wait the operator stops ends the wait and not the job
     var id4 = job_start("sleep 30");

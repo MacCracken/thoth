@@ -384,12 +384,12 @@ fn test_agent() {
     # advertise-degrade: with a 0 daimon value (no registry fetched) the tools array is built from the local
     # tools alone; enabling shell yields a VALID array carrying a "shell" tool — the network-free proof that
     # the agentic loop needs no daimon.
-    var stb[8192];                # 0.60.0: two tools now, and the shell's description carries this session's numbers
-    assert_eq(agent_tools_add_shell(&stb, 0), 0, "shell off -> add_shell is a no-op (advertise floor)");
+    var stb = alloc(AGENT_TOOLS_CAP);   # the add_* helpers bound their writes by AGENT_TOOLS_CAP, not by the caller's buffer
+    assert_eq(agent_tools_add_shell(stb, 0), 0, "shell off -> add_shell is a no-op (advertise floor)");
     _cfg_shell_enabled = 1;
-    var stl = agent_tools_add_shell(&stb, 0);
+    var stl = agent_tools_add_shell(stb, 0);
     assert(stl > 0, "shell on -> add_shell builds a tools array from the empty (daimon-absent) base");
-    var sav = bayan_json_v_parse_buf(&stb, stl);
+    var sav = bayan_json_v_parse_buf(stb, stl);
     assert(sav != 0, "the shell-only tools array parses");
     assert(stl < 4096, "the shell tools' element stays well inside the reserve each local tool is given");
     assert_eq(bayan_json_v_arr_len(sav), 1 + job_supported(), "shell standalone, and shell_job beside it where a job can run (0.60.0)");

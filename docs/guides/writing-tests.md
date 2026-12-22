@@ -50,6 +50,8 @@ kashi is the exception: thoth vendors its freestanding `font_data.cyr`, which ca
 - **`agent_tools_add_*` bound their writes by `AGENT_TOOLS_CAP` (32768), not by your buffer.** A small stack buffer is a smashed stack. Pass `alloc(AGENT_TOOLS_CAP)`.
 - **`strstr` returns an index,** with -1 for absent. It is not a pointer.
 - **A test argv array indexes in bytes.** `var av[64]` holds eight pointers at `&av + 8`, `&av + 16`. `+ 1` crashes the unit with no assertion failure.
+- **A killed process can still be in its group.** `kill(-pg, 0)` succeeds on a zombie, and the init of a CI container reaps late or never. Ask whether anything in the group is alive: `_prc_group_gone(pg, ms)` in
+  `tests/cases/proc.cyr`. To see what CI sees, run a suite under a parent that adopts orphans and does not reap them (`prctl(PR_SET_CHILD_SUBREAPER)`, then wait for the suite alone).
 - **Stop when a premise fails.** A test that carried on after one did `kill(self, 10)` on the Mac, where signal 10 is SIGBUS.
 
 ## Break tests
