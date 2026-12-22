@@ -85,3 +85,15 @@ second project was refused. Each checkpoint now records its project. The directo
 - **A session does not wait for the gateway.** The list of models is a network request. The session is answered with what is known, and the list follows as an update. It is kept for a minute, and a list that cannot be read again leaves the last one standing, and says so.
 - **Only what was offered can be chosen:** a model the gateway lists, the configured one, or the one in use, and an archetype avatara has. The editor is always shown a value that is among the choices.
 - **Two processes on one store.** A choice made in one is taken by the other where the other made none, and the editor is told before the next turn. Where both chose, each keeps its own, and the later save is what the store holds.
+
+## 0.62.5 update — what a session holds and has cost
+
+`usage_update` goes out after each round of tools, after a prompt and before its answer, when a session with something in it is opened, and when its model is changed. The same figures are not sent twice running, except to an editor that opens the session again.
+
+- **`size` is where thoth stops, not the model's window.** The protocol calls it the window. A gauge out of a million tokens would read 13 % when thoth begins to leave the oldest work out at 128K, and the operator would lose text with the gauge near empty. Both figures are
+  the ones `/context` and the status bar give.
+- **The cost is kept on the conversation.** The tally behind the status bar belongs to the process, and an editor's process has many sessions. Every priced reply is added to the conversation it was for, whichever front end asked, and the store keeps the sum in a `CST` frame that
+  older thoths skip. When two processes spend on one conversation, a save adds what this one spent to what the store holds, so neither replaces the other.
+- **A part is not sent as the whole** ([ADR-0010](0010-data-producer-honest-omit.md)). The protocol has one number for the cost and no way to say that something is missing from it. So the store also counts the replies that had no price, and one of them makes the cost `null`. A
+  conversation from a store without the record is the same: what it cost before is not known. Nothing is sent as the cost before anything was priced.
+- **A stopped reply is not counted**, because no gateway says what it used. Making the cost unknown at every stop would leave most sessions without one, so the guide says that it is left out.

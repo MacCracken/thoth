@@ -245,6 +245,9 @@ editor session, then the TUI again must resume its own conversation and list the
 show what was added. The last release must read the store, and once it saves, the editor sessions leave the list, with their conversations kept.
 The model and the persona (0.62.4): the driver chooses both and reads in the stub's log (`AS <model> | …`) what each request ran as. It holds the gateway's list back for three seconds, chooses during a turn,
 moves the configured model under a session, and opens one session in two processes. `STUB_CATALOG` names the file the stub's list comes from. On AGNOS the `A` row chooses a persona.
+What a session holds and has cost (0.62.5): the rates make every reply two cents, so the driver knows each sum. It holds the reported size of a session against the bytes of the request that follows (`SIZE` in the stub's log), spends on
+one session from two processes, delegates, stops a turn, compacts, and reads a store without the record. `uncounted` is a reply with no usage. In the check across surfaces, the terminal's part must be in the editor's sum, and after the
+last release has saved, the cost must read as unknown.
 
 ## V-11 — The real providers
 

@@ -8383,6 +8383,12 @@ fn test_current_models() {
     assert_eq(mpick_state_at(1), HOOSH_PROV_DEGRADED, "picker: an entry without routes reads its kind, as before");
     assert_eq(mpick_ctx_at(2), 1000000, "picker: the context window is kept");
     assert_eq(mpick_ctx_at(1), 0 - 1, "...absent when hoosh did not say");
+    assert_eq(mpick_ctx_of("claude-opus-5-5"), 1000000, "picker: a window is found by its model's id (0.62.5)");
+    assert_eq(mpick_ctx_of("llama3"), 0, "...a model listed without one has none");
+    assert_eq(mpick_ctx_of("gpt-nowhere"), 0 - 1, "...and one that is not listed is not known to have none");
+    mpick_query_push(113);
+    assert_eq(mpick_ctx_of("claude-opus-5-5"), 1000000, "...whatever the filter hides");
+    mpick_query_pop();
     var gp = alloc(16);
     assert_eq(mpick_gw_price_of("claude-opus-5-5", gp), 1, "picker: the gateway's price is kept");
     assert_eq(load64(gp), 4000, "...input, in the [pricing] unit");

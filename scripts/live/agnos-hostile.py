@@ -438,6 +438,8 @@ ring3_seed_boot "{WORK}/H.img" "{WORK}/serial.log" "HOSTILE DONE" {BOOT_S} "{WOR
         blob = json.dumps(frames)
         if "THE-SESSION-DIRECTORY-FILE" not in blob: flagged.append(("acp", "the session's directory was not used"))
         if '"text": "south-by-form"' not in blob: flagged.append(("acp", "the form's answer did not come back on the call that asked"))
+        told = [f["params"]["update"] for f in frames if isinstance(f, dict) and f.get("method") == "session/update" and f["params"]["update"].get("sessionUpdate") == "usage_update"]
+        if len(told) < 5 or any(not 0 < u["used"] <= u["size"] for u in told): flagged.append(("acp", f"what the sessions hold was not reported: {told[:3]}"))
         if "MADE-WITH-PERMISSION" not in blob: flagged.append(("acp", "an allowed create did not happen"))
         if disk(acph + "/work/acp-made.txt") != "MADE-WITH-PERMISSION\n": flagged.append(("acp", "the allowed file is not on disk in the session's directory"))
         if disk(acph + "/work/acp-no.txt"): flagged.append(("acp", "a rejected create was written"))

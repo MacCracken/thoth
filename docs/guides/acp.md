@@ -36,6 +36,7 @@ project it was in last ([ADR-0029](../adr/0029-an-editors-session-is-a-conversat
 | Let the model ask you something | A form with the question: pick a suggested answer, or type your own. Needs `[ask].enabled`, and an editor that renders forms |
 | Let the model change a file | The permission request shows the change as a diff, and the finished call shows it again. A file over 1 MiB is named instead |
 | Open the model or persona menu | The gateway's models, by provider, with their rate, window and any trouble; and every archetype, by tradition |
+| Work in a session | How full its context is, and what the session has cost, after each round of tools and at the end of a turn |
 | Press stop | The turn ends `cancelled`. A running command is stopped |
 | Open the history | Every session with something said in it, newest first, with its title (its first prompt) and when it was last used |
 | Reopen a past session | What was said, the thinking, each tool call with its arguments and result, and the replies, then the session takes prompts again |
@@ -45,6 +46,15 @@ choose in the editor holds from the session's next prompt on. You can choose whi
 when you reopen it. The terminal and the window do not take it up: they have a model and a persona of their own. A session you chose nothing for follows the configuration, `/reload` included, and the
 menu shows the change. The gateway's list is read when a session opens, at most once a minute, and arrives just after the session does. When it cannot be read, the menu says so and offers the model in
 use.
+
+**What the session holds and costs.** An editor that has a gauge for it shows two things. Where it shows them, and whether it does, is the editor's choice.
+
+- **The context** is what the next request will hold, out of what thoth lets a request hold: the figures `/context` gives. The second is not the model's whole window. thoth stops at 128K tokens of a larger
+  one unless `[hoosh].context_tokens` says otherwise, and short of a smaller one, to leave room for the answer. So a full gauge means that the oldest work is about to be left out. For a session reopened in a new
+  process, the first figure leaves out the instructions and the tools until its first prompt.
+- **The cost** is everything the session has come to, in US dollars: every front end's part in it, summaries and delegates included. It is priced by your `[pricing]` table, or by the gateway's own figure. With
+  `[session].file` it is kept with the session. Only the whole is shown. Once a reply came with no price or no count of its tokens (a local model, for example), or if the session is older than 0.62.5, the cost is
+  sent as unknown and stays so. A reply you stopped is not in the sum, because the gateway does not say what it used.
 
 **Slash commands.** The editor offers thoth's commands after a `/`:
 

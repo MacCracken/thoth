@@ -114,7 +114,7 @@ What remains is the trial. Defects found in it go to the [repair batches](#repai
 
 | Version | Arc | Gate |
 |---|---|---|
-| 0.62.x | [**F13 — ACP server mode**](#062x--f13-acp-server-mode): its remaining cuts | none |
+| 0.62.x | [**F13 — ACP server mode**](#062x--f13-acp-server-mode): what is left, if it is wanted | none |
 | 0.63.x | [**F8 — the AGNOS window**](#063x--f8-the-agnos-window) | a stable setu contract |
 | 0.64.x | [**F9 — untrusted reads through the subagent context**](#064x--f9-untrusted-reads-through-the-subagent-context) | ruling: gap-review question 2 |
 | 0.65.x | [**F11 — git write operations through sit**](#065x--f11-git-write-operations-through-sit) | ruling: question 3 |
@@ -128,11 +128,10 @@ None is scheduled. The next batch takes the number 23.
 
 ### 0.62.x — F13: ACP server mode
 
-`thoth acp` serves prompts, streaming, tool calls and permissions over stdio ([guide](../guides/acp.md), [ADR-0024](../adr/0024-acp-is-a-surface-not-a-second-loop.md)).
-The rest of the arc, in the order an editor feels it. **Gate:** none.
+`thoth acp` serves everything the arc set out to ([guide](../guides/acp.md), [ADR-0024](../adr/0024-acp-is-a-surface-not-a-second-loop.md)).
+What is left. **Gate:** none.
 
-- **`usage_update`**: context use and cost, from the tally the status bar has.
-- **The editor's `fs/*` and `terminal/*`** last, if at all: the v2 preview (2026-11-20) removes them.
+- **The editor's `fs/*` and `terminal/*`**, if at all: the v2 preview (2026-11-20) removes them.
 
 ### 0.63.x — F8: the AGNOS window
 

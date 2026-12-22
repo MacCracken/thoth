@@ -949,7 +949,7 @@ fn test_acp_history() {
     assert_eq(_at_has("\"rawInput\":{\"path\":\"a.txt\"}"), 1, "the call keeps the arguments it was made with");
     assert_eq(_at_has("\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"file body\"}}]"), 1, "...and what it gave back");
     assert_eq(_at_has("\"locations\":[{\"path\":\""), 1, "...and where it looked");
-    assert_eq(_ah_count(sid), 6, "every update names the session, the command list after the answer included (0.62.2)");
+    assert_eq(_ah_count(sid), 7, "every update names the session, the command list and the usage after the answer included (0.62.2, 0.62.5)");
     assert(_at_pos("\"sessionUpdate\":\"available_commands_update\"") > pe, "...which comes after the history and the answer");
     assert((conv_cwd(conv_active()) != 0) && (streq(conv_cwd(conv_active()), d0) == 1), "the session takes the directory it is loaded in");
     _at_clear();
@@ -973,7 +973,7 @@ fn test_acp_history() {
     _ah_say("assistant", evil);
     _at_clear();
     _ah_req(9, "session/load", "\"sessionId\":\"%S\",\"cwd\":\"%D1\",\"mcpServers\":[]");
-    assert_eq(_at_frames(), 4, "a history of hostile bytes is two strict updates, the answer and the command list");
+    assert_eq(_at_frames(), 5, "a history of hostile bytes is two strict updates, the answer, the command list and the usage");
     _at_clear();
     # resume: the same, without the history
     _ah_req(9, "session/resume", "\"sessionId\":\"nope\",\"cwd\":\"%D1\"");
@@ -1934,6 +1934,260 @@ fn test_acp_options_store() {
     return 0;
 }
 
+# --- what a session holds and has cost (0.62.5) ---
+var _au_script = 0;
+var _au_mid = 0;                  # where in the tap the round's own update had gone out by, or -1
+fn _au_text(n) { var b = alloc(n + 1); memset(b, 120, n); store8(b + n, 0); return b; }
+fn _au_turn(text) {
+    agent_stop_why_clear();
+    _hoosh_acc_len = 5; _hoosh_finish = HOOSH_FIN_NONE;
+    _agent_work_len = 0;
+    _ctx_fixed = 3000;
+    _ah_say("user", text);
+    if (_au_script == 1) {                                    # a round of tools, then the answer
+        session_add_cost(1500);
+        _agent_work_len = 30000;
+        _acp_on_round();
+        _au_mid = _at_pos("usage_update");
+        session_add_cost(43500);
+    }
+    if (_au_script == 2) { session_add_cost(1000000); }
+    if (_au_script == 3) { session_note_unpriced(); }
+    if (_au_script == 4) { session_add_cost(7); _au_mid = 0 - 1; acp_test_line(_ao_set(_at_sid(), "model", "small")); if (_at_has("usage_update") == 0) { _au_mid = 1; } }
+    if (_au_script != 5) { _ah_say("assistant", _au_text(264)); }
+    return 0;
+}
+fn test_acp_usage() {
+    test_group("acp: what a session holds, and what it has cost (acp.cyr, 0.62.5)");
+    var sv_url = _cfg_hoosh_url; var sv_model = _cfg_hoosh_model; var sv_sess = session_model();
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    var sv_fixed = _ctx_fixed; var sv_work = _agent_work_len;
+    session_reset();
+    session_set_model(0);
+    _cfg_hoosh_model = "big";
+    _cfg_hoosh_url = "http://stub";
+    var cat = "{\"object\":\"list\",\"data\":[{\"id\":\"big\",\"owned_by\":\"anthropic\",\"context_window\":1000000},{\"id\":\"small\",\"owned_by\":\"ollama\",\"context_window\":32768},{\"id\":\"mute\",\"owned_by\":\"ollama\"}]}";
+    var health = "{\"providers\":[],\"check_interval_secs\":30}";
+    _ao_catalog(cat, health);
+    _at_ready();
+    _ao_catalog(cat, health);
+    _ctx_model = 0; ctx_model();
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    assert_eq(_at_has("usage_update"), 0, "a session with nothing in it reports nothing");
+    _acp_turn_fn = &_au_turn;
+    # a turn with a round of tools in it
+    _au_script = 1; _at_clear();
+    _at_say("0123456789012345678901234567890123456789012345678901234567890123");
+    assert(_au_mid >= 0, "a round of tools is followed by an update while the turn goes on");
+    assert_eq(_at_has("{\"sessionUpdate\":\"usage_update\",\"used\":11033,\"size\":128000,\"cost\":{\"amount\":0.0015,\"currency\":\"USD\"}}"), 1, "...with the turn's own work in what it holds");
+    assert_eq(_at_has("{\"sessionUpdate\":\"usage_update\",\"used\":1133,\"size\":128000,\"cost\":{\"amount\":0.045,\"currency\":\"USD\"}}"), 1, "the turn's end says what the next request holds, of what thoth lets one hold, and the sum so far");
+    assert_eq(_ah_count("usage_update"), 2, "...and no other goes out");
+    assert(_at_pos("\"used\":1133") < _at_pos("\"stopReason\""), "...before the prompt is answered");
+    assert(_at_frames() > 0, "...in strict frames");
+    assert_eq(ctx_window(), 1000000, "the window came with the list of models, and the gateway is not asked again");
+    assert_eq(ctx_window_asked(), 1, "...");
+    # what is over is left out of the request, so it is not in what the request holds
+    _agent_work_len = 900000; _acp_sid = _at_sid(); _acp_busy = 1; _at_clear();
+    _acp_on_round();
+    assert_eq(_at_has("\"used\":128000,\"size\":128000"), 1, "more than fits is reported as full");
+    _at_clear(); _acp_on_round();
+    assert_eq(_at_has("usage_update"), 0, "the same figures are not sent twice");
+    _agent_work_len = 0; _acp_quiet = 1; _acp_on_round();
+    assert_eq(_at_has("usage_update"), 0, "a command under the capture reports when it is done");
+    _acp_quiet = 0; _acp_busy = 0; _acp_sid = 0; _acp_on_round();
+    assert_eq(_at_has("usage_update"), 0, "...and nothing outside a turn");
+    # the sum is the session's
+    _au_script = 2; _at_clear();
+    _at_say("on");
+    assert_eq(_at_has("\"cost\":{\"amount\":1.045,\"currency\":\"USD\"}"), 1, "the cost is what the session has come to, not the turn's");
+    var a = alloc(32); _hex16(_at_sid(), a);
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    _at_clear();
+    _at_say("another");
+    assert_eq(_at_has("\"cost\":{\"amount\":1,\"currency\":\"USD\"}"), 1, "...and another session's is its own");
+    # opened again
+    _at_clear();
+    var b = alloc(512);
+    var o = _append_cstr_cap(b, 0, 512, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/resume\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[],\"sessionId\":\"");
+    o = _append_cstr_cap(b, o, 512, a); o = _append_cstr_cap(b, o, 512, "\"}}"); store8(b + o, 0);
+    acp_test_line(b);
+    assert_eq(_at_has("\"size\":128000,\"cost\":{\"amount\":1.045,\"currency\":\"USD\"}"), 1, "a session that is opened again says what it holds and has cost");
+    assert(_at_pos("\"id\":3,\"result\"") < _at_pos("usage_update"), "...after the answer");
+    _at_clear(); acp_test_line(b);
+    assert_eq(_ah_count("usage_update"), 1, "...every time: the editor that asks may be a new one");
+    # another model holds another amount
+    _at_clear();
+    acp_test_line(_ao_set(a, "model", "small"));
+    assert_eq(_at_has("\"size\":24576,"), 1, "a smaller model is a smaller size, at once");
+    assert(_at_pos("\"id\":31,\"result\"") < _at_pos("usage_update"), "...after the answer to the choice");
+    _at_clear();
+    acp_test_line(_ao_set(a, "persona", "Anubis"));
+    assert_eq(_at_has("usage_update"), 0, "...and a persona is none");
+    acp_test_line(_ao_set(_at_sid(), "model", "mute"));
+    assert_eq(_at_has("usage_update"), 0, "a session that is not the one in use says so when it is");
+    assert_streq(hoosh_model_cur(), "small", "...and its choice does not move the model of the one that is");
+    acp_test_line(_ao_set(a, "model", "mute"));
+    assert_eq(_at_has("\"size\":128000,"), 1, "a model whose window nobody names is worked to thoth's own limit, and that is what is told");
+    _at_clear();
+    _hex16(a, _acp_last_sid);
+    _au_script = 4;
+    _at_say("mid");
+    assert_eq(_au_mid, 1, "a model chosen while a turn runs changes nothing it reports");
+    assert_eq(_at_has("\"size\":24576,"), 1, "...until the turn is done");
+    assert_eq(_at_has("\"amount\":1.045007,"), 1, "...and a cost is exact to the millionth");
+    # a part is not told as the whole
+    _au_script = 3; _at_clear();
+    _at_say("free");
+    assert_eq(_at_has(",\"cost\":null}"), 1, "one response without a price, and the session's cost is not known");
+    _au_script = 2; _at_clear();
+    _at_say("priced again");
+    assert_eq(_at_has(",\"cost\":null}"), 1, "...nor does a priced one after it make it so");
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\",\"mcpServers\":[]}}");
+    _au_script = 0; _at_clear();
+    _at_say("quiet");
+    assert_eq(_at_has("\"used\":1113,\"size\":128000}"), 1, "a session nothing was priced in has no cost to tell, and still a size");
+    # the history cleared under it
+    session_history_clear(); _ctx_fixed = 0; _at_clear();
+    _acp_usage_idle(conv_active(), 0);
+    assert_eq(_at_has("\"used\":0,\"size\":128000}"), 1, "a session that was emptied says so, having said more before");
+    session_add_cost(20000); _at_clear();
+    _acp_usage_idle(conv_active(), 0);
+    assert_eq(_at_has("\"used\":0,\"size\":128000,\"cost\":{\"amount\":0.02,\"currency\":\"USD\"}"), 1, "a cost that is all that changed is told");
+    assert_eq(_acp_usage(0 - 1, 10, 1), 0, "no session, no update");
+    assert_eq(_acp_usage_idle(conv_active() + 1, 1), 0, "...nor for one that is not in use");
+    _acp_turn_fn = 0; _au_script = 0;
+    _hoosh_cat_canned = 0; _hp_canned = 0; _acp_cat_at = 0; hoosh_providers_reset();
+    _mp_n = 0; _mp_fn = 0;
+    persona_switch("Thoth"); _acp_persona0 = 0;
+    _ctx_fixed = sv_fixed; _agent_work_len = sv_work;
+    _cfg_hoosh_url = sv_url; _cfg_hoosh_model = sv_model; session_set_model(sv_sess);
+    session_reset(); session_history_clear();
+    out_mode_set(sv_mode);
+    return 0;
+}
+# _au_store: bind a store holding `text`, and give back the first conversation's figures as one number each.
+fn _au_store(p, text) {
+    session_reset(); session_history_clear(); _sess_path = 0;
+    xunlink(p);
+    file_write_all(p, text, strlen(text));
+    sys_chmod(p, 384);
+    sess_persist_init(p);
+    return vec_len(conv_msgs(0));
+}
+fn test_acp_usage_store() {
+    test_group("session: what a conversation has cost, in the store (session.cyr, 0.62.5)");
+    #ifdef CYRIUS_TARGET_WIN
+    return 0;
+    #endif
+    var sv_mode = out_mode(); out_mode_set(OUT_NULL);
+    _ah_dir(0);
+    var p = "build/.thoth_ah/store";
+    xunlink(p); xunlink("build/.thoth_ah/store.lock");
+    session_reset(); session_history_clear(); _sess_path = 0;
+    assert_eq(sess_persist_init(p), 0, "premise: a fresh store binds");
+    _ah_say("user", "first"); _ah_say("assistant", "reply");
+    var uid = conv_uid_of(conv_active());
+    session_add_cost(700); session_add_cost(300);
+    assert_eq(conv_cost_unsaved(conv_active()), 1, "what was just spent is not in the store yet");
+    sess_persist_save();
+    assert_eq(conv_cost_unsaved(conv_find_uid(uid)), 0, "...and then it is");
+    session_reset(); session_history_clear(); _sess_path = 0;
+    sess_persist_init(p);
+    var ci = conv_find_uid(uid);
+    assert_eq(conv_cost_micro(ci), 1000, "the cost comes back with the conversation");
+    assert_eq(conv_cost_priced(ci), 2, "...and how many responses it is of");
+    assert_eq(conv_cost_known(ci), 1, "...and is the whole");
+    assert_eq(session_cost_micro(), 0, "...while the process's own tally begins at nothing");
+    # a fork has spent nothing, and that is known
+    var fk = conv_fork(ci);
+    assert_eq(conv_cost_count(fk), 0, "a fork has cost nothing yet");
+    var fu = conv_uid_of(fk);
+    sess_persist_save();
+    session_reset(); session_history_clear(); _sess_path = 0;
+    sess_persist_init(p);
+    assert_eq(conv_cost_count(conv_find_uid(fu)), 0, "...and still has not when it is read back");
+    # two processes spend on one conversation
+    conv_switch(conv_find_uid(uid));
+    var st[4];
+    var pid = sys_fork();
+    if (pid == 0) {
+        session_add_cost(50);
+        sess_persist_save();
+        sys_exit_group(0);
+    }
+    sys_waitpid(pid, &st, 0);
+    session_add_cost(9);
+    sess_persist_save();
+    ci = conv_find_uid(uid);
+    assert_eq(conv_cost_micro(ci), 1059, "what each spent is in the sum, once");
+    assert_eq(conv_cost_priced(ci), 4, "...and in the count");
+    pid = sys_fork();
+    if (pid == 0) {
+        session_note_unpriced();
+        _ah_say("user", "they went on"); _ah_say("assistant", "yes");
+        sess_persist_save();
+        sys_exit_group(0);
+    }
+    sys_waitpid(pid, &st, 0);
+    sess_persist_save();
+    ci = conv_find_uid(uid);
+    assert_eq(vec_len(conv_msgs(ci)), 4, "premise: their words came over");
+    assert_eq(conv_cost_micro(ci), 1059, "...the sum with them, not twice");
+    assert_eq(conv_cost_known(ci), 0, "...and that one of theirs had no price");
+    sess_persist_save();
+    assert_eq(conv_cost_micro(conv_find_uid(uid)), 1059, "...and saving again adds nothing");
+    # a store without the record, and the frame as a door
+    var head = "THOTH-SESSION-2\t0\nCONV\t1\nt\nUID\t16\nfedcba9876543210\n";
+    var tail = "user\t2\nhi\nassistant\t2\nyo\n";
+    var b = alloc(1024);
+    var o = _append_cstr_cap(b, 0, 1024, head); o = _append_cstr_cap(b, o, 1024, tail); store8(b + o, 0);
+    assert_eq(_au_store(p, b), 2, "premise: an older thoth's store loads");
+    assert_eq(conv_cost_unpriced(0), 1, "what it cost before is not known");
+    session_add_cost(400);
+    assert_eq(conv_cost_known(0), 0, "...so what it costs from here is not told as the whole");
+    assert_eq(_au_store(p, "THOTH-SESSION-2\t0\nCONV\t1\nt\nUID\t16\nfedcba9876543210\nuser\t2\nhi\n"), 1, "premise: one nobody answered loads");
+    assert_eq(conv_cost_count(0), 0, "...and has cost nothing");
+    assert_eq(_au_store(p, "THOTH-SESSION-1\nuser\t2\nhi\nassistant\t2\nyo\n"), 2, "premise: the first format loads");
+    assert_eq(conv_cost_unpriced(0), 1, "...and never held a cost");
+    var frames = alloc(8 * 8);
+    store64(frames, "CST\t5\n12\t3\t\n");
+    store64(frames + 8, "CST\t4\n12\t3\n");
+    store64(frames + 16, "CST\t7\n12\t3\t0\t\n");
+    store64(frames + 24, "CST\t6\n-1\t3\t0\n");
+    store64(frames + 32, "CST\t23\n1234567890123456789\t3\t0\n");
+    store64(frames + 40, "CST\t0\n\n");
+    var i = 0;
+    while (i < 6) {
+        o = _append_cstr_cap(b, 0, 1024, head); o = _append_cstr_cap(b, o, 1024, load64(frames + i * 8)); o = _append_cstr_cap(b, o, 1024, tail); store8(b + o, 0);
+        assert_eq(_au_store(p, b), 2, "a damaged cost costs no message");
+        assert_eq(conv_cost_micro(0) + conv_cost_priced(0), 0, "...and is no cost");
+        assert_eq(conv_cost_unpriced(0), 1, "...but an unknown one");
+        i = i + 1;
+    }
+    o = _append_cstr_cap(b, 0, 1024, head); o = _append_cstr_cap(b, o, 1024, "CST\t22\n999999999999999999\t3\t0\n"); o = _append_cstr_cap(b, o, 1024, tail); store8(b + o, 0);
+    _au_store(p, b);
+    assert_eq(conv_cost_micro(0), 999999999999999999, "eighteen digits are read");
+    session_add_cost(5); sess_persist_save(); sess_persist_save();
+    session_reset(); session_history_clear(); _sess_path = 0;
+    sess_persist_init(p);
+    assert_eq(conv_cost_micro(0), 999999999999999999, "...and no more are written");
+    session_reset(); session_history_clear(); _sess_path = 0;
+    xunlink(p); xunlink("build/.thoth_ah/store.lock");
+    # an answer nobody measured
+    conv_new();
+    assert_eq(conv_cost_known(conv_active()), 0, "a new conversation has no cost to tell");
+    conv_cost_unmeasured();
+    session_add_cost(10);
+    assert_eq(conv_cost_known(conv_active()), 0, "an answer whose gateway said nothing leaves the sum a part");
+    session_reset(); session_history_clear();
+    _conv_store = 0;
+    session_add_cost(10);
+    assert_eq(conv_count(), 0, "and a cost with no conversation makes none");
+    session_reset(); session_history_clear();
+    out_mode_set(sv_mode);
+    return 0;
+}
+
 fn test_acp() {
     test_acp_scan();
     test_acp_routing();
@@ -1950,6 +2204,8 @@ fn test_acp() {
     test_acp_ask();         # 0.62.3
     test_acp_options();     # 0.62.4
     test_acp_options_store();
+    test_acp_usage();       # 0.62.5
+    test_acp_usage_store();
     _acp_turn_fn = 0;
     return 0;
 }

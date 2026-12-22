@@ -394,6 +394,15 @@ fn ctx_model() {
     return 1;
 }
 fn ctx_window() { ctx_model(); return _ctx_win; }
+fn ctx_window_asked() { ctx_model(); return _ctx_asked; }
+# ctx_window_take: the window of the model in force from a catalog somebody else fetched, 0 when that names none. The gateway is then not asked for it again.
+fn ctx_window_take(w) {
+    ctx_model();
+    _ctx_asked = 1;
+    if ((w < 1024) || (w > 1000000000)) { w = 0; }                                       # not a window
+    _ctx_win = w;
+    return w;
+}
 # ctx_window_ask: the window from the gateway's catalog, once for a model. A gateway that did not answer is asked again next turn; one that answered without the
 # model, or without its window, is not.
 fn ctx_window_ask() {
@@ -409,9 +418,9 @@ fn ctx_window_ask() {
         var id = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(e, "id"));
         if (id != 0) { if (str_eq_cstr(id, _ctx_model) == 1) {
                 var w = bayan_json_v_obj_get_by_cstr(e, "context_window");
-                if (w != 0) { if (bayan_json_v_tag(w) == JTAG_INT) { _ctx_win = bayan_json_v_int(w); } }
-                if ((_ctx_win < 1024) || (_ctx_win > 1000000000)) { _ctx_win = 0; }      # not a window
-                return _ctx_win;
+                var wn = 0;
+                if (w != 0) { if (bayan_json_v_tag(w) == JTAG_INT) { wn = bayan_json_v_int(w); } }
+                return ctx_window_take(wn);
             } }
         i = i + 1;
     }

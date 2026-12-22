@@ -11,7 +11,7 @@ Every byte thoth writes to stdout is held to the protocol: one strict JSON-RPC o
 shape ACP v1 gives it. thoth is launched from a directory that is not the session's, so a file that only the session's directory holds proves
 the cwd was honoured. Exit: 0 when every step passed, 1 otherwise.
 """
-import json, os, select, shutil, signal, subprocess, sys, time
+import json, os, re, select, shutil, signal, subprocess, sys, time
 
 if len(sys.argv) < 2:
     sys.exit(__doc__)
@@ -29,7 +29,7 @@ def check(name, ok, detail=''):
     print(('ok   ' if ok else 'FAIL ') + name + ('' if ok else '  -- ' + str(detail)[:400]), flush=True)
 
 UPDATES = {'agent_message_chunk', 'agent_thought_chunk', 'user_message_chunk', 'tool_call', 'tool_call_update', 'plan',
-           'available_commands_update', 'current_mode_update', 'config_option_update', 'session_info_update'}
+           'available_commands_update', 'current_mode_update', 'config_option_update', 'session_info_update', 'usage_update'}
 KINDS = {'read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other'}
 STATUS = {'pending', 'in_progress', 'completed', 'failed'}
 STOPS = {'end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled'}
@@ -182,6 +182,12 @@ def shape_update(u, sessions):
             raise Bad('session_info_update title: %r' % (up,))
         if 'updatedAt' in up and not (isinstance(up['updatedAt'], str) and ISO.match(up['updatedAt'])):
             raise Bad('session_info_update updatedAt: %r' % (up,))
+    if v == 'usage_update':
+        n = (up.get('used'), up.get('size'))
+        if any(type(x) is not int for x in n) or not 0 <= n[0] <= n[1] or n[1] < 1024:
+            raise Bad('usage_update: %r' % (up,))
+        if up.get('cost') is not None and (type(up['cost'].get('amount')) not in (int, float) or up['cost']['amount'] < 0 or up['cost'].get('currency') != 'USD'):
+            raise Bad('usage_update cost: %r' % (up,))
     if v in ('tool_call', 'tool_call_update'):
         if not isinstance(up.get('toolCallId'), str) or not up['toolCallId']:
             raise Bad('toolCallId: %r' % (up,))
@@ -825,7 +831,7 @@ def run(env):
     r = c.request('session/load', {'sessionId': s, 'cwd': one, 'mcpServers': []}, secs=20)
     ups = [f['params']['update'] for f in c.frames[mark:] if f.get('method') == 'session/update']
     kinds = [u['sessionUpdate'] for u in ups]
-    hist = [f for f in c.frames[mark:] if f.get('method') == 'session/update' and f['params']['update']['sessionUpdate'] not in ('available_commands_update', 'config_option_update')]
+    hist = [f for f in c.frames[mark:] if f.get('method') == 'session/update' and f['params']['update']['sessionUpdate'] not in ('available_commands_update', 'config_option_update', 'usage_update')]
     check('...and loads it: the answer comes after the history', r and set(r.get('result', {'none': 0})) <= {'configOptions'} and c.frames.index(r) > max([c.frames.index(f) for f in hist] or [0]), (r, kinds))
     users = [u['content']['text'] for u in ups if u['sessionUpdate'] == 'user_message_chunk']
     check('...what the operator said, in order', users == ['hello', 'read: only-in-one.txt'], users)
@@ -839,7 +845,7 @@ def run(env):
     check('...and the model reads the conversation before it', sent and int(sent[-1]) > 3, sent[-3:])
     mark = len(c.frames)
     r = c.request('session/resume', {'sessionId': s, 'cwd': two}, secs=20)
-    check('session/resume answers with no history', r and set(r.get('result', {'none': 0})) <= {'configOptions'} and not [f for f in c.frames[mark:] if f.get('method') == 'session/update' and f['params']['update']['sessionUpdate'] not in ('available_commands_update', 'config_option_update')], r)
+    check('session/resume answers with no history', r and set(r.get('result', {'none': 0})) <= {'configOptions'} and not [f for f in c.frames[mark:] if f.get('method') == 'session/update' and f['params']['update']['sessionUpdate'] not in ('available_commands_update', 'config_option_update', 'usage_update')], r)
     r = c.request('session/load', {'sessionId': '0000000000000000', 'cwd': one, 'mcpServers': []})
     check('loading a session nobody made is -32002', r and r.get('error', {}).get('code') == -32002, r)
     r = c.request('session/list', {'cursor': 'not-ours'})
@@ -1012,6 +1018,109 @@ def run(env):
     u = c.wait(lambda f: updates([f]) != [], 10)
     check('a gateway whose list cannot be read leaves the configured model, and says why', choices_of(options(u)['model']) == ['new-house'] and 'could not be read' in options(u)['model'].get('description', '') if u else False, u and options(u)['model'])
     check('...in clean JSON-RPC', c.close() == 0 and c.violations == [], c.violations[:3])
+    os.unlink(LAB + '/catalog.json')
+
+    # --- what a session holds, and what it has cost (0.62.5) ----------------------------------------------------------------------------
+    # The stub says 10 tokens in and 5 out for every reply, so at these rates each one costs two cents.
+    os.makedirs(LAB + '/home7/.thoth', exist_ok=True)
+    open(LAB + '/home7/.thoth/config.cyml', 'w').write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "claude-x"\n[subagent]\nenabled = true\n[session]\nfile = "%s/home7/store"\n'
+                                                       '[pricing.claude-x]\ninput = 1000000\noutput = 2000000\n---\n' % (PORT, LAB))
+    env7 = dict(HOME=LAB + '/home7', PATH='/usr/bin:/bin', PWD=LAB + '/launch')
+    json.dump({'data': [{'id': 'claude-x', 'object': 'model', 'owned_by': 'anthropic', 'context_window': 1000000}, {'id': 'small', 'object': 'model', 'owned_by': 'ollama', 'context_window': 32768}],
+               'providers': []}, open(LAB + '/catalog.json', 'w'))
+    def usages(got):
+        return [u for u in (f if 'sessionUpdate' in f else f.get('params', {}).get('update', {}) for f in got) if u.get('sessionUpdate') == 'usage_update']
+    def cents(u):
+        return None if not u or not u.get('cost') else round(u['cost']['amount'] * 100, 4)
+    def sizes():
+        return [int(l.split()[1]) for l in open(LAB + '/stub.log', errors='replace') if l.startswith('SIZE ')]
+    def opened(c, method, s, cwd):
+        mark = len(c.frames)
+        c.sessions.add(s)
+        c.request(method, {'sessionId': s, 'cwd': cwd, 'mcpServers': []})
+        c.wait(lambda f: usages([f]) != [], 5, mark)
+        return usages(c.frames[mark:])
+    c = Client(env7, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    s = c.new_session(one)
+    c.wait(lambda f: updates([f]) != [], 10)
+    check('a session with nothing in it reports no use', usages(c.frames) == [], usages(c.frames))
+    mark = len(c.frames)
+    rsp, up, _ = c.turn(s, 'hello')
+    got = usages(up)
+    check('a prompt is followed by what the session holds and has cost, once', len(got) == 1 and cents(got[0]) == 2 and got[0]['size'] == 128000 and got[0]['used'] > 500, got)
+    check('...before its answer', c.frames[-1] is rsp, c.frames[-1])
+    first = got[0]['used'] if got else 0
+    rsp, up, _ = c.turn(s, 'loop: 3 ' + one + '/only-in-one.txt')
+    got = usages(up)
+    kinds = [u['sessionUpdate'] for u in up]
+    check('each round of a long turn reports as it goes', [cents(u) for u in got] == [4, 6, 8, 10], [cents(u) for u in got])
+    check('...in between its tool calls', len(got) == 4 and kinds.index('usage_update') < len(kinds) - 1 - kinds[::-1].index('tool_call'), kinds)
+    check('...and what it holds grows with them', [u['used'] for u in got] == sorted(u['used'] for u in got) and got and got[0]['used'] > first, [u['used'] for u in got])
+    said = got[-1]['used'] if got else 0
+    c.turn(s, 'hello')
+    sent = sizes()[-1] // 3                                  # three bytes to a token, until a gateway's counts say otherwise
+    check('...by the size of the request that follows', said and abs(said - sent) < sent * 0.05, (said, sent))
+    rsp, up, _ = c.turn(s, 'round: [["delegate", {"task": "hello"}]]', answer='once')
+    got = usages(up)
+    check("a delegate's part is in the cost", got and cents(got[-1]) == 18, (got, [u.get('title') for u in up]))
+    s2 = c.new_session(two)
+    rsp, up, _ = c.turn(s2, 'hello')
+    check("another session's cost is its own", [cents(u) for u in usages(up)] == [2], usages(up))
+    mark = len(c.frames)
+    rid = c.prompt_async(s2, 'slow: x')
+    c.wait(lambda f: f.get('method') == 'session/update' and f['params']['update']['sessionUpdate'] == 'agent_message_chunk', 10, mark)
+    c.send({'jsonrpc': '2.0', 'method': 'session/cancel', 'params': {'sessionId': s2}})
+    r = c.wait(lambda f: f.get('id') == rid and 'method' not in f, 10, mark)
+    got = usages(c.frames[mark:])
+    check('a stopped turn leaves the cost standing', stop_of(r) == 'cancelled' and all(cents(u) == 2 for u in got), (r, got))
+    # a second editor on the same store
+    d = Client(env7, LAB + '/launch')
+    d.request('initialize', {'protocolVersion': 1})
+    got = opened(d, 'session/load', s, one)
+    check('a session opened in another process says what it holds and has cost', len(got) == 1 and cents(got[0]) == 18 and got[0]['used'] > 0, got)
+    d.turn(s, 'hello')
+    c.request('session/list', {})
+    rsp, up, _ = c.turn(s, 'hello')
+    check('...and what each of the two spends is in the sum', cents((usages(up) or [None])[-1]) == 22, usages(up))
+    # another model
+    mark = len(c.frames)
+    r = choose(c, s, 'model', 'small')
+    c.wait(lambda f: usages([f]) != [], 5, mark)
+    got = usages(c.frames[mark:])
+    check('a smaller model is a smaller size, as soon as it is chosen', len(got) == 1 and got[0]['size'] == 24576 and cents(got[0]) == 22, got)
+    rsp, up, _ = c.turn(s, 'hello')
+    got = usages(up)
+    check('...and one with no price leaves a cost nobody knows, said as that', got and 'cost' in got[-1] and got[-1]['cost'] is None, got)
+    choose(c, s, 'model', 'claude-x')
+    rsp, up, _ = c.turn(s, 'hello')
+    check('...which a priced one does not mend', all(u.get('cost') is None for u in usages(up)) and usages(up), usages(up))
+    s4 = c.new_session(two)
+    c.turn(s4, 'hello')
+    rsp, up, _ = c.turn(s4, 'uncounted')
+    got = usages(up)
+    check('...nor does anyone know it after an answer that came with no counts', len(got) == 1 and 'cost' in got[0] and got[0]['cost'] is None, got)
+    s3 = c.new_session(one)
+    for _ in range(3):
+        rsp, up, _ = c.turn(s3, 'some words ' * 300)
+    before = (usages(up) or [{}])[-1].get('used', 0)
+    rsp, up, _ = c.turn(s3, '/compact 2')
+    got = usages(up)
+    check('/compact is seen in what the session holds, and what the summary cost', len(got) == 1 and got[0]['used'] < before - 1500 and cents(got[0]) == 8, (before, got, text_of(up)[:200]))
+    got = opened(d, 'session/resume', s3, one)
+    check('...which another process reads at once', [cents(u) for u in got] == [8], got)
+    check('...all in clean JSON-RPC', c.violations == [] and d.violations == [], (c.violations + d.violations)[:3])
+    check('...and both end cleanly', c.close() == 0 and d.close() == 0, (c.err[-200:], d.err[-200:]))
+    # a store from a thoth that kept no cost
+    raw = open(LAB + '/home7/store', 'rb').read()
+    kept = len(re.findall(rb'\nCST\t\d+\n\d+\t\d+\t\d+\n', raw))
+    open(LAB + '/home7/store', 'wb').write(re.sub(rb'\nCST\t\d+\n\d+\t\d+\t\d+\n', b'\n', raw))
+    c = Client(env7, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    got = opened(c, 'session/resume', s2, two)
+    check('the store keeps each conversation its cost', kept == 4, kept)
+    check('...and one it was not kept for has a cost nobody knows', len(got) == 1 and 'cost' in got[0] and got[0]['cost'] is None, got)
+    check('...in clean JSON-RPC, to the end', c.close() == 0 and c.violations == [], c.violations[:3])
     os.unlink(LAB + '/catalog.json')
 
     if DAIMON:

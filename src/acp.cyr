@@ -1080,8 +1080,12 @@ fn _acp_persona_of(ci) {
     return _acp_persona0;
 }
 # _acp_choices_apply: session `ci`'s model and persona, in force.
-fn _acp_choices_apply(ci) {
+fn _acp_model_apply(ci) {
     if (conv_model(ci) != 0) { session_set_model_copy(conv_model(ci)); } else { session_set_model(0); }
+    return 0;
+}
+fn _acp_choices_apply(ci) {
+    _acp_model_apply(ci);
     var p = _acp_persona_of(ci);
     if (streq(persona_name(), p) == 0) { persona_switch(p); }
     return 0;
@@ -1390,6 +1394,7 @@ fn _acp_set_option(params) {
     _acp_put_options(ci);
     _acp_puts("}}");
     _acp_send();
+    if ((which == 1) && (_acp_busy == 0)) { _acp_usage_idle(ci, 0); }      # 0.62.5: another model holds another amount
     return 0;
 }
 # _acp_set_option_busy: the same while a prompt runs, answered under its own id: the register holds the prompt's, which its answer still needs.
@@ -1414,6 +1419,7 @@ fn _acp_set_option_busy(idv, params) {
 fn _acp_opened(ci) {
     _acp_commands_for(conv_uid_of(ci));                       # 0.62.2: after the answer, so the editor knows the session it names
     if (_acp_catalog_refresh() == 1) { _acp_options_update(ci); }
+    _acp_usage_idle(ci, 1);                                   # 0.62.5: after the list, which has the model's window
     return 0;
 }
 
@@ -1531,6 +1537,81 @@ fn _acp_info_update() {
     if (at != 0) { _acp_puts(",\"updatedAt\":\""); _acp_esc_c(at); _acp_puts("\""); }
     _acp_update_close();
     return 0;
+}
+
+# --- what a session holds, and what it has cost (0.62.5) ----------------------------------------------------------------------------------
+#
+# `used` and `size` are the two figures /context gives: what the next request holds, and what thoth lets one hold. The second is less than a large model's
+# window, and it is where the oldest work begins to go, so a gauge drawn from it is full when something is lost.
+#
+# `cost` is the conversation's own (session.cyr), a delegate's part included, as the protocol asks. It is told only as the whole: nothing before anything
+# was priced, and null once a response had no price.
+#
+# One goes out after each round of tools, after a prompt and before its answer, when a session is opened with something in it, and when its model is
+# changed; never the same one twice.
+var _acp_us_sid = 0;               # the session the last one was about, and what it said
+var _acp_us_used = 0;
+var _acp_us_size = 0;
+var _acp_us_cost = 0;              # micro-USD, or one of the next two
+var ACP_COST_NONE = 0 - 1;
+var ACP_COST_UNKNOWN = 0 - 2;
+fn _acp_us_told(sid) {
+    if (_acp_us_sid == 0) { _acp_us_sid = alloc(32); if (_acp_us_sid == 0) { return 0; } store8(_acp_us_sid, 0); }
+    return streq(_acp_us_sid, sid);
+}
+# _acp_usd: micro-USD as a JSON number of dollars, exactly.
+fn _acp_usd(micro) {
+    _acp_int(micro / 1000000);
+    var f = micro % 1000000;
+    if (f == 0) { return 0; }
+    _acp_puts(".");
+    var d = 100000;
+    while (f > 0) { _acp_int(f / d); f = f % d; d = d / 10; }
+    return 0;
+}
+# _acp_usage: tell the client about session `ci`, the active one, whose turn in progress holds `bytes`.
+fn _acp_usage(ci, bytes, always) {
+    if ((ci < 0) || (ci != conv_active())) { return 0; }
+    var sid = conv_uid_of(ci);
+    var same = _acp_us_told(sid);
+    if ((same == 0) && (vec_len(conv_msgs(ci)) == 0) && (conv_cost_count(ci) == 0)) { return 0; }      # nothing in it, and nothing spent
+    if (ctx_window_asked() == 0) {                            # the list the model option was made from has it
+        var w = mpick_ctx_of(_hoosh_model());
+        if (w >= 0) { ctx_window_take(w); }
+    }
+    var size = ctx_as_tokens(hoosh_ctx_budget());
+    var used = ctx_as_tokens(bytes);
+    if (used > size) { used = size; }                         # what is over is left out of the request
+    var cost = ACP_COST_NONE;
+    if (conv_cost_known(ci) == 1) { cost = conv_cost_micro(ci); }
+    elif (conv_cost_unpriced(ci) > 0) { cost = ACP_COST_UNKNOWN; }
+    if ((always == 0) && (same == 1) && (used == _acp_us_used) && (size == _acp_us_size) && (cost == _acp_us_cost)) { return 0; }
+    safe_label_copy(_acp_us_sid, 32, sid);
+    _acp_us_used = used;
+    _acp_us_size = size;
+    _acp_us_cost = cost;
+    var sv = _acp_sid;
+    _acp_sid = sid;
+    _acp_update_open("usage_update");
+    _acp_puts(",\"used\":");
+    _acp_int(used);
+    _acp_puts(",\"size\":");
+    _acp_int(size);
+    if (cost >= 0) { _acp_puts(",\"cost\":{\"amount\":"); _acp_usd(cost); _acp_puts(",\"currency\":\"USD\"}"); }
+    elif (cost == ACP_COST_UNKNOWN) { _acp_puts(",\"cost\":null"); }
+    _acp_update_close();
+    _acp_sid = sv;
+    return 1;
+}
+# _acp_usage_idle: the same between turns, by the model the session will use next. Not during one: that model takes over when the turn is done.
+fn _acp_usage_idle(ci, always) {
+    if ((ci < 0) || (ci != conv_active())) { return 0; }
+    _acp_model_apply(ci);
+    return _acp_usage(ci, hoosh_ctx_bytes(), always);
+}
+fn _acp_on_round() {
+    if ((_acp_busy == 0) || (_acp_quiet == 1)) { return 0; }
+    return _acp_usage(conv_find_uid(_acp_sid), agent_ctx_bytes(), 0);
 }
 
 # --- a prompt turn ---------------------------------------------------------------------------------------------------------------------
@@ -1737,9 +1818,12 @@ fn _acp_prompt(params) {
             _acp_say(why);
         }
     }
+    if ((sess_persist_active() == 1) && (conv_cost_unsaved(conv_active()) == 1)) {              # 0.62.5: a recap, or a turn that failed, was paid for after the save
+        if (vec_len(conv_msgs(conv_active())) > 0) { sess_persist_save(); }
+    }
     _acp_info_update();                                        # 0.62.0: its title and time, for the editor's list
     var now = conv_find_uid(_acp_sid);                         # 0.62.4: /reload, or the save, may have moved its model or persona
-    if (now >= 0) { _acp_options_sync(now); }
+    if (now >= 0) { _acp_options_sync(now); _acp_usage_idle(now, 0); }
     _acp_busy = 0;
     _acp_sid = 0;
     if (stop == 0) {
@@ -2089,6 +2173,7 @@ fn acp_run() {
     reply_observer_set(&_acp_on_reply);
     reason_sink_set(&_acp_on_reason);
     events_observer_set(&_acp_on_tool_call, &_acp_on_tool_result);
+    agent_round_observer_set(&_acp_on_round);
     confirm_surface_set(&_acp_confirm);
     confirm_hooks_set(0, 0);
     confirm_fit_hook_set(0);
@@ -2144,6 +2229,7 @@ fn acp_test_reset(tap) {
     _acp_cat_at = 0;
     _acp_cat_failed = 0;
     _acp_gn = 0;
+    if (_acp_us_sid != 0) { store8(_acp_us_sid, 0); }
     if (_ask_hook == &_acp_ask) { ask_hook_set(0); }
     _acp_got = 0;
     _acp_rlen = 0;

@@ -4,6 +4,42 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.62.5] - 2026-12-21
+
+**Your editor shows how full a session's context is and what the session has cost.** The terminal has had both in its status bar; an editor had neither unless you typed `/context`.
+
+**What changes for you:**
+
+- **An editor with a gauge for context now has something to put in it.** It is updated after each round of tools, at the end of a turn, when you reopen a session and when you choose another model. Full means that thoth is about to leave the oldest work out, which on a large
+  model is well short of the model's own window.
+- **The cost is the session's, not the process's.** It takes in every reply in that session, whichever front end asked for it, with summaries and delegates. With `[session].file` set it is still there after a restart.
+- **A cost that is not whole is shown as unknown,** never as a smaller number: once a reply had no price, or for a session older than this release.
+
+### Added
+
+- `usage_update` in `thoth acp`: `used` and `size`, the two figures `/context` gives, and `cost` in US dollars ([ADR-0024](docs/adr/0024-acp-is-a-surface-not-a-second-loop.md)'s update).
+- `[session].file` keeps what each conversation has cost. When two thoths spend on one conversation, the sum has both parts. 0.62.4 reads such a store, and drops the record when it saves; the cost then reads as unknown.
+
+### Changed
+
+- **Under `thoth acp` the model's context window comes from the list the model menu was made from,** so the gateway is not asked for it a second time.
+
+### Known
+
+- **A reply you stopped is not in the cost.** The gateway does not say what it used.
+- **For a session reopened in a new process, the context figure leaves out the instructions and the tools** until its first prompt.
+- **Nothing says why a cost is unknown.** The protocol has no place for it; `/state` in the session names replies without a price, for as long as the process has run.
+
+### Verified
+
+- 1022 (gui) + 3240 (agent) + 2765 (core) + 1156 (tui) + 190 (render) = 8,373 assertions, 0 failures, on Linux (stdin closed, stdin open, and under a parent that reaps nothing) and under `qemu-aarch64`. A Raspberry Pi passes 8,369 (four
+  checks need a git checkout, and its copy is not one), and macOS passes natively (8,311). `cyrius test`, run as CI runs it, writes 60 KB and no line over 1,317 bytes.
+- **Live:** `acp-drive.py` against the published ACP v1 schema, 197 steps and 19,693 frames. The reported size of a session is held against the bytes of the request that follows it; a long turn reports after each round; a delegate's reply, a summary and another process's
+  prompts are in the sum; a stopped turn leaves it standing. The same steps fail seventeen times on 0.62.4.
+- **One store under the terminal, an editor and 0.62.4:** what the terminal spends on an editor's session is in the cost the editor is shown. After 0.62.4 has saved, the cost reads as unknown.
+- **On AGNOS** (1.58.2): the ring-3 ACP client is told what its sessions hold: 23 steps, 88 frames, none bad. Ring 3, `--turn`, `--hostile` (0 flagged) and `--tui` pass.
+- `hostile-wire.py` passes here and on the Mac, and so do `acp-drive.py` (192 steps there, with no daimon) and the line halves of `preview-drive.py` and `turn-drive.py`. Both pass whole here, and so does `cache-front.py`.
+- **The new code was broken on purpose in 40 ways,** and the tests catch all of them. The first pass let two through: nothing checked that a cost is told when it is all that changed, nor that choosing a model for an idle session leaves the one in use alone.
 ## [0.62.4] - 2026-12-21
 
 **Switch the model and the persona from your editor.** Changing the model in the middle of a session is what thoth is for, and `thoth acp` had no way to do it: an editor's session ran on whatever the configuration named. Each session now has a model menu and a persona

@@ -25,6 +25,7 @@ GET /v1/models (one model: stub-model) and GET /v1/health. The LAST user message
   big: <n>       about n bytes of numbered 64-byte lines ending in a line "END-OF-REPLY", in small deltas
   bigchunked: <n> the same, sent with Transfer-Encoding: chunked (what a real gateway does)
   bigthink: <n>  about n bytes of the same lines as reasoning_content, then content "answer after thinking"
+  uncounted      "hello from stub", with no usage: a gateway that does not say what a reply used
   anything else  "hello from stub"
 Each request is logged to stdout: path, stream, message count, the chosen reply, and what a strict provider would refuse in it: `REFUSE <why>` for a call
 with no result, a result with no call, an id used twice, over 256 messages or over 1 MB (hoosh's own limits). STUB_WINDOW is a window in tokens: a request
@@ -32,7 +33,7 @@ over it, at three bytes a token, is refused as Anthropic would, and GET /v1/mode
 `WATCH word 0|1` line for each word: whether that request carried it. STUB_COUNTS makes the usage in the replies real, four bytes to a token, with what a
 request that asks for the cache has in common with the one before it as cached tokens; without it every reply says 10 and 5.
 STUB_CATALOG names a JSON file, read at each request while it is there: {"data": [...], "providers": [...], "wait": seconds, "status": code}, what
-GET /v1/models/catalog and /v1/health/providers say. Every chat request is also logged as `AS <model> | <the first 200 characters of its system message>`.
+GET /v1/models/catalog and /v1/health/providers say. Every chat request is also logged as `SIZE <bytes>` and `AS <model> | <the first 200 characters of its system message>`.
 """
 import http.server
 import json
@@ -200,8 +201,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         stream = bool(body.get("stream"))
         kind, reasoning, arg = plan(msgs)
         counts = usage(body)
+        said = [m.get("content") for m in msgs if m.get("role") == "user" and isinstance(m.get("content"), str)]
+        if said and said[-1].startswith("uncounted"):
+            counts = None
         print("POST", self.path, "stream", stream, "msgs", len(msgs), "reply", kind, flush=True)
         system = next((m.get("content") for m in msgs if m.get("role") == "system" and isinstance(m.get("content"), str)), "")
+        print("SIZE", len(raw_body), flush=True)
         print("AS", body.get("model"), "|", system[:200].replace("\n", " "), flush=True)
         for w in filter(None, os.environ.get("STUB_WATCH", "").split(",")):
             print("WATCH", w, 1 if w in json.dumps(body) else 0, flush=True)
@@ -232,7 +237,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     msg["reasoning_content"] = reasoning
             return self._json(200, {"id": "c1", "object": "chat.completion", "model": "stub-model",
                                     "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                                    "usage": counts})
+                                    **({"usage": counts} if counts else {})})
         chunked = kind == "bigchunked"
         if chunked:
             self.protocol_version = "HTTP/1.1"
@@ -290,7 +295,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if not kind.startswith("big"):
                         time.sleep(0.02)
                 event({}, finish_word)
-            if (body.get("stream_options") or {}).get("include_usage"):
+            if counts and (body.get("stream_options") or {}).get("include_usage"):
                 send(b"data: " + json.dumps({"id": "c1", "object": "chat.completion.chunk", "model": "stub-model", "choices": [],
                                              "usage": counts}).encode() + b"\n\n")
             send(b"data: [DONE]\n\n")

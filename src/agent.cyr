@@ -73,6 +73,11 @@ fn agent_work_len() { return _agent_work_len; }
 # _agent_work_room: writable bytes left OUTSIDE the tail reserve.
 fn _agent_work_room() { return (AGENT_WORK_CAP - 1 - AGENT_WORK_TAIL) - _agent_work_len; }
 
+# agent_round_observer_set (0.62.5): told when the tools of a round have run, and never for a delegate's rounds. agent_ctx_bytes: what the turn's next request
+# holds at that moment, by the sum _agent_ctx_fit makes.
+var _agent_round_obs = 0;
+fn agent_round_observer_set(f) { _agent_round_obs = f; return 0; }
+fn agent_ctx_bytes() { return hoosh_ctx_bytes() + _agent_work_len; }
 fn _agent_work_reset() { _agent_work_len = 0; _agent_work_full = 0; _agent_calls_left = 0; return 0; }
 fn _agent_work_putc(c) {
     if (_agent_work_len < (AGENT_WORK_CAP - 1)) { store8(_agent_work + _agent_work_len, c); _agent_work_len = _agent_work_len + 1; }
@@ -2824,6 +2829,7 @@ fn agent_turn(prompt) {
                 _agent_run_calls(_agent_round_val, _agent_round_n);
                 intr_check();                     # 0.34.1: final drain BEFORE disarm — catch an Esc pressed during the LAST/only tool call (the serial poll runs before each call, not after the last)
                 intr_disarm();
+                if (_agent_round_obs != 0) { fncall0(_agent_round_obs); }                  # 0.62.5
                 if (intr_pending() == 1) { _agent_finish_interrupted(iter); done = 1; }
                 elif (_agent_work_full == 1) { _agent_finish_workfull(iter); done = 1; }   # 0.44.2: results were dropped — stop before the next round asks for more
                 elif ((iter + 1) < max_iters) { _agent_steer(round_no); }   # 0.60.0 (gap 13): words the operator queued, read before the next request

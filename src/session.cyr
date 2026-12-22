@@ -74,7 +74,7 @@ var _sess_rewind_title = 0;  # 0.34.0: the active conversation's title at rewind
 var _conv_next_id = 1;       # monotonic conversation id
 var SESS_HIST_MAX = 60;      # max messages kept per conversation
 var SESS_HIST_STEP = 20;     # 0.59.0: how many of the oldest go when there are more
-var CONV_SZ = 152;
+var CONV_SZ = 200;
 var MSG_SZ = 120;            # bytes in a message record
 
 fn _conv_alloc(title) {
@@ -146,6 +146,46 @@ fn _conv_name_same(a, b) {
 fn _conv_choices_take(o, t) {
     if (_conv_name_same(load64(o + 96), load64(o + 120)) == 1) { store64(o + 96, load64(t + 96)); }
     if (_conv_name_same(load64(o + 104), load64(o + 128)) == 1) { store64(o + 104, load64(t + 104)); }
+    return 0;
+}
+# 0.62.5: what the conversation's responses have cost, whichever front end asked for them: +152 micro-USD, +160 how many had a price, +168 how many had
+# none, and +176, +184, +192 the same three as the store last held them. The tally above is the process's, and an editor's process holds many sessions.
+fn conv_cost_micro(i) { return load64(_conv_at(i) + 152); }
+fn conv_cost_priced(i) { return load64(_conv_at(i) + 160); }
+fn conv_cost_unpriced(i) { return load64(_conv_at(i) + 168); }
+# conv_cost_known: 1 when the sum is the whole cost. One response without a price makes it a part of it, and a part is not told as the whole.
+fn conv_cost_known(i) { if ((conv_cost_priced(i) > 0) && (conv_cost_unpriced(i) == 0)) { return 1; } return 0; }
+fn conv_cost_count(i) { return conv_cost_priced(i) + conv_cost_unpriced(i); }
+fn conv_cost_unsaved(i) {
+    var c = _conv_at(i);
+    if ((load64(c + 152) != load64(c + 176)) || (load64(c + 160) != load64(c + 184)) || (load64(c + 168) != load64(c + 192))) { return 1; }
+    return 0;
+}
+fn _conv_cost_add(off, n) {
+    if (conv_count() == 0) { return 0; }
+    var c = _conv_at(_conv_active);
+    store64(c + off, _sat_add(load64(c + off), n));
+    return 0;
+}
+# conv_cost_unmeasured: an answer came and the gateway said nothing of what it used.
+fn conv_cost_unmeasured() { return _conv_cost_add(168, 1); }
+# _conv_cost_take: the store's figures (`t`), with what was spent here since the store was last read or written. Two processes that go on with one conversation
+# both spend on it, so neither sum replaces the other.
+fn _conv_cost_take(o, t) {
+    var k = 0;
+    while (k < 24) {
+        var d = load64(o + 152 + k) - load64(o + 176 + k);
+        store64(o + 176 + k, load64(t + 152 + k));
+        store64(o + 152 + k, _sat_add(load64(t + 152 + k), d));
+        k = k + 8;
+    }
+    return 0;
+}
+# _conv_has_reply: 1 when a model has answered in it.
+fn _conv_has_reply(c) {
+    var ms = load64(c + 32);
+    var k = 0;
+    while (k < vec_len(ms)) { if (streq(load64(vec_get(ms, k)), "assistant") == 1) { return 1; } k = k + 1; }
     return 0;
 }
 fn conv_uid_of(i) { return _conv_uid(_conv_at(i)); }
@@ -344,6 +384,7 @@ fn conv_load_add(title) {
     store64(c + 40, 0);          # 0.36.4: dropped-message count (a resumed conv starts with a clean record)
     store64(c + 48, 0);          # 0.36.4: overflow recap (not persisted — re-derived on demand)
     store64(c + 56, 0);
+    store64(c + 168, 0 - 1);     # 0.62.5: no cost read for it yet (_sess_costs_settle)
     vec_push(_conv_store, c);
     _conv_active = vec_len(_conv_store) - 1;
     return _conv_active;
@@ -420,9 +461,10 @@ fn session_add_cost(micro) {
     if (micro < 0) { return 0; }
     _sess_cost_micro = _sat_add(_sess_cost_micro, micro); # 0.52.6 (audit E8)
     _sess_cost_seen = 1;
+    _conv_cost_add(152, micro); _conv_cost_add(160, 1);   # 0.62.5
     return 0;
 }
-fn session_note_unpriced() { _sess_cost_unpriced = _sess_cost_unpriced + 1; return 0; }
+fn session_note_unpriced() { _sess_cost_unpriced = _sess_cost_unpriced + 1; _conv_cost_add(168, 1); return 0; }
 fn session_note_gateway_cost() { _sess_cost_gateway = _sess_cost_gateway + 1; return 0; }
 fn session_cost_gateway_count() { return _sess_cost_gateway; }
 
@@ -1068,6 +1110,63 @@ fn _sess_write_tool(fd, kind, ok, name, args) {
     return okw;
 }
 
+# _sess_write_cost / _sess_load_cost (0.62.5): "CST\t<len>\n<micro-USD>\t<priced>\t<unpriced>\n". A conversation with a reply and no such frame was written by a
+# thoth that kept none, so what it cost before is not known, and _sess_costs_settle says so: a sum that began part way would be told as the whole.
+var SESS_COST_MAX = 999999999999999999;     # eighteen digits
+fn _sess_write_cost(fd, c) {
+    var b[64];
+    var o = 0;
+    var k = 0;
+    while (k < 24) {
+        var v = load64(c + 152 + k);
+        if (v > SESS_COST_MAX) { v = SESS_COST_MAX; }
+        if (k > 0) { store8(&b + o, 9); o = o + 1; }
+        o = _sess_uint_into(&b, o, v);
+        k = k + 8;
+    }
+    return _sess_write_frame(fd, "CST", &b, o);
+}
+fn _sess_load_cost(p, num) {
+    if (conv_count() == 0) { return 0; }
+    var v[24];
+    var i = 0;
+    var k = 0;
+    while (k < 24) {
+        var n = 0;
+        var d = 0;
+        while (i < num) {
+            var ch = load8(_sess_read_buf + p + i) & 255;
+            if ((ch < 48) || (ch > 57)) { break; }
+            d = d + 1;
+            if (d > 18) { return 0; }
+            n = n * 10 + (ch - 48);
+            i = i + 1;
+        }
+        if (d == 0) { return 0; }
+        store64(&v + k, n);
+        k = k + 8;
+        if (k < 24) {
+            if (i >= num) { return 0; }
+            if (load8(_sess_read_buf + p + i) != 9) { return 0; }
+            i = i + 1;
+        }
+    }
+    if (i != num) { return 0; }
+    var c = _conv_at(_conv_active);
+    store64(c + 152, load64(&v)); store64(c + 160, load64(&v + 8)); store64(c + 168, load64(&v + 16));
+    return 1;
+}
+# _sess_costs_settle: after a load, for each conversation that had no frame (-1).
+fn _sess_costs_settle() {
+    var i = 0;
+    while (i < conv_count()) {
+        var c = _conv_at(i);
+        if (load64(c + 168) < 0) { store64(c + 168, _conv_has_reply(c)); }
+        i = i + 1;
+    }
+    return 0;
+}
+
 # _sess_write_file: truncate + rewrite `path` in the v2 (all-conversations) format. Magic line carries the active
 # index; then per conversation a "CONV\t<title_len>\n<title>\n" header followed by that conversation's records.
 # Returns 0 on success, -1 on open/short-write failure (caller degrades closed).
@@ -1104,6 +1203,7 @@ fn _sess_write_file(path) {
         if (cwdp != 0) { if (_sess_write_frame(fd, "CWD", cwdp, strlen(cwdp)) < 0) { ok = 0 - 1; } }
         if (conv_model(ci) != 0) { if (_sess_write_frame(fd, "MDL", conv_model(ci), strlen(conv_model(ci))) < 0) { ok = 0 - 1; } }          # 0.62.4
         if (conv_persona(ci) != 0) { if (_sess_write_frame(fd, "PRS", conv_persona(ci), strlen(conv_persona(ci))) < 0) { ok = 0 - 1; } }
+        if ((conv_cost_count(ci) > 0) || (_conv_has_reply(_conv_at(ci)) == 1)) { if (_sess_write_cost(fd, _conv_at(ci)) < 0) { ok = 0 - 1; } }   # 0.62.5
         var msgs = conv_msgs(ci);
         var mn = vec_len(msgs);
         var mi = 0;
@@ -1299,7 +1399,7 @@ fn _sess_tomb_add(c) {
 # _sess_synced: the store holds exactly what this process does.
 fn _sess_synced() {
     var i = 0;
-    while (i < conv_count()) { var c = _conv_at(i); _conv_uid(c); store64(c + 72, _conv_sig(c)); store64(c + 120, load64(c + 96)); store64(c + 128, load64(c + 104)); i = i + 1; }
+    while (i < conv_count()) { var c = _conv_at(i); _conv_uid(c); store64(c + 72, _conv_sig(c)); store64(c + 120, load64(c + 96)); store64(c + 128, load64(c + 104)); memcpy(c + 176, c + 152, 24); i = i + 1; }
     _sess_tombs = 0;
     return 0;
 }
@@ -1444,7 +1544,7 @@ fn _sess_merge(path) {
                     note_emit("  another thoth went on with this conversation too. Yours is now \""); note_emit(load64(o + 8)); note_println("\", and theirs keeps the name");
                 }
             }
-            if (split == 0) { _conv_choices_take(o, t); }                # 0.62.4
+            if (split == 0) { _conv_choices_take(o, t); _conv_cost_take(o, t); }         # 0.62.4, 0.62.5
         }
         i = i + 1;
     }
@@ -1571,6 +1671,7 @@ fn _sess_load_v1(p, total) {
             }
         }
     }
+    if (loaded > 0) { store64(_conv_at(_conv_active) + 168, 0 - 1); _sess_costs_settle(); }      # 0.62.5: this format never held one
     if (clean == 0) { _sess_load_bad = SESS_BAD_READ; }
     return loaded;
 }
@@ -1706,13 +1807,15 @@ fn _sess_load_v2(mend, total) {
                                             _sess_load_choice(p, num, 96);         # 0.62.4: the model an editor chose for it
                                         } else { if ((tlen == 3) && (_sess_eqn(_sess_read_buf + tstart, "PRS", 3) == 1)) {
                                             _sess_load_choice(p, num, 104);        # 0.62.4: and the persona
+                                        } else { if ((tlen == 3) && (_sess_eqn(_sess_read_buf + tstart, "CST", 3) == 1)) {
+                                            _sess_load_cost(p, num);               # 0.62.5: what it has cost
                                         } else { if ((tlen == 2) && (_sess_eqn(_sess_read_buf + tstart, "AT", 2) == 1)) {
                                             _sess_load_at(p, num);                 # 0.62.0: when the conversation was last used
                                         } else { if (_sess_role_known(_sess_read_buf + tstart, tlen) == 1) {
                                                 if (conv_count() == 0) { conv_load_add(0); }   # a record before any CONV -> default conv
                                                 _session_history_append_ex(_sess_role_literal(_sess_read_buf + tstart, tlen), _sess_read_buf + p, num, model_ptr);
                                                 loaded = loaded + 1;
-                                            } } } } } } } } } } }
+                                            } } } } } } } } } } } }
                             # 0.48.0: any other token is a frame this thoth does not know — a NEWER thoth's — and is
                             # SKIPPED with its payload, never loaded as a message. (Before this an unknown token read
                             # as a "user" record: a file with one new frame would have replayed that frame's bytes
@@ -1726,6 +1829,7 @@ fn _sess_load_v2(mend, total) {
         }
     }
     conv_switch(active_idx);                             # restore the active conversation (clamped)
+    _sess_costs_settle();
     if (clean == 0) { _sess_load_bad = SESS_BAD_READ; }
     return loaded;
 }

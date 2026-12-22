@@ -3208,6 +3208,7 @@ fn _task_dispatch(prompt) {
     # (the model can call MCP tools, gated by t-ron); else a plain hoosh turn.
     var t0 = clock_now_ms();                          # 0.24.3: time the turn for [ui].elapsed
     events_turn_start(session_turns(), hoosh_model_cur());   # 0.42.0 (T3): bracket the turn for consumers
+    var priced = conv_cost_count(conv_active());
     var rc = 0;
     if (agent_enabled() == 1) { rc = agent_turn(prompt); }
     else { rc = hoosh_send(prompt); }
@@ -3219,6 +3220,8 @@ fn _task_dispatch(prompt) {
     var ev_ok = 1;
     if (rc != 0) { ev_ok = 0; }
     elif (hoosh_last_reply_len() == 0) { ev_ok = 0; }
+    # 0.62.5: an answer whose gateway said nothing of what it used. A stopped one says nothing either way, and is not counted.
+    if ((ev_ok == 1) && (intr_pending() == 0) && (conv_cost_count(conv_active()) == priced)) { conv_cost_unmeasured(); }
     events_finish_set(hoosh_finish_known());          # 0.52.8 (A2): the gateway's finish word rides both events
     events_reply_cut_set(hoosh_reply_cut());          # 0.53.2: a reply past what thoth keeps says so
     if (ev_ok == 1) { events_response(session_turns(), hoosh_last_reply(), hoosh_last_reply_len()); }
