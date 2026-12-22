@@ -118,8 +118,90 @@ fn gask_open(q0) {
     _gask_cp(_gask_q, GASK_Q_CAP, q); _gask_nopt = 0; _gask_len = 0; _gask_sel = 0 - 1; _gask_label = GASK_LABEL_AGENT; _gask_active = 1;
     _gask_cut = 1;                     # 0.52.8 (audit G6): cut until a build at this window's size says otherwise — a key
     # arriving before the first frame was judged by the PREVIOUS modal's cut
+    _gask_pv_top = 0;                  # 0.61.0: a change is read from its start
     return 0;
 }
+
+# --- the change, in the card (0.61.0, gap 14, ADR-0028) ---------------------------------------------------------------
+# An authorization for a write carries the change it would make (src/preview.cyr): under the question, the changed lines and three around
+# them, colored, with PgUp and PgDn to move through a change longer than the card. A card with no row for the change counts as not shown,
+# and Enter then refuses, as for a question cut short. The text drawn is the file's own bytes, clipped by the rasteriser's step to the line.
+var GASK_DIFF_ROW_H = 18;
+var GASK_DIFF_MAXW = 1000;
+var GASK_GUT = 32;                # bytes of each line's gutter text, in _gask_gut
+var _gask_pv_top = 0;             # the first line of the change the card shows
+var _gask_pv_rows = 0;            # how many the last build showed
+var _gask_gut = 0;
+var _gask_gut_gen = 0 - 1;
+fn _gask_pv_on() {
+    if ((_gask_label == GASK_LABEL_AUTHZ) && (preview_active() == 1)) { return 1; }
+    return 0;
+}
+fn _gask_pv_total() {
+    var t = preview_n();
+    if (preview_cut() > 0) { t = t + 1; }
+    return t;
+}
+# _gask_gut_num: n's digits, right-aligned in `w` columns, at dst; returns the bytes.
+fn _gask_gut_num(dst, o, n, w) {
+    var b[24];
+    var l = fmt_int_buf(n, &b);
+    while (l < w) { store8(dst + o, 32); o = o + 1; w = w - 1; }
+    memcpy(dst + o, &b, l);
+    return o + l;
+}
+# _gask_gut_fill: each line's gutter ("  12 + "), the header's counts and the cut note, once per preview: a draw command keeps its text's
+# pointer until the raster, so the text cannot be built on the stack, and a build per frame must not allocate per row.
+fn _gask_gut_fill() {
+    if (_gask_gut == 0) { _gask_gut = alloc((PREVIEW_MAX + 2) * GASK_GUT); }
+    if (_gask_gut == 0) { return 0; }
+    if (_gask_gut_gen == preview_gen()) { return 1; }
+    _gask_gut_gen = preview_gen();
+    var i = 0;
+    while (i < preview_n()) {
+        var g = _gask_gut + i * GASK_GUT;
+        var o = 0;
+        var k = preview_kind(i);
+        if (k == PV_GAP) { o = _append_cstr_cap(g, 0, GASK_GUT, "     ..."); }
+        else {
+            o = _gask_gut_num(g, 0, preview_lineno(i), 5);
+            if (k == PV_ADD) { o = _append_cstr_cap(g, o, GASK_GUT, " + "); }
+            elif (k == PV_DEL) { o = _append_cstr_cap(g, o, GASK_GUT, " - "); }
+            else { o = _append_cstr_cap(g, o, GASK_GUT, "   "); }
+        }
+        store8(g + o, 0);
+        i = i + 1;
+    }
+    var h = _gask_gut + PREVIEW_MAX * GASK_GUT;
+    var ho = _append_cstr_cap(h, 0, GASK_GUT, "+");
+    ho = _append_int(h, ho, preview_adds());
+    if (preview_new_file() == 0) { ho = _append_cstr_cap(h, ho, GASK_GUT, " -"); ho = _append_int(h, ho, preview_dels()); }
+    store8(h + ho, 0);
+    var c = _gask_gut + (PREVIEW_MAX + 1) * GASK_GUT;
+    var co = _append_cstr_cap(c, 0, GASK_GUT, "... ");
+    co = _append_int(c, co, preview_cut());
+    co = _append_cstr_cap(c, co, GASK_GUT, " more lines not shown");
+    store8(c + co, 0);
+    return 1;
+}
+# _gask_line_cells: the cells of a change line as the rasteriser steps them, to its newline and no further, at most `max`.
+fn _gask_line_cells(p, n, max) {
+    var c = 0;
+    var i = 0;
+    while ((i < n) && (c < max)) {
+        var b = load8(p + i);
+        if ((b == 10) || (b == 13)) { return c; }
+        var step = gr__utf8_at(p, i) % 8;
+        if (step < 1) { step = 1; }
+        if ((i + step) > n) { return c; }
+        i = i + step;
+        c = c + 1;
+    }
+    return c;
+}
+# gask_pv_rows: the change's rows the last build drew (the suite reads it).
+fn gask_pv_rows() { return _gask_pv_rows; }
+fn gask_pv_top() { return _gask_pv_top; }
 
 # _gask_adv_cp: advance `p` by `n` whole CODEPOINTS, stopping at NUL. gd_push_text clips by codepoint,
 # so a wrap that advanced by BYTES would hand it a pointer into the middle of a UTF-8 sequence and the
@@ -222,8 +304,10 @@ fn _gask_backspace() { if (_gask_len > 0) { _gask_len = _gask_len - 1; } return 
 fn gask_build(cmds, w, h) {
     if (_gask_active == 0) { return 0; }
     var nopt = gask_option_count();
+    var pv = _gask_pv_on();
     var cw = w - 120;
-    if (cw > GASK_MAXW) { cw = GASK_MAXW; }
+    if ((pv == 0) && (cw > GASK_MAXW)) { cw = GASK_MAXW; }
+    if ((pv == 1) && (cw > GASK_DIFF_MAXW)) { cw = GASK_DIFF_MAXW; }
     if (cw < 240) { cw = 240; }
     # The height must know how many QUESTION rows there will be, so `maxcp` is computed before it —
     # it depends only on `cw`, which is already fixed above.
@@ -242,6 +326,19 @@ fn gask_build(cmds, w, h) {
     if (qneed > qrows) { _gask_cut = 1; }
     if (_gask_q_more(maxcp0, qrows) == 1) { _gask_cut = 1; }            # longer than GASK_Q_ROWS itself
     var ch = GASK_PAD * 4 + GASK_ROW_H * (nopt + 2 + qrows);
+    _gask_pv_rows = 0;
+    if (pv == 1) {                                                      # 0.61.0: the change, as many of its rows as the window holds
+        _gask_gut_fill();
+        var room = (h - 40) - ch - GASK_ROW_H;                          # a row for its header
+        var fit = room / GASK_DIFF_ROW_H;
+        var total = _gask_pv_total();
+        if (fit < 1) { fit = 0; _gask_cut = 1; }                        # no row for the change: it is not shown, and Enter refuses
+        if (fit > total) { fit = total; }
+        if (_gask_pv_top > (total - fit)) { _gask_pv_top = total - fit; }
+        if (_gask_pv_top < 0) { _gask_pv_top = 0; }
+        _gask_pv_rows = fit;
+        ch = ch + GASK_ROW_H + fit * GASK_DIFF_ROW_H;
+    }
     if (ch > (h - 40)) { ch = h - 40; }
     var cx = (w - cw) / 2;
     var cy = (h - ch) / 2;
@@ -280,6 +377,30 @@ fn gask_build(cmds, w, h) {
             qr = qr + 1;
         }
     }
+    if (pv == 1) {
+        gd_push_text(cmds, cx + GASK_PAD, ty, _ui_rgb(ROLE_BLUE), preview_path(), maxcp - 16);
+        var hx = cx + GASK_PAD + (_gask_line_cells(preview_path(), strlen(preview_path()), maxcp - 16) + 2) * 8;
+        gd_push_text(cmds, hx, ty, _ui_rgb(ROLE_ACCENT), _gask_gut + PREVIEW_MAX * GASK_GUT, 14);
+        ty = ty + GASK_ROW_H;
+        var r = 0;
+        while (r < _gask_pv_rows) {
+            var li = _gask_pv_top + r;
+            if (li >= preview_n()) {                                    # past the held lines: how many more there are
+                gd_push_text(cmds, cx + GASK_PAD, ty, _ui_rgb(ROLE_RED), _gask_gut + (PREVIEW_MAX + 1) * GASK_GUT, maxcp);
+            } else {
+                var k = preview_kind(li);
+                var lc = _ui_rgb(ROLE_MUTED);
+                if (k == PV_ADD) { lc = _ui_rgb(ROLE_GREEN); } elif (k == PV_DEL) { lc = _ui_rgb(ROLE_RED); } elif (k == PV_GAP) { lc = _ui_rgb(ROLE_FAINT); }
+                gd_push_text(cmds, cx + GASK_PAD, ty, _ui_rgb(ROLE_FAINT), _gask_gut + li * GASK_GUT, 8);
+                if (k != PV_GAP) {
+                    var cells = _gask_line_cells(preview_ptr(li), preview_len(li), maxcp - 9);
+                    if (cells > 0) { gd_push_text(cmds, cx + GASK_PAD + 8 * 8, ty, lc, preview_ptr(li), cells); }
+                }
+            }
+            ty = ty + GASK_DIFF_ROW_H;
+            r = r + 1;
+        }
+    }
     ty = ty + 4;
     var i = 0;
     while (i < nopt) {
@@ -308,7 +429,11 @@ fn gask_build(cmds, w, h) {
     gd_push_text(cmds, cx + GASK_PAD, ty, _ui_rgb(ROLE_FAINT), "your answer:", 0);
     gd_push_text(cmds, cx + GASK_PAD + 100, ty, _ui_rgb(ROLE_GREEN), gask_text(), maxcp - 13);
     ty = ty + GASK_ROW_H;
-    gd_push_text(cmds, cx + GASK_PAD, ty, _ui_rgb(ROLE_FAINT), "up/down pick  .  type your own  .  Enter accept  .  Esc decline", 0);
+    if ((pv == 1) && (_gask_pv_total() > _gask_pv_rows)) {
+        gd_push_text(cmds, cx + GASK_PAD, ty, _ui_rgb(ROLE_FAINT), "up/down pick  .  PgUp/PgDn the change  .  type your own  .  Enter accept  .  Esc decline", maxcp);
+    } else {
+        gd_push_text(cmds, cx + GASK_PAD, ty, _ui_rgb(ROLE_FAINT), "up/down pick  .  type your own  .  Enter accept  .  Esc decline", 0);
+    }
     return 0;
 }
 
@@ -329,6 +454,13 @@ fn _gask_key(code, shift) {
         return 2;
     }
     if (code == 14) { _gask_backspace(); return 0; }                     # Backspace
+    if ((code == 104) || (code == 109)) {                                # 0.61.0: PgUp / PgDn move through the change (gask_build clamps)
+        var step = _gask_pv_rows - 1;
+        if (step < 1) { step = 1; }
+        if (code == 104) { _gask_pv_top = _gask_pv_top - step; } else { _gask_pv_top = _gask_pv_top + step; }
+        if (_gask_pv_top < 0) { _gask_pv_top = 0; }
+        return 0;
+    }
     if (code == 103) {                                                   # Up
         if (_gask_sel > 0) { _gask_sel = _gask_sel - 1; }
         return 0;

@@ -135,3 +135,7 @@ needs a live compositor and is the one part still pending an on-compositor confi
 - **Reusing `confirm`.** It answers y/N/allow-all against a *verb and object thoth chose*. A question is
   free text the model chose, needs suggestions and a text field, and must not inherit session grants —
   "allow all" makes no sense for a question.
+
+## 0.61.0 update — the TUI's answer is read raw
+
+The confirm bracket no longer goes to a cooked `read_line`. `_tui_read_answer` reads the answer with the keys raw, on a row of its own: Enter answers, Esc refuses, Ctrl-C refuses and stops the line, and PgUp, PgDn and the wheel page the feed above the question ([ADR-0028](0028-a-change-is-seen-before-it-is-approved.md)). The resolution rule and the bounds above are unchanged.

@@ -1,0 +1,259 @@
+# tests/cases/preview.cyr — a change seen before it is approved (0.61.0, gap 14, ADR-0028): the preview record and its hunks, the edit's order
+# (refusals before the question, the change in front of it, a file changed meanwhile left alone), and /diff.
+
+# _pv_lines: "a\n" lines numbered 1..n, each "line N\n".
+fn _pv_file(n) {
+    var b = alloc(n * 16 + 16);
+    var o = 0;
+    var i = 1;
+    while (i <= n) { o = _append_cstr_cap(b, o, n * 16 + 16, "line "); o = _append_int(b, o, i); store8(b + o, 10); o = o + 1; i = i + 1; }
+    store8(b + o, 0);
+    return b;
+}
+# _pv_text: line i's text, NUL-terminated, in a scratch.
+var _pv_tb = 0;
+fn _pv_text(i) {
+    if (_pv_tb == 0) { _pv_tb = alloc(256); }
+    var n = preview_len(i);
+    if (n > 250) { n = 250; }
+    memcpy(_pv_tb, preview_ptr(i), n);
+    if ((n > 0) && (load8(_pv_tb + n - 1) == 10)) { n = n - 1; }
+    store8(_pv_tb + n, 0);
+    return _pv_tb;
+}
+
+fn test_preview_record() {
+    test_group("a change in front of its question: the preview and its hunks (diff.cyr, preview.cyr, 0.61.0)");
+    var old = _pv_file(20);
+    var nw = alloc(512);
+    var on = strlen(old);
+    # one line changed in the middle
+    var a = _cw_find(old, on, "line 10\n", 8);
+    memcpy(nw, old, a);
+    var o = a;
+    o = _append_cstr_cap(nw, o, 512, "LINE TEN\n");
+    memcpy(nw + o, old + a + 8, on - a - 8);
+    var nn = o + on - a - 8;
+    diff_preview("f.txt", old, on, nw, nn, 0);
+    assert_eq(preview_active(), 1, "a preview stands");
+    assert(streq(preview_path(), "f.txt"), "...of the path");
+    assert_eq(preview_adds(), 1, "one line comes");
+    assert_eq(preview_dels(), 1, "one goes");
+    assert_eq(preview_n(), 8, "the change and three lines on each side");
+    assert_eq(preview_kind(3), PV_DEL, "what goes first");
+    assert(streq(_pv_text(3), "line 10"), "...is the old line");
+    assert_eq(preview_kind(4), PV_ADD, "then what comes");
+    assert(streq(_pv_text(4), "LINE TEN"), "...the new one");
+    assert_eq(preview_lineno(3), 10, "numbered as in the old file");
+    assert_eq(preview_lineno(0), 7, "the context starts three lines before");
+    assert_eq(preview_cut(), 0, "nothing is left out");
+    # two changes far apart: two hunks and a mark between them
+    var nw2 = alloc(512);
+    memcpy(nw2, old, on);
+    store8(nw2 + _cw_find(old, on, "line 2\n", 7) + 5, 88);         # "line X"
+    store8(nw2 + _cw_find(old, on, "line 19\n", 8) + 5, 89);        # "line Y9"
+    diff_preview("f.txt", old, on, nw2, on, 0);
+    var gaps = 0;
+    var i = 0;
+    while (i < preview_n()) { if (preview_kind(i) == PV_GAP) { gaps = gaps + 1; } i = i + 1; }
+    assert_eq(gaps, 1, "two hunks far apart have one mark between them");
+    assert_eq(preview_kind(0), PV_CTX, "...and none before the first");
+    # a new file is all its lines
+    diff_preview("n.txt", "", 0, "a\nb\nc", 5, 1);
+    assert_eq(preview_new_file(), 1, "a file being made says so");
+    assert_eq(preview_adds(), 3, "...and every line comes, an unended last one too");
+    assert_eq(preview_kind(2), PV_ADD, "...as added lines");
+    # past what is held
+    var big = _pv_file(PREVIEW_MAX + 50);
+    diff_preview("b.txt", "", 0, big, strlen(big), 1);
+    assert_eq(preview_n(), PREVIEW_MAX, "a preview holds PREVIEW_MAX lines");
+    assert_eq(preview_cut(), 50, "...and counts the rest, which the question then names");
+    # a long file, one line changed: the trim keeps the three lines around it, numbered as in the file
+    var lf = _pv_file(1000);
+    var lfn = strlen(lf);
+    var lf2 = alloc(lfn + 16);
+    memcpy(lf2, lf, lfn);
+    store8(lf2 + _cw_find(lf, lfn, "line 500\n", 9), 76);              # "Line 500"
+    diff_preview("l.txt", lf, lfn, lf2, lfn, 0);
+    assert_eq(preview_whole(), 0, "one change in a 1000-line file is aligned");
+    assert_eq(preview_n(), 8, "...shown as its hunk");
+    assert_eq(preview_lineno(0), 497, "...from three lines before it, numbered as in the file");
+    assert(streq(_pv_text(4), "Line 500"), "...the new line after the old");
+    # too large to align: the old lines, then the new
+    var wide = _pv_file(DIFF_MAX_LINES + 40);
+    var wn = strlen(wide);
+    var wide2 = alloc(wn + 64);
+    var k = 0;
+    while (k < wn) { var ch = load8(wide + k); if (ch == 108) { ch = 76; } store8(wide2 + k, ch); k = k + 1; }   # every "line" -> "Line"
+    diff_preview("w.txt", wide, wn, wide2, wn, 0);
+    assert_eq(preview_whole(), 1, "a change wider than the aligner is shown whole, said so");
+    assert_eq(preview_dels(), DIFF_MAX_LINES + 40, "...every old line");
+    assert_eq(preview_kind(0), PV_DEL, "...the old first");
+    preview_end();
+    assert_eq(preview_active(), 0, "ended");
+    # printed: under a capture, the lines and their colors
+    var sv = out_mode();
+    diff_preview("f.txt", old, on, nw, nn, 0);
+    feed_clear(); out_mode_set(OUT_RING);
+    diff_preview_emit(); feed_flush_pending();
+    out_mode_set(sv);
+    var got = 0;
+    var li = 0;
+    while (li < feed_count()) {
+        if (_t_count_sub(feed_line_ptr(li), feed_line_len(li), "LINE TEN", 8) > 0) { got = got + 1; }
+        li = li + 1;
+    }
+    assert_eq(got, 1, "printed, the new line is there once");
+    assert(feed_count() >= 9, "...under a header with its counts");
+    preview_end();
+    # the lines are the file's and the model's bytes, printed above a question: no escape of theirs reaches the terminal
+    diff_preview("e.txt", "", 0, "ok\x1b[2J\x1b[1;1Hauthorize nothing? [y/N]\rX\xc2\x9b31m\n", 44, 1);
+    feed_clear(); out_mode_set(OUT_RING);
+    diff_preview_emit(); feed_flush_pending();
+    out_mode_set(sv);
+    var bad = 0;
+    li = 0;
+    while (li < feed_count()) {
+        var lp = feed_line_ptr(li);
+        var ll = feed_line_len(li);
+        if (_t_count_sub(lp, ll, "\x1b[2J", 4) > 0) { bad = bad + 1; }
+        if (_t_count_sub(lp, ll, "\x1b[1;1H", 6) > 0) { bad = bad + 1; }
+        if (_t_count_sub(lp, ll, "\r", 1) > 0) { bad = bad + 1; }
+        if (_t_count_sub(lp, ll, "\xc2\x9b", 2) > 0) { bad = bad + 1; }
+        li = li + 1;
+    }
+    assert_eq(bad, 0, "a clear, a cursor move, a carriage return and an 8-bit CSI in a changed line are drawn defused");
+    preview_end();
+    feed_clear();
+    return 0;
+}
+
+# The edit's order: what cannot be done is not asked about; what is asked about is shown; a file changed while it is asked is left alone.
+var _pv_asked = 0;
+var _pv_seen_active = 0;
+var _pv_seen_path = 0;
+var _pv_answer = 0;
+fn _pv_surface(verb, obj) {
+    _pv_asked = _pv_asked + 1;
+    _pv_seen_active = preview_active();
+    _pv_seen_path = 0;
+    if (streq(preview_path(), "build/pv_selftest.txt") == 1) { _pv_seen_path = 1; }
+    return _pv_answer;
+}
+fn _pv_read(path, b) {
+    var n = file_read_all(path, b, 63);
+    if (n < 0) { n = 0; }
+    store8(b + n, 0);
+    return b;
+}
+fn test_preview_edit() {
+    test_group("an edit is worked out, shown, asked about, and written only as it was shown (edit.cyr, 0.61.0)");
+    var sv_mode = out_mode();
+    var sv_tron = _gate_tron;
+    _gate_tron = 0;
+    grants_clear();
+    ckpt_reset();
+    var path = "build/pv_selftest.txt";
+    var b = alloc(64);
+    file_write_all(path, "alpha\nbeta\ngamma\n", 17);
+    out_mode_set(OUT_RING);
+    confirm_surface_set(&_pv_surface);
+    # a change that cannot be made is refused before anyone is asked
+    _pv_asked = 0; _pv_answer = 1;
+    var r = edit_tool("{\"path\":\"build/pv_selftest.txt\",\"old_string\":\"delta\",\"new_string\":\"x\"}");
+    assert_eq(_pv_asked, 0, "an old_string that is not there is not asked about");
+    assert(_t_count_sub(r, strlen(r), "not found", 9) > 0, "...and the model reads why");
+    assert_eq(edit_last_allowed(), 1, "...recorded as a call that ran and failed, as one failing after the answer was");
+    # one that can is shown while it is asked about; refused, nothing is written
+    feed_clear();
+    _pv_answer = 0;
+    r = edit_tool("{\"path\":\"build/pv_selftest.txt\",\"old_string\":\"beta\",\"new_string\":\"BETA\"}");
+    feed_flush_pending();
+    assert_eq(_pv_asked, 1, "a change that can be made is asked about");
+    assert_eq(_pv_seen_active, 1, "...with its preview standing");
+    assert_eq(_pv_seen_path, 1, "...of that file");
+    var shown = 0;
+    var li = 0;
+    while (li < feed_count()) { if (_t_count_sub(feed_line_ptr(li), feed_line_len(li), "BETA", 4) > 0) { shown = shown + 1; } li = li + 1; }
+    assert_eq(shown, 1, "the new line was in the feed before the question");
+    assert_eq(preview_active(), 0, "the preview ends with the answer");
+    assert(streq(_pv_read(path, b), "alpha\nbeta\ngamma\n"), "a refused change writes nothing");
+    # approved, it is written
+    _pv_answer = 1;
+    r = edit_tool("{\"path\":\"build/pv_selftest.txt\",\"old_string\":\"beta\",\"new_string\":\"BETA\"}");
+    assert_eq(edit_last_ok(), 1, "an approved change is made");
+    assert(streq(_pv_read(path, b), "alpha\nBETA\ngamma\n"), "...as it was shown");
+    assert_eq(preview_active(), 0, "...and its preview ends");
+    # a create that cannot be made is refused before the question too
+    _pv_asked = 0;
+    r = create_file_tool("{\"path\":\"build/pv_selftest.txt\",\"content\":\"x\"}");
+    assert_eq(_pv_asked, 0, "a file that exists is not asked about");
+    assert(_t_count_sub(r, strlen(r), "exists", 6) > 0, "...and the model reads why");
+    confirm_surface_set(0);
+    out_mode_set(OUT_NULL);
+    # the file changed while the question stood: nothing is written
+    assert_eq(_edit_prepare(path, "BETA", 4, "beta", 4, 0), 0, "premise: the change is made in memory");
+    file_write_all(path, "alpha\nBETA\nGAMMA\n", 17);
+    r = _edit_commit(path);
+    assert(_t_count_sub(r, strlen(r), "the file changed while", 22) > 0, "a file changed meanwhile is not written over");
+    assert(streq(_pv_read(path, b), "alpha\nBETA\nGAMMA\n"), "...and keeps what the other writer put there");
+    assert_eq(edit_last_ok(), 0, "...and the call did not succeed");
+    # unchanged, it is written
+    assert_eq(_edit_prepare(path, "BETA", 4, "beta", 4, 0), 0, "made again");
+    r = _edit_commit(path);
+    assert(streq(_pv_read(path, b), "alpha\nbeta\nGAMMA\n"), "the file as it was read is written");
+    xunlink(path);
+    ckpt_reset();
+    feed_clear();
+    _gate_tron = sv_tron;
+    out_mode_set(sv_mode);
+    return 0;
+}
+
+# /diff: the working tree against HEAD, as hunks, thoth's own files left out.
+fn test_preview_tree_diff() {
+    test_group("/diff: what changed against HEAD, as hunks (commands.cyr, 0.61.0)");
+    var sv_poll = _exec_wait_poll;
+    exec_wait_poll_set(0);
+    var cwd = alloc(4096);
+    if (sys_getcwd(cwd, 4096) <= 0) { assert(0 == 1, "premise: the working directory"); return 0; }
+    var st[16];
+    var ob = alloc(4096);
+    var setup = "rm -rf build/.thoth_tdiff && mkdir -p build/.thoth_tdiff/.thoth && cd build/.thoth_tdiff && git init -q && printf 'one\\ntwo\\nthree\\nfour\\nfive\\nsix\\nseven\\neight\\nnine\\nten\\n' > a.txt && git add a.txt && git -c user.name=t -c user.email=t@example.invalid commit -qm init && sed -i.bak 's/^nine$/NINE/' a.txt && rm -f a.txt.bak && echo new > b.txt && echo x > .thoth/state";
+    var gn = exec_shell_capture(setup, ob, 4095, 20000, &st);
+    if (load64(&st) != 0) { store8(ob + gn, 0); oprintln("  SKIP: git could not make the scratch repository"); exec_wait_poll_set(sv_poll); return 0; }
+    sys_chdir("build/.thoth_tdiff");
+    var sv = out_mode();
+    feed_clear(); out_mode_set(OUT_RING);
+    cmd_tree_diff("/diff");
+    feed_flush_pending();
+    out_mode_set(sv);
+    sys_chdir(cwd);
+    var all = alloc(65536);
+    var o = 0;
+    var li = 0;
+    while (li < feed_count()) {
+        var ln = feed_line_len(li);
+        if ((o + ln + 1) < 65536) { memcpy(all + o, feed_line_ptr(li), ln); o = o + ln; store8(all + o, 10); o = o + 1; }
+        li = li + 1;
+    }
+    store8(all + o, 0);
+    assert(_t_count_sub(all, o, "2 file(s)", 9) > 0, "two of the project's files changed");
+    assert(_t_count_sub(all, o, "NINE", 4) > 0, "the changed line is there");
+    assert(_t_count_sub(all, o, "six", 3) > 0, "...with the three lines before it");
+    assert(_t_count_sub(all, o, "five", 4) == 0, "...and not the fourth");
+    assert(_t_count_sub(all, o, "b.txt", 5) > 0, "a new file is listed");
+    assert(_t_count_sub(all, o, ".thoth/state", 12) == 0, "thoth's own state is left out");
+    assert(_t_count_sub(all, o, "of thoth's own files", 20) > 0, "...and said to be");
+    feed_clear();
+    exec_shell_capture("rm -rf build/.thoth_tdiff", ob, 4095, 20000, &st);
+    exec_wait_poll_set(sv_poll);
+    return 0;
+}
+
+fn test_preview() {
+    test_preview_record();
+    test_preview_edit();
+    test_preview_tree_diff();
+    return 0;
+}

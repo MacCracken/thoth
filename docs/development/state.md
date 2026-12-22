@@ -4,8 +4,8 @@
 
 ## Version
 
-**0.60.0**, 2026-12-21. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored. A running turn can be typed into, steered and stopped,
-and a command can run in the background.
+**0.61.0**, 2026-12-21. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored. A running turn can be typed into, steered and stopped,
+a command can run in the background, and a change is seen before it is approved.
 
 ## Platforms
 
@@ -14,10 +14,10 @@ and a command can run in the background.
 | x86_64 Linux | everything; this is what ships | 2026-12-21 |
 | aarch64 Linux | everything | 2026-12-21: suites on a Raspberry Pi and under qemu; window under qemu 2026-12-20 |
 | macOS arm64 | the line tier, Ctrl-C and background jobs included; no TUI, no window | 2026-12-21 |
-| AGNOS x86_64 | the line tier and the TUI, under QEMU on 1.58.1; no shell, so no jobs; not yet on iron | 2026-12-21 |
-| Windows | nothing yet: it does not link. With nine names stubbed, a command runs | 2026-12-21: the lane; a run 2026-12-20 |
+| AGNOS x86_64 | the line tier and the TUI, under QEMU on 1.58.2; no shell, so no jobs; not yet on iron | 2026-12-21 |
+| Windows | nothing yet: it does not link. With nine names stubbed, a command runs; an edit stops at reading the file | 2026-12-21 |
 
-The suites hold 7,897 assertions. How each platform is checked is in the [verification pass](../guides/verification-pass.md).
+The suites hold 7,994 assertions. How each platform is checked is in the [verification pass](../guides/verification-pass.md).
 
 ## Toolchain and dependencies
 
@@ -42,4 +42,4 @@ The [roadmap](roadmap.md) has the detail.
 
 ## In progress
 
-Nothing. Next is the diff before the approval (gap 14), the last step on [the bar for daily use](roadmap.md#the-bar-for-daily-use).
+Nothing. Every step on [the bar for daily use](roadmap.md#the-bar-for-daily-use) is built; what is left is its trial. The next arc is F13's remaining ACP cuts.

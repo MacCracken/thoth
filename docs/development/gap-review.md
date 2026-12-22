@@ -166,17 +166,13 @@ identity lands at 2.6.x, which may be the better moment. Nothing is unsafe in th
 
 ## Found on 2026-12-20
 
-In the order they would change a day's work, apart from 1 to 9. Each keeps its number, so 10, 11 and 13 are not used again. None is scheduled.
+In the order they would change a day's work, apart from 1 to 9. Each keeps its number, so 10, 11, 13 and 14 are not used again. None is scheduled.
 
 ### 12 · Read, search and edit — **partial** (small each)
 
 Nothing moves or deletes a file, except through `shell`. A reply's ceiling is 4,096 tokens unless `[hoosh].max_tokens` says otherwise, about 16 KB, so a longer new file takes a `create_file` and then edits.
 
 Worth having: a move and a delete that `/rewind` undoes, and a ceiling taken from the model's own, which hoosh publishes.
-
-### 14 · Changes are approved unseen — **partial** (medium)
-
-The prompt for a model's edit names the path and not the change. The TUI then shows `+A -D`; only the window draws the diff, after the fact. No surface shows the whole tree's diff. thoth already takes the checkpoint this needs, and ACP's cut of it is scheduled in F13.
 
 ### 15 · The approval model — **partial** (ruling first (question 5))
 

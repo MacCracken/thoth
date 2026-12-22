@@ -13,6 +13,7 @@ the window size; its output is pumped the whole time, so a step never blocks the
   proc NAME [SECS]   until a process named exactly NAME exists (pgrep -x — never -f, which matches this shell)
   gone NAME [SECS]   until none does; reports how long it took (time an Esc: `keys \\x1b` then `gone sleep`)
   resize COLSxROWS   set the pty's window size (the kernel sends the child SIGWINCH)
+  write PATH TEXT    put TEXT (Python escapes) in the file PATH, relative to --cwd: a change made while the program waits on a question
   mark               start a new window for `wait` / `dump`
   dump               print the plain text since the mark
   # comment
@@ -156,6 +157,10 @@ def main(argv):
             rc, rr = (int(x) for x in rest.split("x"))
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rr, rc, 0, 0))
             pump(0.1)
+        elif cmd == "write":
+            wp, _, wt = rest.partition(" ")
+            with open(os.path.join(cwd, wp), "wb") as f:
+                f.write(ast.literal_eval('"' + wt.replace('"', '\\"') + '"').encode("utf-8"))
         elif cmd == "mark":
             mark[0] = len(buf)
         elif cmd == "dump":

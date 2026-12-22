@@ -101,3 +101,9 @@ bytes written)`, counts via `diff_stats`); the colored diff card in the feed fol
 - **4 MB, from 256 KB,** the same for the snapshot: what `/rewind` could not bring back is still refused.
 - **`create_file` makes missing directories** after the gate, inside the jail, and looks for a link again once they exist. The checkpoint records which it made, and undoing the file removes those that are empty.
 - **`[verify]` runs after the last write of a round,** whatever came of that write. The checkpoints of the whole round are settled on what it left, so a check that reformats files does not make `/rewind` refuse them.
+
+## 0.61.0 update — the change before the question
+
+- **The order is now: refuse what cannot be done, show the change, ask, check, write** ([ADR-0028](0028-a-change-is-seen-before-it-is-approved.md)). An `old_string` that is not there or not unique, a file over 4 MB and a `create_file` over an existing file are refused before the gate, as calls that ran and failed.
+- **The change stands with the question** on the TUI, the line REPL and the window.
+- **A file that changed while the question stood is not written.** The file is read again after the answer and compared with what the change was made from.

@@ -157,7 +157,7 @@ fn test_tui() {
     assert_eq(_pbad, 0, "every palette entry classifies to a real command (no stale name)");
     var _pcov = 0; _pk = 0;
     while (_pk < 64) { if (load8(&_pmask + _pk) == 1) { _pcov = _pcov + 1; } _pk = _pk + 1; }
-    assert_eq(_pcov, CMD_JOBS - 2, "the palette reaches every command id of the enum (all but EMPTY / UNKNOWN_SLASH / TASK) — add a command, add it here");
+    assert_eq(_pcov, CMD_DIFF - 2, "the palette reaches every command id of the enum (all but EMPTY / UNKNOWN_SLASH / TASK) — add a command, add it here");
     assert_eq(tui_palette_count("/zz"), 0, "no command matches '/zz'");
     led_reset();
     led_feed(KEY_CHAR, 47); led_feed(KEY_CHAR, 115);            # "/s"
@@ -2711,5 +2711,84 @@ fn test_keys_0563() {
     fsearch_query_pop();
     assert(streq(fsearch_query_ptr(), "a") == 1, "Backspace takes a whole one");
     fsearch_reset();
+    return 0;
+}
+
+# --- 0.61.0 (gap 14, ADR-0028): the answer to a question, read raw, under a change that can be scrolled ---------------------------------
+var _ta_n = 0;
+# _ta_answer: `s` on stdin, through the reader a question uses; what it drew goes to a file. Returns the answer.
+fn _ta_answer(s) {
+    var buf = alloc(256);
+    store8(buf, 0);
+    _ta_n = 0 - 1;
+    _tui_pushback = 0 - 1;
+    if (_t_fd0_bytes(s) < 0) { return buf; }
+    if (_t_fd1_to("build/.t_answer_draw") < 0) { _t_fd0_restore(); return buf; }
+    _ta_n = _tui_read_answer(buf, 256);
+    _t_fd1_restore();
+    _t_fd0_restore();
+    store8(buf + _ta_n, 0);
+    return buf;
+}
+fn test_answer_0610() {
+    test_group("a question's answer, read with the keys raw (tui.cyr, 0.61.0)");
+    var b = alloc(16);
+    assert_eq(_tui_answer_put(b, 0, 16, "a\r\nb\tc", 6), 5, "a line break and a tab are spaces, CR LF one");
+    store8(b + 5, 0);
+    assert(streq(b, "a b c") == 1, "...'a b c'");
+    assert_eq(_tui_answer_put(b, 0, 16, "x\x1b[2Jy\xc2\x9bz", 9), 6, "ESC, and C1 in its UTF-8 form, stay out");
+    store8(b + 6, 0);
+    assert(streq(b, "x[2Jyz") == 1, "...and cost no neighbour");
+    assert_eq(_tui_answer_put(b, 2, 5, "\xe2\x82\xac", 3), 2, "a character with no room goes in not at all");
+    assert_eq(_tui_answer_put(b, 0, 16, "a\xe2\x82", 3), 1, "half a character at the end stays out");
+    #ifndef CYRIUS_TARGET_AGNOS
+    var sv_ans = _tui_cfm_ans; var sv_top = _tui_cfm_top; var sv_run = _tui_running; var sv_cols = _tui_cols; var sv_rows = _tui_rows;
+    _tui_cols = 80; _tui_rows = 24;
+    _tui_cfm_top = 18; _tui_cfm_ans = 20;
+    _tui_running = 1;
+    var a = _ta_answer("ab\x7fc\r");
+    assert(streq(a, "ac") == 1, "typed, Backspace, typed, Enter: the answer");
+    assert_eq(_ta_n, 2, "...its length");
+    a = _ta_answer("x\x15yes\r");
+    assert(streq(a, "yes") == 1, "Ctrl-U clears it");
+    a = _ta_answer("\xc3\xa9\x7fn\r");
+    assert(streq(a, "n") == 1, "Backspace takes a whole character");
+    a = _ta_answer("\x1b[200~one\r\ntwo\x1b[201~\r");
+    assert(streq(a, "one two") == 1, "a paste is one line");
+    a = _ta_answer("y\x03z\r");
+    assert_eq(_ta_n, 0, "Ctrl-C answers nothing, a refusal");
+    a = _ta_answer("y\x1b[27uz\r");
+    assert_eq(_ta_n, 0, "...and so does Esc, whatever follows it");
+    a = _ta_answer("y");
+    assert_eq(_ta_n, 0, "the end of input answers nothing");
+    assert_eq(_tui_running, 0, "...and ends the session");
+    _tui_running = 1;
+    # PgUp moves the feed above the question; the band is the rows above it
+    feed_clear();
+    var i = 0;
+    while (i < 100) { feed_write("feed line\n", 10); i = i + 1; }
+    feed_flush_pending();
+    feed_scroll_set(0);
+    a = _ta_answer("\x1b[5~\r");
+    var band = _tui_cfm_top - 1 - tui_feed_top();
+    assert_eq(feed_scroll(), band, "PgUp scrolls a band of the rows above the question");
+    a = _ta_answer("\x1b[6~\x1b[6~\r");
+    assert_eq(feed_scroll(), 0, "...and PgDn back, no further than the newest");
+    # the feed paints above the question, never over it
+    if (_t_fd1_to("build/.t_answer_draw") == 0) {
+        frame_begin(); _feed_repaint_paint(); frame_end();
+        _t_fd1_restore();
+        var d = alloc(65536);
+        var dn = file_read_all("build/.t_answer_draw", d, 65535);
+        if (dn < 0) { dn = 0; }
+        assert(_t_count_sub(d, dn, "\x1b[17;", 5) > 0, "the feed paints the row above the question");
+        assert_eq(_t_count_sub(d, dn, "\x1b[18;", 5), 0, "...and not the question's first row");
+        assert_eq(_t_count_sub(d, dn, "\x1b[20;", 5), 0, "...nor the answer's");
+    }
+    xunlink("build/.t_answer_draw");
+    feed_clear();
+    feed_scroll_set(0);
+    _tui_cfm_ans = sv_ans; _tui_cfm_top = sv_top; _tui_running = sv_run; _tui_cols = sv_cols; _tui_rows = sv_rows;
+    #endif
     return 0;
 }

@@ -549,8 +549,13 @@ fn read_wait_hook_set(fp) { _rl_wait = fp; return 0; }
 
 # read_line_prompt: read_line for an answer to a prompt just drawn: what was typed before it, in the terminal or in this
 # reader's carry, is dropped. A `y` typed ahead, or the tail of one pasted burst, ran a command with no key pressed for it.
+# 0.61.0 (gap 14): a surface can read the answer itself (read_reader_hook_set): the TUI's keeps its keys raw, so the feed above a question
+# scrolls while it is asked, and a long change can be read before it is approved. It gets what is left once the flush has run.
+var _rl_reader = 0;
+fn read_reader_hook_set(fp) { _rl_reader = fp; return 0; }
 fn read_line_prompt(buf, cap) {
     if (term_flush_input() == 1) { _rl_pos = 0; _rl_len = 0; }
+    if (_rl_reader != 0) { return fncall2(_rl_reader, buf, cap); }
     if (_rl_wait != 0) { if (fncall0(_rl_wait) == 1) { return 0; } }   # 0.54.1: a surface can end the wait: no answer, which refuses
     if (term_key_src() != 0) { return term_line_read(buf, cap); }     # 0.55.2: AGNOS, with the keys in hand: nothing below it cooks a line
     return read_line(buf, cap);

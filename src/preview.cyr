@@ -1,0 +1,82 @@
+# src/preview.cyr — the change a write would make, held while it is asked about (0.61.0, gap 14, ADR-0028).
+#
+# Through 0.60.0 the prompt for a model's edit said `authorize edit src/x.c?` and nothing else: the change was read
+# only after the answer, as `+3 -1`, and only the window drew it. Now `edit` and `create_file` work the change out
+# first, and it is held here, as the lines a reader needs: the changed ones, three on each side, and a mark where
+# lines are left out between two hunks. Each surface draws it its own way: the TUI and the line REPL print it above
+# the question (diff_preview_emit, src/diff.cyr), the window draws it in the question's modal (src/gui/gask.cyr).
+#
+# Pure: memory only, so a surface that has no diff.cyr can read it. A line points into the writer's buffers, which
+# stay as they are until the write is done or refused (preview_end).
+var PREVIEW_MAX = 400;        # lines held; past them the change is counted and not held
+var PV_SZ = 32;               # kind, line number, ptr, len
+var PV_CTX = 0;               # kinds: a line around a change
+var PV_DEL = 1;
+var PV_ADD = 2;
+var PV_GAP = 3;               # lines left out between two hunks
+var PV_PATH_CAP = 512;
+var _pv = 0;
+var _pv_n = 0;
+var _pv_active = 0;
+var _pv_path = 0;
+var _pv_adds = 0;
+var _pv_dels = 0;
+var _pv_cut = 0;              # lines of the change that are not held
+var _pv_new = 0;              # 1: the change makes a new file
+var _pv_whole = 0;            # 1: too large to align line by line, so it is the old lines and then the new
+var _pv_gen = 0;              # moves with every preview, for a front end's repaint
+
+fn _pv_alloc() {
+    if (_pv == 0) { _pv = alloc(PREVIEW_MAX * PV_SZ); }
+    if (_pv_path == 0) { _pv_path = alloc(PV_PATH_CAP); }
+    if ((_pv == 0) || (_pv_path == 0)) { return 0; }
+    return 1;
+}
+
+# preview_begin: a new preview of `path`, empty. `newfile` 1 for a file that does not exist yet.
+fn preview_begin(path, newfile) {
+    if (_pv_alloc() == 0) { return 0; }
+    _pv_n = 0; _pv_adds = 0; _pv_dels = 0; _pv_cut = 0; _pv_whole = 0;
+    _pv_new = 0;
+    if (newfile == 1) { _pv_new = 1; }
+    var n = strlen(path);
+    if (n > (PV_PATH_CAP - 1)) { n = PV_PATH_CAP - 1; }
+    memcpy(_pv_path, path, n);
+    store8(_pv_path + n, 0);
+    _pv_active = 1;
+    _pv_gen = _pv_gen + 1;
+    return 1;
+}
+
+# preview_add: one line. A line past PREVIEW_MAX is counted in preview_cut() and not held; so is a gap mark then. Returns 1 when held.
+fn preview_add(kind, lineno, p, n) {
+    if (_pv_active == 0) { return 0; }
+    if (_pv_n >= PREVIEW_MAX) {
+        if (kind != PV_GAP) { _pv_cut = _pv_cut + 1; }
+        return 0;
+    }
+    var e = _pv + _pv_n * PV_SZ;
+    store64(e, kind);
+    store64(e + 8, lineno);
+    store64(e + 16, p);
+    store64(e + 24, n);
+    _pv_n = _pv_n + 1;
+    return 1;
+}
+fn preview_counts(adds, dels) { _pv_adds = adds; _pv_dels = dels; return 0; }
+fn preview_whole_set() { _pv_whole = 1; return 0; }
+fn preview_end() { _pv_active = 0; _pv_gen = _pv_gen + 1; return 0; }
+
+fn preview_active() { return _pv_active; }
+fn preview_gen() { return _pv_gen; }
+fn preview_n() { return _pv_n; }
+fn preview_kind(i) { if ((i < 0) || (i >= _pv_n)) { return PV_GAP; } return load64(_pv + i * PV_SZ); }
+fn preview_lineno(i) { if ((i < 0) || (i >= _pv_n)) { return 0; } return load64(_pv + i * PV_SZ + 8); }
+fn preview_ptr(i) { if ((i < 0) || (i >= _pv_n)) { return 0; } return load64(_pv + i * PV_SZ + 16); }
+fn preview_len(i) { if ((i < 0) || (i >= _pv_n)) { return 0; } return load64(_pv + i * PV_SZ + 24); }
+fn preview_cut() { return _pv_cut; }
+fn preview_adds() { return _pv_adds; }
+fn preview_dels() { return _pv_dels; }
+fn preview_new_file() { return _pv_new; }
+fn preview_whole() { return _pv_whole; }
+fn preview_path() { if (_pv_path == 0) { return ""; } return _pv_path; }

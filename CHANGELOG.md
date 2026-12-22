@@ -4,6 +4,61 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.61.0] - 2026-12-21
+
+**A change is seen before it is approved.** The question for a model's edit named the path and nothing more: the change came after the answer, as `+3 -1`, and only the window drew it. Now the change stands with its question on every surface that asks, it can be
+paged back through while the question waits, and it is written only if the file is still what was shown. `/diff` shows everything changed against HEAD.
+
+**What changes for you:**
+
+- **The change is above its question.** An edit or a new file shows its hunks: the lines that go, then the lines that come, with three around them. The TUI and the line REPL print them above the question, and the window draws them in the question's card.
+- **In the TUI the answer has a row of its own,** under the question. Type it, edit it with Backspace and Ctrl-U, and press Enter. Esc refuses; Ctrl-C refuses and stops the turn. PgUp, PgDn, Shift-Up/Down and the wheel page back through the change while
+  the question waits, and after the answer the feed is back at the newest. In the window, PgUp and PgDn page the card.
+- **What cannot be done is not asked about.** An `old_string` that is not there or not unique, a file too large, or a new file that already exists is refused before the question, and the model reads why.
+- **A file you change while the question waits is kept.** thoth reads it again after the answer and writes nothing if it changed; the model is told to read it again.
+- **`/diff [path]`** shows the tree against HEAD as hunks, every changed file or the one named. thoth's own files are left out and counted.
+
+### Added
+
+- `/diff [path]`.
+- `src/preview.cyr`: the change a write would make, held while it is asked about ([ADR-0028](docs/adr/0028-a-change-is-seen-before-it-is-approved.md)).
+- `scripts/live/preview-drive.py`: the TUI and the line REPL in a pty, against the stub: the change with its question, a typed answer, Esc, paging a long change, a file changed meanwhile, and `/diff`. `--line` runs the half macOS has.
+- `ptydrive.py`'s `write PATH TEXT` step, which puts a file in place between two keys.
+
+### Changed
+
+- **`edit` and `create_file` work the change out before the gate,** refuse there what cannot be made, and check the file again after the answer ([ADR-0017](docs/adr/0017-model-edit-tool-jailed-gated-opt-in.md)'s update).
+- **The TUI reads a question's answer with the keys raw,** the gate's and `ask_user`'s, where it was a cooked line. Mouse and bracketed paste stay on through it, and a paste is one line, filtered as the composer filters one. This supersedes ADR-0027's
+  cooked question ([ADR-0020](docs/adr/0020-ask-user-the-tool-that-runs-toward-the-operator.md)'s update).
+- **The window's authorization card carries the change,** up to 1,000 px wide. A card with no row for it reads as cut, and Enter refuses.
+
+### Fixed
+
+- **An edit wrote over a change made to its file while its question waited.** It wrote what it had read before the question.
+
+### Known
+
+- **A change wider than the aligner,** over 256 lines between its first and last difference, is shown whole: the old lines, then the new, and it says so. A preview holds 400 lines and counts the rest.
+- **ACP's permission request does not carry the change yet.** That is F13's cut.
+- **On Windows the stubbed build's `edit` stops at reading the file's size,** as it did; its `create_file` refuses an existing file before the question.
+
+### Verified
+
+- 1022 (gui) + 2865 (agent) + 2761 (core) + 1156 (tui) + 190 (render) = 7,994 assertions, 0 failures, on Linux (stdin closed, stdin open, and under a parent that reaps nothing) and under `qemu-aarch64`. A Raspberry Pi passes 7,992: its copy is under the home directory, where two core
+  checks do not run, as in a checkout here. macOS passes natively (7,932).
+- **Live, against the stub:** `preview-drive.py` drives the real TUI and line REPL: a hunk with its question, dels before adds, a typed and edited answer, Esc, a 120-line file paged with PgUp while its question stood, a file changed under the question and
+  left alone, and `/diff` with thoth's own files left out. Its line half passes on the Mac. `turn-drive.py` passes on both.
+- **The window,** under a headless Hyprland: an edit's hunk in the card, a 120-line create paged with PgDn and its footer saying so, Esc declining with nothing made.
+- **On AGNOS** (1.58.2): ring 3, `--turn`, `--hostile` (0 flagged) and `--tui`, 80 checks. Its first `--tui` run found the answer's row had pushed the question onto the rule that counts the queue, so a typed-ahead line read as gone. The gate's answer
+  is on the input's lower rule now, and the count stays.
+- `acp-drive.py` (93 steps) and `hostile-wire.py` (0 flagged, on Linux and macOS) pass. On Windows, `--version`, and a create over an existing file refused before the question.
+- **The new code was broken on purpose in 16 ways.** The tests caught 14. One mutation changed nothing and was rewritten, and was caught; the other found that Esc's test ended its input right after the key, so a reader that ignored Esc passed it. It
+  types on after Esc now. `preview-drive.py` catches a feed left scrolled after an answer.
+- **Found on the way:** the answer's loop would have spun on macOS and Windows, where nothing says a key is waiting (it blocks for the key there, as the loop's own read does); a paste could put a C1 control into the answer; and the render suite did not
+  build, which an old binary hid until its build log was read.
+- Working out a change costs 0.22 ms for 750 lines with one change, and 0.26 ms for one too wide to align (`diff_preview_750l_*`).
+- **Not run:** the real providers, and iron.
+
 ## [0.60.0] - 2026-12-21
 
 **A running turn is within reach.** Keys typed while thoth worked were read and thrown away, Ctrl-C did nothing in the TUI, and the line REPL, which is all macOS has, could stop a turn only by ending thoth. Now what you type during a turn stays in the

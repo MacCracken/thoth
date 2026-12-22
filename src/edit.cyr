@@ -289,6 +289,34 @@ fn _edit_has_redaction(p, n) {
 # (which denies in a non-interactive test). Sets only _edit_last_ok; the caller owns _edit_last_allowed.
 fn _edit_do(path, oldstr, oldstrlen, newstr, newstrlen) { return _edit_do_n(path, oldstr, oldstrlen, newstr, newstrlen, 0); }
 fn _edit_do_n(path, oldstr, oldstrlen, newstr, newstrlen, all) {
+    var r = _edit_prepare(path, oldstr, oldstrlen, newstr, newstrlen, all);
+    if (r != 0) { return r; }
+    return _edit_commit(path);
+}
+
+# --- the change first, the question after (0.61.0, gap 14, ADR-0028) ------------------------------------------------
+# Through 0.60.0 the operator approved `edit src/x.c` and only then was the file read and the change made, so they said yes to a path and
+# not to a change, and a change that could not be made (old_string not found) was asked about first. Now _edit_prepare reads the file and
+# makes the change in memory, _edit_show puts it in front of whoever answers, and _edit_commit writes it only if the file still holds
+# what was read: a question can stand for minutes.
+var _edit_prep_old = 0;       # the prepared change: the file's bytes, then the edited bytes, in _edit_old and _edit_new
+var _edit_prep_new = 0;
+var _edit_prep_times = 0;
+var _edit_chk = 0;            # a reread of the file before the write; grows like the other two
+var _edit_chk_cap = 0;
+fn _edit_chk_room(n) {
+    if ((_edit_chk != 0) && (_edit_chk_cap >= n)) { return 1; }
+    var cap = EDIT_BUF_CAP;
+    while (cap < n) { cap = cap * 2; }
+    var c = alloc(cap);
+    if (c == 0) { return 0; }
+    _edit_chk = c;
+    _edit_chk_cap = cap;
+    return 1;
+}
+
+# _edit_prepare: read `path` and make the edit in memory. 0 when there is a change to write, else the refusal the model reads.
+fn _edit_prepare(path, oldstr, oldstrlen, newstr, newstrlen, all) {
     _edit_last_ok = 0;
     if (_edit_res == 0) { _edit_res = alloc(EDIT_RES_CAP); }
     var fp = fs_path(path);
@@ -329,6 +357,32 @@ fn _edit_do_n(path, oldstr, oldstrlen, newstr, newstrlen, all) {
     if ((_edit_has_redaction(newstr, newstrlen) == 1) && (_edit_has_redaction(_edit_old, oldlen) == 0)) {
         return "(edit: refused - new_string holds [REDACTED], which is what thoth showed you in place of a secret or an address. Writing it would destroy the real value. Leave that part out of old_string and new_string)";
     }
+    _edit_prep_old = oldlen;
+    _edit_prep_new = newlen;
+    _edit_prep_times = times;
+    return 0;
+}
+
+# _edit_same: 1 when `path` still holds the oldlen bytes _edit_prepare read into _edit_old.
+fn _edit_same(path, oldlen) {
+    var fp = fs_path(path);
+    if (file_is_regular(fp) == 0) { return 0; }
+    if (file_bytes(fp) != oldlen) { return 0; }
+    if (_edit_chk_room(oldlen + 1) == 0) { return 0; }
+    var n = file_read_all(fp, _edit_chk, _edit_chk_cap - 1);
+    if (n != oldlen) { return 0; }
+    if (oldlen == 0) { return 1; }
+    return memeq(_edit_chk, _edit_old, oldlen);
+}
+
+# _edit_commit: write the change _edit_prepare made, when the file is still what it read. The summary, or the refusal.
+fn _edit_commit(path) {
+    _edit_last_ok = 0;
+    var oldlen = _edit_prep_old;
+    var newlen = _edit_prep_new;
+    if (_edit_same(path, oldlen) == 0) {
+        return "(edit: refused - the file changed while the edit waited for its answer, so nothing was written. Read it again and redo the edit)";
+    }
     # 0.31.6: crash-safe atomic write (cyrius 6.4.57 file_write_atomic) — writes a unique sibling temp, loops
     # until every byte lands (partial-write-safe), fsyncs, then atomically renames over `path`. Returns 0 on
     # success, negative errno on any failure with the ORIGINAL file left intact (no more O_TRUNC-then-short-write
@@ -348,7 +402,15 @@ fn _edit_do_n(path, oldstr, oldstrlen, newstr, newstrlen, all) {
     _edit_stash_path(path);
     _edit_last_oldlen = oldlen;
     _edit_last_newlen = newlen;
-    return _edit_summary_n(path, _edit_old, oldlen, _edit_new, newlen, newlen, times);
+    return _edit_summary_n(path, _edit_old, oldlen, _edit_new, newlen, newlen, _edit_prep_times);
+}
+
+# _edit_show: the change, into the preview record (src/preview.cyr), and printed where a person reads the output: the TUI's feed, the
+# line REPL's terminal. The window draws the record in its modal; one-shot and ACP print nothing (OUT_NULL).
+fn _edit_show(path, ob, ol, nb, nl, newfile) {
+    diff_preview(path, ob, ol, nb, nl, newfile);
+    if (out_mode() != OUT_NULL) { diff_preview_emit(); }
+    return 0;
 }
 
 # edit_tool: the agentic-loop entry. Parses {path, old_string, new_string, replace_all?}, jails, gates, then applies via
@@ -388,10 +450,17 @@ fn edit_tool(args_cstr) {
     if (_project_sensitive(path) == 1) { return "(edit: refused - thoth's own config/state is not model-writable)"; }
     if (_project_git_path(path) == 1) { return "(edit: refused - a write inside .git is command execution; it is not model-writable)"; }
     if ((file_exists_noblock(fs_path(path)) == 1) && (file_is_regular(fs_path(path)) == 0)) { return "(edit: that path is not a regular file)"; }   # no prompt for a FIFO
-    if (gate_authorize("thoth_edit", _params_one("path", path), "edit", path) == 0) { return "denied by authorization policy"; }
+    # 0.61.0 (gap 14): the change is made in memory first, and shown with the question. One that cannot be made is not asked about: the
+    # call ran and failed, as it did when it failed after the answer, so the round log keeps calling it run.
+    var pr = _edit_prepare(path, oldstr, oldstrlen, newstr, newstrlen, all);
+    if (pr != 0) { _edit_last_allowed = 1; return pr; }
+    _edit_show(path, _edit_old, _edit_prep_old, _edit_new, _edit_prep_new, 0);
+    if (gate_authorize("thoth_edit", _params_one("path", path), "edit", path) == 0) { preview_end(); return "denied by authorization policy"; }
     _edit_last_allowed = 1;
-    if (_project_no_symlink(path) == 0) { return "(edit: refused - a path component became a symlink while the prompt was up)"; }   # 0.53.3: checked before the gate, used after it
-    return _edit_do_n(path, oldstr, oldstrlen, newstr, newstrlen, all);
+    if (_project_no_symlink(path) == 0) { preview_end(); return "(edit: refused - a path component became a symlink while the prompt was up)"; }   # 0.53.3: checked before the gate, used after it
+    var res = _edit_commit(path);
+    preview_end();
+    return res;
 }
 
 # --- create_file: make a NEW file (0.31.3) -----------------------------------------------------------------
@@ -508,8 +577,15 @@ fn create_file_tool(args_cstr) {
     if (_project_no_symlink(path) == 0) { return "(create_file: refused - a path component is a symlink; a write must not follow a link out of the project)"; }
     if (_project_sensitive(path) == 1) { return "(create_file: refused - thoth's own config/state is not model-writable)"; }
     if (_project_git_path(path) == 1) { return "(create_file: refused - a write inside .git is command execution; it is not model-writable)"; }
-    if (gate_authorize("thoth_edit", _params_one("path", path), "create", path) == 0) { return "denied by authorization policy"; }
+    # 0.61.0 (gap 14): what is refused anyway is refused before the question, and the file is shown with it. The exclusive create in
+    # _write_do stays the guard: a file that appears while the question is up is still not overwritten.
+    if (clen > (EDIT_BUF_CAP - 1)) { _edit_last_allowed = 1; return "(create_file: content too large (> 256KB))"; }
+    if (file_exists_noblock(fs_path(path)) == 1) { _edit_last_allowed = 1; return "(create_file: that file already exists - use edit to modify it)"; }
+    _edit_show(path, "", 0, content, clen, 1);
+    if (gate_authorize("thoth_edit", _params_one("path", path), "create", path) == 0) { preview_end(); return "denied by authorization policy"; }
     _edit_last_allowed = 1;
-    if (_project_no_symlink(path) == 0) { return "(create_file: refused - a path component became a symlink while the prompt was up)"; }   # 0.53.3: checked before the gate, used after it
-    return _write_do(path, content, clen);
+    if (_project_no_symlink(path) == 0) { preview_end(); return "(create_file: refused - a path component became a symlink while the prompt was up)"; }   # 0.53.3: checked before the gate, used after it
+    var res = _write_do(path, content, clen);
+    preview_end();
+    return res;
 }

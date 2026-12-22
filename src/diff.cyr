@@ -178,7 +178,7 @@ fn _diff_emit_line(role, gutter, lineno, body_buf, off, len, lang) {
 }
 
 # _diff_run: LCS line-diff of old vs new. render=1 prints a colored hunk; render=0
-# only counts. Returns adds*1000000 + dels (packed, both < DIFF_MAX_LINES). A side
+# only counts; render=2 (0.61.0) records the walk's lines for a preview (_dop_add). Returns adds*1000000 + dels (packed, both < DIFF_MAX_LINES). A side
 # at the line cap returns 0 - 1 (too big) and, if rendering, prints a summary.
 fn _diff_run(path, ob, ol_bytes, nb, nl_bytes, render, lang) {
     _diff_alloc();
@@ -230,7 +230,7 @@ fn _diff_run(path, ob, ol_bytes, nb, nl_bytes, render, lang) {
         if ((i < on) && (j < nn) && (_diff_line_eq(ob, _diff_ol, i, nb, _diff_nl, j) == 1)) {
             if (render == 1) {
                 _diff_emit_line(ROLE_FAINT, " ", base + j + 1, nb, load64(_diff_nl + j * 16), load64(_diff_nl + j * 16 + 8), lang);
-            }
+            } elif (render == 2) { _dop_add(PV_CTX, base + j + 1, nb + load64(_diff_nl + j * 16), load64(_diff_nl + j * 16 + 8)); }
             i = i + 1; j = j + 1;
         } else {
             var take_add = 0;
@@ -245,12 +245,12 @@ fn _diff_run(path, ob, ol_bytes, nb, nl_bytes, render, lang) {
             if (take_add == 1) {
                 if (render == 1) {
                     _diff_emit_line(ROLE_GREEN, "+", base + j + 1, nb, load64(_diff_nl + j * 16), load64(_diff_nl + j * 16 + 8), lang);
-                }
+                } elif (render == 2) { _dop_add(PV_ADD, base + j + 1, nb + load64(_diff_nl + j * 16), load64(_diff_nl + j * 16 + 8)); }
                 adds = adds + 1; j = j + 1;
             } else {
                 if (render == 1) {
                     _diff_emit_line(ROLE_RED, "-", base + i + 1, ob, load64(_diff_ol + i * 16), load64(_diff_ol + i * 16 + 8), lang);
-                }
+                } elif (render == 2) { _dop_add(PV_DEL, base + i + 1, ob + load64(_diff_ol + i * 16), load64(_diff_ol + i * 16 + 8)); }
                 dels = dels + 1; i = i + 1;
             }
         }
@@ -323,4 +323,183 @@ fn diff_render_ann(path, ops) {
         i = i + 1;
     }
     return 0;
+}
+
+# --- a change shown before it is approved (0.61.0, gap 14, ADR-0028) ------------------------------------------------
+# diff_preview works the change out into src/preview.cyr's record: the LCS walk's lines (render 2), then only the
+# changed ones and DIFF_CTX on each side of them, with a mark where lines are left out. A file being made is all its
+# lines. A change too large to align line by line (more than DIFF_MAX_LINES between its first and last difference) is
+# its old lines and then its new ones, said so, rather than nothing. diff_preview_emit prints it for the TUI and the
+# line REPL; the window draws the record in its modal.
+var DIFF_CTX = 3;
+var DOP_CAP = 512;                 # DIFF_MAX_LINES on each side
+var _dops = 0;                     # DOP_CAP * {kind, lineno, ptr, len}
+var _dops_n = 0;
+fn _dop_add(kind, lineno, p, n) {
+    if (_dops == 0) { _dops = alloc(DOP_CAP * 32); }
+    if ((_dops == 0) || (_dops_n >= DOP_CAP)) { return 0; }
+    var e = _dops + _dops_n * 32;
+    store64(e, kind); store64(e + 8, lineno); store64(e + 16, p); store64(e + 24, n);
+    _dops_n = _dops_n + 1;
+    return 1;
+}
+fn _dop_kind(i) { return load64(_dops + i * 32); }
+
+# _diff_shown: 1 when recorded op i is within DIFF_CTX of a change.
+fn _diff_shown(i, n) {
+    var lo = i - DIFF_CTX;
+    if (lo < 0) { lo = 0; }
+    var hi = i + DIFF_CTX;
+    if (hi > (n - 1)) { hi = n - 1; }
+    var j = lo;
+    while (j <= hi) { if (_dop_kind(j) != PV_CTX) { return 1; } j = j + 1; }
+    return 0;
+}
+
+# _diff_preview_lines: the lines of p[0..n) into the preview as `kind`, numbered from `first`. Returns how many.
+fn _diff_preview_lines(p, n, kind, first) {
+    var c = 0;
+    var i = 0;
+    var start = 0;
+    while (i < n) {
+        if (load8(p + i) == 10) { preview_add(kind, first + c, p + start, i - start + 1); c = c + 1; start = i + 1; }
+        i = i + 1;
+    }
+    if (start < n) { preview_add(kind, first + c, p + start, n - start); c = c + 1; }
+    return c;
+}
+
+# diff_preview: the change from ob[0..ol) to nb[0..nl) at `path`, into the preview record. `newfile` 1 for a file that is being made.
+fn diff_preview(path, ob, ol, nb, nl, newfile) {
+    preview_begin(path, newfile);
+    if ((newfile == 1) || (ol == 0)) {
+        preview_counts(_diff_preview_lines(nb, nl, PV_ADD, 1), 0);
+        return 1;
+    }
+    _dops_n = 0;
+    var packed = _diff_run(path, ob, ol, nb, nl, 2, 0);
+    if (packed == (0 - 1)) {
+        _diff_trim(ob, ol, nb, nl);
+        preview_whole_set();
+        var d = _diff_preview_lines(ob + _dt_head, ol - _dt_head - _dt_tail, PV_DEL, _dt_lines + 1);
+        var a = _diff_preview_lines(nb + _dt_head, nl - _dt_head - _dt_tail, PV_ADD, _dt_lines + 1);
+        preview_counts(a, d);
+        return 1;
+    }
+    preview_counts(packed / 1000000, packed - (packed / 1000000) * 1000000);
+    var gap = 0;
+    var any = 0;
+    var i = 0;
+    while (i < _dops_n) {
+        if (_diff_shown(i, _dops_n) == 1) {
+            if ((gap == 1) && (any == 1)) { preview_add(PV_GAP, 0, 0, 0); }
+            if (_dop_kind(i) == PV_CTX) { _diff_preview_op(i); i = i + 1; }
+            else {
+                # a run of changes: what goes, then what comes, as a reader expects them. The walk mixes the two.
+                var j = i;
+                while ((j < _dops_n) && (_dop_kind(j) != PV_CTX)) { j = j + 1; }
+                var k = i;
+                while (k < j) { if (_dop_kind(k) == PV_DEL) { _diff_preview_op(k); } k = k + 1; }
+                k = i;
+                while (k < j) { if (_dop_kind(k) == PV_ADD) { _diff_preview_op(k); } k = k + 1; }
+                i = j;
+            }
+            any = 1;
+            gap = 0;
+        } else { gap = 1; i = i + 1; }
+    }
+    return 1;
+}
+fn _diff_preview_op(i) {
+    var e = _dops + i * 32;
+    return preview_add(load64(e), load64(e + 8), load64(e + 16), load64(e + 24));
+}
+
+# diff_preview_emit: the preview, printed: the path and its counts, the hunks, and what is not shown. Under OUT_RING it goes to the TUI's feed,
+# where it stays in the transcript above the question; under OUT_FD1 to the line REPL's terminal.
+fn diff_preview_emit() {
+    if (preview_active() == 0) { return 0; }
+    var path = preview_path();
+    var lang = 0;
+    if (ui_tier() != PT_PLAIN) { lang = detect_language(path); }
+    emit("  ");
+    if (preview_new_file() == 1) { ui_emit(ROLE_FAINT, "new file "); }
+    ui_emit_clean(ROLE_BLUE, path);
+    emit("  ");
+    emit(ui_sgr(ROLE_GREEN)); emit("+"); ofmt_int(preview_adds()); emit(ui_reset());
+    if (preview_new_file() == 0) { emit(" "); emit(ui_sgr(ROLE_RED)); emit("-"); ofmt_int(preview_dels()); emit(ui_reset()); }
+    oprintln("");
+    if (preview_whole() == 1) { emit("  "); ui_emit(ROLE_FAINT, "(too large to align line by line: the old lines, then the new)"); oprintln(""); }
+    var i = 0;
+    while (i < preview_n()) {
+        var k = preview_kind(i);
+        if (k == PV_GAP) { emit("  "); ui_emit(ROLE_FAINT, "   ⋯"); oprintln(""); }
+        elif (k == PV_ADD) { _diff_emit_line(ROLE_GREEN, "+", preview_lineno(i), preview_ptr(i), 0, preview_len(i), lang); }
+        elif (k == PV_DEL) { _diff_emit_line(ROLE_RED, "-", preview_lineno(i), preview_ptr(i), 0, preview_len(i), lang); }
+        else { _diff_emit_line(ROLE_FAINT, " ", preview_lineno(i), preview_ptr(i), 0, preview_len(i), lang); }
+        i = i + 1;
+    }
+    if (preview_cut() > 0) {
+        emit("  "); ui_emit(ROLE_RED, "… "); emit(ui_sgr(ROLE_RED)); ofmt_int(preview_cut()); emit(ui_reset());
+        ui_emit(ROLE_RED, " more lines of this change are not shown"); oprintln("");
+    }
+    return 0;
+}
+
+# diff_render_ann_hunks (0.61.0): sit's annotated ops for `path` (diff_render_ann's input) as hunks: the changed lines and DIFF_CTX around them,
+# not the whole file. At most `budget` lines; returns how many it printed. Backs /diff.
+fn _ann_changed(ops, n, i) {
+    var lo = i - DIFF_CTX;
+    if (lo < 0) { lo = 0; }
+    var hi = i + DIFF_CTX;
+    if (hi > (n - 1)) { hi = n - 1; }
+    var j = lo;
+    while (j <= hi) { if (ann_kind(vec_get(ops, j)) != 0) { return 1; } j = j + 1; }
+    return 0;
+}
+fn diff_render_ann_hunks(path, ops, budget) {
+    var lang = 0;
+    if (ui_tier() != PT_PLAIN) { lang = detect_language(path); }
+    var n = vec_len(ops);
+    var adds = 0;
+    var dels = 0;
+    var i = 0;
+    while (i < n) {
+        var k = ann_kind(vec_get(ops, i));
+        if (k == 1) { dels = dels + 1; } elif (k == 2) { adds = adds + 1; }
+        i = i + 1;
+    }
+    emit("  "); ui_emit_clean(ROLE_BLUE, path); emit("  ");
+    emit(ui_sgr(ROLE_GREEN)); emit("+"); ofmt_int(adds); emit(ui_reset()); emit(" ");
+    emit(ui_sgr(ROLE_RED)); emit("-"); ofmt_int(dels); emit(ui_reset());
+    oprintln("");
+    var shown = 1;
+    var gap = 0;
+    var any = 0;
+    var left = 0;
+    i = 0;
+    while (i < n) {
+        if (_ann_changed(ops, n, i) == 1) {
+            if (shown >= budget) { left = left + 1; }
+            else {
+                if ((gap == 1) && (any == 1)) { emit("  "); ui_emit(ROLE_FAINT, "   ⋯"); oprintln(""); shown = shown + 1; }
+                var op = vec_get(ops, i);
+                var kk = ann_kind(op);
+                var lt = ann_line(op);
+                if (kk == 1) { _diff_emit_line(ROLE_RED, "-", ann_old(op), line_ptr(lt), 0, line_len(lt), lang); }
+                elif (kk == 2) { _diff_emit_line(ROLE_GREEN, "+", _sit_ann_new(op), line_ptr(lt), 0, line_len(lt), lang); }
+                else { _diff_emit_line(ROLE_FAINT, " ", _sit_ann_new(op), line_ptr(lt), 0, line_len(lt), lang); }
+                shown = shown + 1;
+                any = 1;
+            }
+            gap = 0;
+        } else { gap = 1; }
+        i = i + 1;
+    }
+    if (left > 0) {
+        emit("  "); ui_emit(ROLE_FAINT, "… "); emit(ui_sgr(ROLE_FAINT)); ofmt_int(left); emit(ui_reset());
+        ui_emit(ROLE_FAINT, " more lines of it: /git "); emit_clean_line(path); ui_emit(ROLE_FAINT, " shows the whole file"); oprintln("");
+        shown = shown + 1;
+    }
+    return shown;
 }

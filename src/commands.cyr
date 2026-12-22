@@ -56,6 +56,7 @@ enum Cmd {
     CMD_RESOURCE = 48;    # 0.43.0 (T2-7): read one MCP resource by URI
     CMD_PROMPTS = 49;     # 0.43.0 (T2-7): list MCP prompts (each is also a slash command)
     CMD_JOBS = 50;        # 0.60.0 (gap 13): the background jobs the model started
+    CMD_DIFF = 51;        # 0.61.0 (gap 14): the working tree against HEAD, as hunks
 }
 
 # token_is: 1 if line's first whitespace-delimited token equals word exactly.
@@ -190,6 +191,7 @@ fn classify_input(line) {
     if (token_is(line, "/resource") == 1) { return CMD_RESOURCE; }     # longer name first — /resource is a prefix of /resources
     if (token_is(line, "/prompts") == 1) { return CMD_PROMPTS; }
     if (token_is(line, "/jobs") == 1) { return CMD_JOBS; }
+    if (token_is(line, "/diff") == 1) { return CMD_DIFF; }
     if (token_is(line, "/audit") == 1) { return CMD_AUDIT; }
     if (token_is(line, "/grants") == 1) { return CMD_GRANTS; }
     if (token_is(line, "/compact") == 1) { return CMD_COMPACT; }
@@ -235,6 +237,7 @@ fn cmd_help() {
     _help_line("  /state", "             session state");
     _help_line("  /reprobe", "           re-check hoosh reachability (⌃R in the TUI; /ping alias)");
     _help_line("  /git [path]", "        working repo: branch + changed files, or a file's diff (via sit)");
+    _help_line("  /diff [path]", "       what changed against HEAD, every file or one, as hunks (via sit)");
     _help_line("  /persona [name]", "    show/switch the archetype; /persona shadow | blend <a> <b> (avatara)");
     _help_line("  /personas [trad]", "   list archetype traditions, or browse one; show the active card");
     _help_line("  /role [aspect|label]", " lean into an aspect of the persona, or set a custom role; /role reset");
@@ -891,6 +894,71 @@ fn cmd_git(line) {
     _git_status_rows(st, sit_last_result());
     sit_repo_close(repo);
     git_probe();     # sync the cached producer so the status bar matches what /git showed
+    return 0;
+}
+
+# cmd_tree_diff (0.61.0, gap 14, ADR-0028): the working tree against HEAD as hunks — the changed lines and three around them, every changed file
+# (or the one named), up to CMD_DIFF_LINES lines, so it stays inside the feed's 2048. `/git <path>` still draws one file whole.
+var CMD_DIFF_LINES = 1500;
+fn cmd_tree_diff(line) {   # not cmd_diff: sit-read.cyr has one, its CLI's, and two definitions of a name are one
+    var arg = arg_after(line);
+    var repo = git_repo_open();
+    if (repo == 0) {
+        ui_emit(ROLE_FAINT, "diff: no git/.sit repo at the working directory"); oprintln("");
+        ui_emit(ROLE_MUTED, "  (sit reads at the cwd; it does not walk up to an ancestor repo, or follow a .git link out of this directory)"); oprintln("");
+        return 0;
+    }
+    if (arg != 0) {
+        var ops = sit_diff_path(repo, arg);
+        var dwhy = sit_last_result();
+        if ((dwhy != SIT_OK) || (ops == 0)) { _git_no_diff(arg, dwhy); }
+        else { diff_render_ann_hunks(arg, ops, CMD_DIFF_LINES); }
+        sit_repo_close(repo);
+        return 0;
+    }
+    var st = sit_repo_status(repo);
+    var why = sit_last_result();
+    var n = 0;
+    if (st != 0) { n = vec_len(st); }
+    if (why != SIT_OK) {
+        ui_emit(ROLE_RED, "diff: no answer"); ui_emit(ROLE_MUTED, " — "); ui_emit(ROLE_MUTED, git_result_text(why)); oprintln("");
+        sit_repo_close(repo);
+        return 0;
+    }
+    var own = 0;                                                  # thoth's own state (.thoth/ and the like) is not the project's change
+    var oi = 0;
+    while (oi < n) { if (_project_sensitive(sit_status_path(vec_get(st, oi))) == 1) { own = own + 1; } oi = oi + 1; }
+    if (n == own) {
+        ui_emit(ROLE_GREEN, "clean"); ui_emit(ROLE_MUTED, " — the working tree matches HEAD");
+        if (own > 0) { ui_emit(ROLE_MUTED, " (but for thoth's own files)"); }
+        oprintln(""); sit_repo_close(repo); return 0;
+    }
+    ui_emit(ROLE_ACCENT, "against HEAD, "); ofmt_int(n - own); ui_emit(ROLE_ACCENT, " file(s):"); oprintln("");
+    var left = CMD_DIFF_LINES;
+    var i = 0;
+    var skipped = 0;
+    while (i < n) {
+        var rec = vec_get(st, i);
+        var p = sit_status_path(rec);
+        if (_project_sensitive(p) == 1) { }
+        elif (left <= 0) { skipped = skipped + 1; }
+        elif (sit_status_kind(rec) == GIT_NOT_COMPARED) {
+            emit("  "); ui_emit(ROLE_MUTED, "? "); emit_clean_line(p); ui_emit(ROLE_MUTED, "  (not compared)"); oprintln("");
+            left = left - 1;
+        } else {
+            var o = sit_diff_path(repo, p);
+            var w = sit_last_result();
+            if ((w != SIT_OK) || (o == 0)) { _git_no_diff(p, w); left = left - 2; }
+            else { left = left - diff_render_ann_hunks(p, o, left); }
+        }
+        i = i + 1;
+    }
+    if (skipped > 0) {
+        emit("  "); ui_emit(ROLE_FAINT, "… "); emit(ui_sgr(ROLE_FAINT)); ofmt_int(skipped); emit(ui_reset());
+        ui_emit(ROLE_FAINT, " more file(s): /diff <path> shows one"); oprintln("");
+    }
+    if (own > 0) { emit("  "); ui_emit(ROLE_FAINT, "("); emit(ui_sgr(ROLE_FAINT)); ofmt_int(own); emit(ui_reset()); ui_emit(ROLE_FAINT, " of thoth's own files, its checkpoints and config, are left out)"); oprintln(""); }
+    sit_repo_close(repo);
     return 0;
 }
 
@@ -3509,6 +3577,7 @@ fn _dispatch_d(line, depth) {
     if (c == CMD_RESOURCE) { cmd_resource(line); return 1; }
     if (c == CMD_PROMPTS) { cmd_prompts(); return 1; }
     if (c == CMD_JOBS) { cmd_jobs(line); return 1; }
+    if (c == CMD_DIFF) { cmd_tree_diff(line); return 1; }
     if (c == CMD_UNKNOWN_SLASH) {
         # Guard FIRST: refuse at the depth bound BEFORE writing a slot, so a cycle can never
         # write past the last per-depth buffer (the deepest write is slot ALIAS_MAX_DEPTH-1).

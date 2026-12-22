@@ -85,13 +85,15 @@ var _hl_buf = 0;              # alloc(HL_CAP), lazy
 # --- the input through a turn (0.60.0, gap 13, ADR-0027): state; the code is after tui_run_line ---
 var _tui_turn_live = 0;          # 1 while tui_run_line's dispatch runs
 var _tui_turn_stopped = 0;       # 1 once a key asked this line to stop
-var _tui_turn_cooked = 0;        # 1 while a question's bracket holds the terminal cooked
+var _tui_turn_cooked = 0;        # 1 while a question holds the keys (through 0.60.0 it held the terminal cooked; 0.61.0 reads the answer raw)
 var _tui_turn_in = 0;            # 1 inside the poll: it must never run inside itself
 var _tui_turn_h = 0;             # the input's height at the last paint, to tell a reflow from a redraw
 var _tui_queue_full = 0;         # 1 when the last Enter found the queue full: the rule says so until the next change
 var _tui_ctrlc_at = 0;           # when Ctrl-C at the prompt asked to be pressed again, or 0
 var TUI_CTRLC_MS = 2000;         # how long that question stands
 var _tui_runbuf = 0;             # alloc(STEER_CAP + 64): a queued line, copied out of the queue before it runs
+var _tui_cfm_top = 0;            # 0.61.0: a question's first row while it stands, else 0: the feed paints above it
+var _tui_cfm_ans = 0;            # ...and the row its answer is read on
 
 # Editor outcomes.
 var ACT_NONE = 0;
@@ -1169,7 +1171,7 @@ fn tui_status_emit() {
 # COMPILE-TIME list and structurally cannot offer a runtime-sized set, so the server-published prompt
 # commands (0.43.0, T2-7) are deliberately absent: they are discoverable through /prompts instead. Adding
 # a built-in command means adding it here AND bumping SLASH_N.
-var SLASH_N = 48;
+var SLASH_N = 49;
 # 0.51.2: every canonical command of classify_input (aliases — /?, /exit, /branch, /convos, /regenerate, /ping — are
 # not listed twice); the TUI suite proves the two stay in step by classifying every entry AND counting the command
 # ids the palette reaches against the enum.
@@ -1216,12 +1218,13 @@ fn _slash_name(i) {
     if (i == 39) { return "/search"; }
     if (i == 40) { return "/save"; }
     if (i == 41) { return "/git"; }
-    if (i == 42) { return "/copy"; }
-    if (i == 43) { return "/find"; }
-    if (i == 44) { return "/history"; }
-    if (i == 45) { return "/reprobe"; }
-    if (i == 46) { return "/reload"; }
-    if (i == 47) { return "/quit"; }
+    if (i == 42) { return "/diff"; }
+    if (i == 43) { return "/copy"; }
+    if (i == 44) { return "/find"; }
+    if (i == 45) { return "/history"; }
+    if (i == 46) { return "/reprobe"; }
+    if (i == 47) { return "/reload"; }
+    if (i == 48) { return "/quit"; }
     return "";
 }
 # _buf_has_space: 1 if buf[0..n) holds a space OR a newline — either terminates the
@@ -2347,6 +2350,7 @@ fn _feed_repaint_paint() {
     if (_paint_buf == 0) { _paint_buf = alloc(PAINT_CAP); }
     var top = tui_feed_top();
     var bot = tui_feed_bot(_tui_rows, _comp_total_rows(), _tui_show_status);
+    if ((_tui_cfm_top > 0) && (bot >= _tui_cfm_top)) { bot = _tui_cfm_top - 1; }   # 0.61.0: a question stands below; the feed keeps above it
     if (bot < top) { return 0; }
     var rows = bot - top + 1;
     # 0.9.3: when the tree pane is shown, the feed lives in the RIGHT column
@@ -2513,15 +2517,13 @@ var _tui_cfm_rows = 0;            # the live size the question was sized for (0 
 var _tui_cfm_cols = 0;
 var _tui_cfm_extra = 0;           # rows the asker draws below the question (tui_ask's options, hint and prompt)
 fn tui_confirm_begin() {
-    tui_mouse_disable();                                # 0.53.3 (S-8): a cooked read takes the bytes these modes send: a wheel notch or a bracketed paste
-    tui_bpaste_disable();                               # went into an ask_user answer as raw escapes (a confirm then denied, safely, on them)
     intr_suspend();                                     # 0.34.1: leave Esc-poll mode so the cooked y/n read_line works (agentic tool-phase arming)
     if ((_tui_turn_live == 1) && (_tui_turn_cooked == 0)) {
-        # 0.60.0 (gap 13): a line runs raw now, and the question reads a cooked line. What was typed before it goes to the input
-        # first, as anything typed in a turn does: read_line_prompt drops whatever is left in the terminal, so it cannot answer.
+        # 0.60.0 (gap 13): what was typed before the question goes to the input first, as anything typed in a turn does: read_line_prompt
+        # drops whatever is left in the terminal, so it cannot answer. 0.61.0: the terminal stays raw, and _tui_read_answer reads the answer
+        # (its mouse and paste modes stay on: it decodes them, where a cooked read took their bytes as an answer, 0.53.3 S-8).
         _tui_turn_poll();
         _tui_turn_cooked = 1;
-        term_cooked();
     }
     var lr = _tui_rows;
     var lc = _tui_cols;
@@ -2551,6 +2553,11 @@ fn tui_confirm_begin() {
     while (r <= bot) { frame_move(r, 1); frame_clear_eol(); r = r + 1; }
     frame_move(top, 1);
     if (need > 1) { tui_wrap_enable(); }
+    _tui_cfm_top = top;                                 # 0.61.0: the feed paints above the question while it stands, and scrolls there
+    # 0.61.0: where the answer is drawn. The gate's on the input's lower rule, under its question, so the question keeps the rows it had
+    # and the upper rule its count of queued lines (tui_draw_composer redraws the rule after); tui_ask's on its block's last row.
+    _tui_cfm_ans = bot;
+    if (_tui_cfm_extra == 0) { _tui_cfm_ans = tui_frame_bot_row(lr, _tui_show_status); }
     return 1;
 }
 # tui_confirm_still_fits (0.52.8, audit B1): after the answer — 1 when the screen is at least the size the question was
@@ -2564,6 +2571,9 @@ fn tui_confirm_still_fits() {
     return 1;
 }
 fn tui_confirm_end() {
+    _tui_cfm_top = 0;
+    _tui_cfm_ans = 0;
+    feed_scroll_set(0);                 # 0.61.0: the answer given, what follows it is what to see, wherever the change was scrolled to
     tui_wrap_disable();                 # 0.52.6: the question may have wrapped (tui_confirm_begin); the frame never does
     tui_repaint_body();                 # 0.18.6: still OUT_FD1 here -> repaint to the SCREEN, clearing the
     # confirm prompt + its cooked y/n echo and restoring the {(o> composer
@@ -2573,9 +2583,130 @@ fn tui_confirm_end() {
     _spin_active = _spin_suspended;     # resume the spinner if a turn is still in flight
     spin_paint();
     intr_resume();                      # 0.34.1: re-enter Esc-poll mode for the rest of the tool phase (if suspend armed it)
-    if (_tui_turn_cooked == 1) { _tui_turn_cooked = 0; term_raw(0); }   # 0.60.0: back to the line's raw keys
-    tui_bpaste_enable();
-    tui_mouse_enable();
+    _tui_turn_cooked = 0;               # 0.60.0: the line's keys are the input's again
+    return 0;
+}
+
+# --- the answer to a question, read raw (0.61.0, gap 14, ADR-0028) ------------------------------------------------
+# The gate's y/N and ask_user's answer were a cooked line: nothing else could be done while they waited, so a change printed above the
+# question could be read only as far as the screen held it. This reader keeps the keys raw. Typing edits the answer, drawn on a row of
+# its own (the console on AGNOS saves no cursor, so the row is one the bracket chose); Enter answers; Esc refuses; Ctrl-C refuses and
+# stops the line; PgUp, PgDn, Shift-Up/Down and the wheel scroll the feed above the question, which keeps its place.
+var TUI_ANSWER_WAIT_MS = 100;
+fn _tui_ans_cols(p, n) {
+    var c = 0;
+    var i = 0;
+    while (i < n) { if ((load8(p + i) & 192) != 128) { c = c + 1; } i = i + 1; }
+    return c;
+}
+fn _tui_answer_draw(buf, n) {
+    if (_tui_cfm_ans <= 0) { return 0; }
+    frame_begin();
+    frame_move(_tui_cfm_ans, 1);
+    frame_clear_eol();
+    emit_raw(ui_sgr(ROLE_ACCENT)); emit_raw("  > "); emit_raw(ui_reset());
+    var room = _tui_cols - 6;
+    if (room < 4) { room = 4; }
+    var from = 0;
+    while ((from < n) && (_tui_ans_cols(buf + from, n - from) > room)) {
+        from = from + 1;
+        while ((from < n) && ((load8(buf + from) & 192) == 128)) { from = from + 1; }
+    }
+    emit_raw_n(buf + from, n - from);
+    frame_end();
+    return 0;
+}
+# _tui_answer_scroll: the feed moved by `d` rows, painted above the question; the cursor goes back to the answer.
+fn _tui_answer_scroll(d, buf, n) {
+    var m = _tui_feed_maxscroll();
+    var sc = feed_scroll() + d;
+    if (sc < 0) { sc = 0; }
+    if (sc > m) { sc = m; }
+    feed_scroll_set(sc);
+    frame_begin();
+    _feed_repaint_paint();
+    frame_end();
+    _tui_answer_draw(buf, n);
+    return 0;
+}
+# _tui_answer_ready: 1 when a key can be read now. Only Linux and AGNOS can tell; on macOS and Windows the loop's read blocks, as tui_loop's
+# own fallback does there, so this says yes and the read waits for the key.
+fn _tui_answer_ready() {
+    if (_tui_key_ready() == 1) { return 1; }
+    if (term_key_src() != 0) { return 0; }
+    #ifndef CYRIUS_TARGET_LINUX
+    return 1;
+    #endif
+    return 0;
+}
+fn _tui_key_wait(ms) {
+    if (term_key_src() != 0) { term_key_idle(); return 0; }
+    #ifdef CYRIUS_TARGET_LINUX
+    fd_wait_ready(0, 0, ms);
+    #endif
+    return 0;
+}
+# _tui_answer_put: p[0..k) onto the answer, by the composer's rule (led_paste): a line break or a tab is a space (CR LF one), the other
+# C0 controls, DEL and C1 (in its UTF-8 form too) stay out; a character goes in whole or not at all, within cap. Returns the new length.
+fn _tui_answer_put(buf, n, cap, p, k) {
+    var i = 0;
+    while (i < k) {
+        var b = load8(p + i) & 255;
+        var w = 1;
+        if (b >= 240) { w = 4; } elif (b >= 224) { w = 3; } elif (b >= 192) { w = 2; }
+        if ((i + w) > k) { return n; }
+        if ((n + w) > (cap - 1)) { return n; }
+        if ((b == 10) || (b == 13) || (b == 9)) {
+            store8(buf + n, 32); n = n + 1;
+            if ((b == 13) && ((i + 1) < k) && ((load8(p + i + 1) & 255) == 10)) { i = i + 1; }
+        }
+        elif ((b >= 32) && (b != 127) && (_c1_at(p, i, k) == 0)) { memcpy(buf + n, p + i, w); n = n + w; }
+        i = i + w;
+    }
+    return n;
+}
+fn _tui_read_answer(buf, cap) {
+    if (_tui_cfm_ans <= 0) {
+        # not inside a question's bracket: the cooked line, as before
+        if (term_key_src() != 0) { return term_line_read(buf, cap); }
+        term_cooked();
+        var rn = read_line(buf, cap);
+        term_raw(0);
+        return rn;
+    }
+    _tui_pushback = 0 - 1;                               # a byte read ahead is not an answer either
+    var n = 0;
+    store8(buf, 0);
+    _tui_answer_draw(buf, n);
+    while (1 == 1) {
+        if (_tui_term_seen() == 1) { return 0; }
+        if (_tui_sigint_seen() == 1) { if (_tui_turn_live == 1) { _tui_stop(); } return 0; }
+        if (_tui_answer_ready() == 0) { _tui_key_wait(TUI_ANSWER_WAIT_MS); }
+        else {
+            var k = tui_read_key();
+            if (k == KEY_ENTER) { store8(buf + n, 0); return n; }
+            if (k == KEY_ESC) { return 0; }
+            if ((k == KEY_CTRLC) || (k == KEY_CTRLX)) { if (_tui_turn_live == 1) { _tui_stop(); } return 0; }
+            if (k == KEY_EOF) { _tui_running = 0; if (_tui_turn_live == 1) { _tui_stop(); } return 0; }
+            var band = tui_feed_bot(_tui_rows, _comp_total_rows(), _tui_show_status);
+            if ((_tui_cfm_top > 0) && (band >= _tui_cfm_top)) { band = _tui_cfm_top - 1; }
+            band = band - tui_feed_top();
+            if (band < 1) { band = 1; }
+            if (k == KEY_BACKSPACE) {
+                if (n > 0) { n = n - 1; while ((n > 0) && ((load8(buf + n) & 192) == 128)) { n = n - 1; } }
+            }
+            elif (k == KEY_KILL) { n = 0; }
+            elif (k == KEY_CHAR) { var cb[8]; store8(&cb, _tui_key_ch); n = _tui_answer_put(buf, n, cap, &cb, 1); }
+            elif (k == KEY_UTF8) { n = _tui_answer_put(buf, n, cap, &_tui_key_utf, _tui_key_utf_n); }
+            elif (k == KEY_PASTE) { n = _tui_answer_put(buf, n, cap, _paste_buf, _paste_len); }
+            elif (k == KEY_PGUP) { _tui_answer_scroll(band, buf, n); }
+            elif (k == KEY_PGDN) { _tui_answer_scroll(0 - band, buf, n); }
+            elif (k == KEY_SCROLL_UP) { _tui_answer_scroll(3, buf, n); }
+            elif (k == KEY_SCROLL_DOWN) { _tui_answer_scroll(0 - 3, buf, n); }
+            store8(buf + n, 0);
+            _tui_answer_draw(buf, n);
+        }
+    }
     return 0;
 }
 
@@ -2630,8 +2761,7 @@ fn tui_ask() {
         i = i + 1;
     }
     ui_emit(ROLE_FAINT, hint); oprintln("");
-    emit("  > ");
-    var buf[2048];
+    var buf[2048];                      # 0.61.0: the answer's "  > " row is _tui_read_answer's
     var n = read_line_prompt(&buf, 2048);
     var shrank = 0;
     if (tui_confirm_still_fits() == 0) { shrank = 1; }   # 0.52.8 (audit B1): a resize while asking voids the answer
@@ -3431,6 +3561,7 @@ fn tui_loop() {
     ask_hook_set(&tui_ask);
     net_poll_set(&_tui_net_poll);                 # 0.54.0: every network wait from here on keeps Esc and the indicator alive
     read_wait_hook_set(&_tui_read_wait);          # 0.54.1: and a cooked answer does not outwait SIGTERM
+    read_reader_hook_set(&_tui_read_answer);      # 0.61.0: and an answer is read raw, with the feed above it scrollable
     _events_ok = tui_events_init();      # the stdin + SIGWINCH epoll multiplex (instant resize; 0 on agnos)
     term_alt_enter();
     tui_kitty_enable();                           # 0.11.9: Shift+Enter via the kitty keyboard protocol
@@ -3619,5 +3750,6 @@ fn tui_loop() {
     term_keys_release();            # 0.55.2: a hook at session end, or nothing at all, reads fd 0 again
     tui_events_teardown();          # close the signalfds (restore the signal mask) + epoll fd
     net_poll_set(0);                # 0.54.0: no surface now: a session_end hook's call, if any, is a plain call
+    read_reader_hook_set(0);        # 0.61.0: and a prompt after the session reads a cooked line again
     return 0;
 }

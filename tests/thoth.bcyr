@@ -39,6 +39,7 @@ include "src/jobs.cyr"    # the background jobs' table (0.60.0, gap 13); memory 
 include "src/exec.cyr"
 include "src/intr.cyr"
 include "src/steer.cyr"   # what the operator types while a turn runs (0.60.0, gap 13, ADR-0027); pure; before agent, which takes the words between rounds
+include "src/preview.cyr" # the change a write would make, held while it is asked about (0.61.0, gap 14, ADR-0028); pure
 include "src/netwait.cyr"
 include "src/hoosh.cyr"
 include "src/context.cyr"   # what a request carries of the conversation, and what it leaves out (0.58.0, ADR-0025); after hoosh, whose escaper and catalog it uses
@@ -296,6 +297,29 @@ fn bench_steer() {
     return 0;
 }
 
+# 0.61.0: an edit works its change out before the question; this is what that costs, on the longest file the aligner takes whole
+# (750 lines, one change) and on a change it cannot align (two, far apart: the trim keeps the whole middle).
+fn bench_preview() {
+    var n = strlen(_bn_lines);
+    var one = alloc(n + 1);
+    memcpy(one, _bn_lines, n + 1);
+    store8(one + n / 2, 88);
+    var two = alloc(n + 1);
+    memcpy(two, _bn_lines, n + 1);
+    store8(two + 100, 88); store8(two + n - 100, 88);
+    var b = bench_new("diff_preview_750l_1chg");
+    bench_batch_start(b);
+    var i = 0;
+    while (i < 50) { diff_preview("f.txt", _bn_lines, n, one, n, 0); preview_end(); i = i + 1; }
+    _bn_report(b, 50);
+    b = bench_new("diff_preview_750l_wide");
+    bench_batch_start(b);
+    i = 0;
+    while (i < 50) { diff_preview("f.txt", _bn_lines, n, two, n, 0); preview_end(); i = i + 1; }
+    _bn_report(b, 50);
+    return 0;
+}
+
 fn main(): i64 {
     alloc_init();
     _bn_lines = _bn_fill_lines(60000);
@@ -310,6 +334,7 @@ fn main(): i64 {
     bench_term();
     bench_acp();
     bench_steer();
+    bench_preview();
     return 0;
 }
 

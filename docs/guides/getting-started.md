@@ -64,6 +64,7 @@ removed). Both drive the same dispatch loop. The prompt below is shown as `{(o> 
 {(o> /personas           list the available personas
 {(o> /role [name]        show or set the persona's role (the trait-derived third axis)
 {(o> /git [path]         the working repo — branch/status, or a per-file diff (consumes sit)
+{(o> /diff [path]        what changed against HEAD, as hunks: every changed file, or the one named
 {(o> /remember <fact>    save a durable fact to project memory (mneme when hosted, else .thoth/memory/) — t-ron-gated
 {(o> /notes <query>      browse the mneme knowledge base directly (needs the memory seam bound)
 {(o> /conversations      list conversations (also /convos) — active marked, with message counts
@@ -117,6 +118,12 @@ empty input takes the last line back. Esc or Ctrl-C stops the turn, in the TUI, 
 was queued back to the input. At the prompt, Ctrl-C clears a draft (Up brings it back) and asks to be pressed again before it
 leaves; Ctrl-X leaves at once.
 
+**Before a write** (0.61.0), the change stands with its question: the lines that go, the lines that come, and three around them.
+In the TUI, type the answer on the row under the question (Backspace and Ctrl-U edit it) and press Enter; Esc refuses, and Ctrl-C
+refuses and stops the turn. PgUp, PgDn and the wheel page back through a long change while the question waits. The window draws it
+in the question's card, PgUp and PgDn paging it. If the file changes while the question stands, nothing is written and the model is
+told to read it again. `/diff` shows everything changed against HEAD.
+
 With `[shell].enabled`, the model can ask a command for a longer `timeout`, up to `[shell].max_timeout_ms` (ten minutes), or start
 it in the `background` and read it later with `shell_job`: a dev server, a watcher, a long build. `/jobs` shows them, and they end
 with thoth.
@@ -168,7 +175,8 @@ posture, made real (see [ADR-0001](../adr/0001-os-agnostic-agnos-primary.md) and
 - `src/exec.cyr` — the local shell escape for `/run` (portable `process.cyr`) and the timed, captured `/bin/sh -c` behind `shell`, `[hooks]`, `[verify]` and the TUI's `/run`; its wait loop calls the surface's **wait poll** (0.52.0 — `tui_wait_poll` / the window's `_gwait_poll`), which keeps the front end alive and stops the command when the operator asks. Since 0.60.0 it also starts, reads, waits for and stops background jobs.
 - `src/jobs.cyr` — the background jobs' table (0.60.0): memory only, so the status bar can count them on a surface that has no `exec.cyr`.
 - `src/roundlog.cyr` — the session-local agentic tool-round trace `/audit` surfaces (0.7.0).
-- `src/diff.cyr` — the bounded LCS line-diff + colored renderer behind `/write` and `/git <path>` (shares its highlighter with `/read`).
+- `src/diff.cyr` — the bounded LCS line-diff + colored renderer behind `/write`, `/git <path>` and `/diff`, and the hunks a write shows before its question (shares its highlighter with `/read`).
+- `src/preview.cyr` — the change a write would make, held while it is asked about (0.61.0, [ADR-0028](../adr/0028-a-change-is-seen-before-it-is-approved.md)): memory only, so the window, which has no `diff.cyr`, draws it too.
 - `src/mdhl.cyr` — the markdown + fenced-code syntax highlighter for the reply feed and `/read`.
 - `src/ui.cyr` — the presentation surface: tier detection + the semantic color-role API (M7).
 - `src/surface.cyr` — the tier-agnostic status **view-model** (facts-not-bytes) the line/TUI/GUI renderers share.

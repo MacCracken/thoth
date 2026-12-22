@@ -23,8 +23,10 @@ rsync -a --delete --exclude /build --exclude /.thoth/config.cyml ./ ecb:thoth-ve
   fixtures `tests/fixtures/home/.thoth/config.cyml` and `tests/fixtures/map/build/`, and about a dozen rows then fail with no fault in the code.
 - **A tree with no `.git` runs a few assertions fewer.** Copy `.git` too, with `HOME` set to an empty directory, for a run comparable to the release's.
 - **An empty `HOME` hides the toolchain from `cyrius test`,** and a copy of tracked files has no `build/`, where the tests write. Set `CYRIUS_HOME=$HOME/.cyrius` first and `mkdir build` in the copy, or the failures are the harness's.
-- **Hold stdin both ways for a final suite run:** closed with `</dev/null`, and open through a FIFO. Never use `nohup … &`: it makes the shell
+- **Hold stdin both ways for a final suite run:** closed with `</dev/null`, and open through a FIFO. Then once more under a parent that reaps nothing but its own child, as a CI runner's init does late: a
+  dozen lines of Python that call `prctl(36, 1)` (PR_SET_CHILD_SUBREAPER), fork the suite and `waitpid` for it alone. A process-group check that a zombie passes fails there and nowhere else. Never use `nohup … &`: it makes the shell
   ignore SIGINT, and a test then fails on the harness.
+- **A failed build leaves the last binary where it was,** and running it reports the last tree's numbers. Check the build's exit, or build to a name that does not exist yet, before trusting a count.
 - **Under a sandboxing agent,** a compiled binary's local TCP needs the sandbox off.
 - **A project under your real home walks up into your real `~/.thoth`,** whatever `HOME` says, and takes it as a local layer. Keep a lab outside `~`: `/var/tmp` is on disk here.
 - **Wait for a stub to answer before driving thoth at it.** `curl -s http://127.0.0.1:PORT/v1/health` is enough. A cold Python on the Mac has
@@ -187,7 +189,8 @@ ssh cass '& .\thoth-verify.exe --version; Write-Output ("exit=" + $LASTEXITCODE)
 
 Reach a stub gateway on this machine through a reverse tunnel, with `-R 18194:127.0.0.1:18194`, and write the drive as a `.ps1` file that is copied over and run with
 `powershell -NoProfile -ExecutionPolicy Bypass -File`. Set `HOME` for the run, or the global layer is not found. Drive `--events` with the stub's `read:` and `run:`, with a policy that allows `thoth_shell`, since a
-confirm cannot be answered there. Never pass `read: CON`: it hangs the run. An unrouted syscall exits `-1073741795`. The roadmap's waiting table says what must land before anything ships on PE. Remove the
+confirm cannot be answered there. Never pass `read: CON`: it hangs the run. A one-shot there cannot read its task from a pipe, so it goes on argv: write each command line into a `.cmd` file, which passes it to the program as written, with `\"` inside the
+quoted task. `edit` stops at reading the file's size in this build (`xstat` is not routed), so a write can be driven only as far as `create_file`'s refusals. An unrouted syscall exits `-1073741795`. The roadmap's waiting table says what must land before anything ships on PE. Remove the
 executable from `cass` when done.
 
 ## V-7 — Six files no auditor read
@@ -269,6 +272,24 @@ The window by hand, with `scripts/gui-live.sh`: `slow: x`, then type and Enter w
 `round: [["shell", {"command": "sleep 3"}]]` and a line queued while it runs: the line is drawn under the tool's card and answered in the same turn. On AGNOS, `--tui` types into a silent stream through the console's own keys.
 
 `proc` and `gone` in a step script match any process of that name, and another program's `sleep` passes or blocks them. Wait on a distinct argument (`sleep 4321`), or on what the screen says.
+
+## V-14 — A change seen before it is approved
+
+Whether an edit's change stands with its question on every surface, whether the answer can be typed and the change paged while it waits, and whether a file changed meanwhile is left alone. No key and no cost: the real TUI and line REPL in a pty, against
+`scripts/live/stubhoosh.py`.
+
+```bash
+python3 -I scripts/live/preview-drive.py
+```
+
+On the Mac, `--line` runs the REPL's half, the preview printed before its question and `/diff`:
+
+```bash
+ssh ecb 'cd thoth-verify && python3 -I scripts/live/preview-drive.py --line build/thoth'
+```
+
+The `changed` scenario uses ptydrive's `write` step, which puts a file in place between two keys. The window by hand, with `scripts/gui-live.sh` and `[edit] enabled = true` in the launched
+home: an `edit` round draws its hunk in the question's card; a `create_file` of 120 lines pages with `key pgdn`, and the footer says so. On AGNOS, `--tui` types an answer on its own row and erases it.
 
 ## The ring-3 smoke
 

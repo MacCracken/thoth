@@ -465,9 +465,9 @@ try:
     step("the gate asks again", until("authorize", 25))
     time.sleep(1)
     g.typ("yes")
-    typed = until("session] yes", 5)
+    typed = until("  > yes", 5)                 # 0.61.0: the answer has a row of its own under the question, read with the keys raw
     g.key("backspace"); g.key("backspace")
-    step("the answer echoes and Backspace erases it", typed and until("session] yes", 5, absent=True) and until("session] y", 2), scr().dump()[-300:])
+    step("the answer echoes and Backspace erases it", typed and until("  > yes", 5, absent=True) and until("  > y", 2), scr().dump()[-300:])
     g.key("ret")
     time.sleep(4)
     step("a yes runs the tool, and the provider gets its result", open(WORK + "/provider.log").read().count("TOOLRESULT") > n0, scr().dump()[-400:])

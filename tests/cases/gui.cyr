@@ -3781,3 +3781,76 @@ fn test_gesc() {
     _ag_err_reset(); gturn_notices_clear(); session_reset();
     return 0;
 }
+
+# test_gask_preview (0.61.0, gap 14, ADR-0028): an authorization for a write carries its change in the card, paged with PgUp / PgDn, and a
+# card with no room for any of it is cut, so no yes is taken on it.
+fn _tgp_question() {
+    gask_close();
+    gask_open("Authorize edit src/x.c? (t-ron absent - thoth is asking because nothing else can)");
+    gask_set_label(GASK_LABEL_AUTHZ);
+    gask_add_option("no"); gask_add_option("yes, once"); gask_add_option("yes, for this session");
+    return 0;
+}
+fn test_gask_preview() {
+    test_group("the card shows the change it asks about (gask.cyr, 0.61.0)");
+    preview_begin("src/x.c", 0);
+    preview_add(PV_CTX, 1, "line one\n", 9);
+    preview_add(PV_DEL, 2, "hello\n", 6);
+    preview_add(PV_ADD, 2, "hello world\n", 12);
+    preview_add(PV_CTX, 3, "abc\ndef\n", 8);                         # a line holding a break is drawn to it, no further
+    preview_counts(1, 1);
+    _tgp_question();
+    var c = gd_list_new();
+    gask_build(c, 960, 900);
+    assert_eq(gask_pv_rows(), 4, "every line of a short change has a row");
+    assert_eq(_tg_q_drawn(c, "hello world"), 1, "the new line is drawn");
+    assert_eq(_tg_q_drawn(c, "+1 -1"), 1, "...under its counts");
+    assert_eq(_tg_q_drawn(c, "src/x.c"), 1, "...and its path");
+    assert_eq(_tg_q_drawn(c, "def"), 0, "a line is drawn to its break and no further");
+    assert_eq(gask_cut(), 0, "a card that shows it all is not cut");
+    _gask_sel = 1;
+    assert_eq(_gask_key(28, 0), 1, "...so yes is taken");
+    # a question that is not an authorization carries none
+    gask_close();
+    gask_open("Which database?");
+    gask_add_option("one");
+    var cq = gd_list_new();
+    gask_build(cq, 960, 900);
+    assert_eq(gask_pv_rows(), 0, "the agent's own question carries no change");
+    # a long change pages
+    preview_begin("big.txt", 1);
+    var i = 0;
+    while (i < (PREVIEW_MAX + 5)) { preview_add(PV_ADD, i + 1, "row\n", 4); i = i + 1; }
+    preview_counts(PREVIEW_MAX + 5, 0);
+    _tgp_question();
+    var c2 = gd_list_new();
+    gask_build(c2, 960, 900);
+    var rows = gask_pv_rows();
+    assert((rows > 5) && (rows < PREVIEW_MAX), "a long change has the rows the window holds");
+    assert_eq(_tg_q_drawn(c2, "PgUp/PgDn the change"), 1, "...and the card says how to see the rest");
+    assert_eq(_gask_key(109, 0), 0, "PgDn is not an answer");
+    var c3 = gd_list_new();
+    gask_build(c3, 960, 900);
+    assert_eq(gask_pv_top(), rows - 1, "...it moves a card's rows, keeping one");
+    i = 0;
+    while (i < 100) { _gask_key(109, 0); i = i + 1; }
+    var c4 = gd_list_new();
+    gask_build(c4, 960, 900);
+    assert_eq(gask_pv_top(), PREVIEW_MAX + 1 - rows, "...and stops at the end");
+    assert_eq(_tg_q_drawn(c4, "5 more lines not shown"), 1, "where the lines not held are counted");
+    _gask_key(104, 0);
+    var c5 = gd_list_new();
+    gask_build(c5, 960, 900);
+    assert_eq(gask_pv_top(), PREVIEW_MAX + 1 - rows - (rows - 1), "PgUp moves back");
+    # no row for the change: cut, and yes refused
+    var h = GASK_PAD * 4 + GASK_ROW_H * (3 + 2 + 1) + GASK_ROW_H + 40 + 5;
+    var c6 = gd_list_new();
+    gask_build(c6, 960, h);
+    assert_eq(gask_pv_rows(), 0, "a window with no row for the change shows none of it");
+    assert_eq(gask_cut(), 1, "...and the card reads as cut");
+    _gask_sel = 1;
+    assert_eq(_gask_key(28, 0), 2, "...so Enter on yes is refused");
+    gask_close();
+    preview_end();
+    return 0;
+}
