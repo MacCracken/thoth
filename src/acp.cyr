@@ -11,6 +11,7 @@
 #   Esc              session/cancel raises the same stop flag, read from the wait polls the window already uses
 #   a conversation   a session: its id is the conversation's, its directory is kept on it, and session/load replays it (0.62.0, ADR-0029)
 #   a slash command  the ones that make sense in an editor, advertised, run under a capture, their output one fenced message (0.62.2)
+#   ask_user         the model's question, as elicitation/create when the editor offers forms (0.62.3, ADR-0020's update)
 #
 # ⚠ STDOUT IS THE PROTOCOL, AND NOTHING ELSE MAY REACH IT. The spec makes that a MUST, and thoth has writers that ignore out_mode (emit_raw,
 # darshana, the stdlib's print). So the real stdout moves to a private fd, and fd 1 becomes stderr: a stray writer lands in the editor's log
@@ -78,6 +79,10 @@ var _acp_req_seq = 0;             # our own requests to the client
 var _acp_want_id = 0;             # the request a reply is awaited for
 var _acp_got = 0;                 # 1 when it arrived
 var _acp_answer = 0;              # 0 deny, 1 once, 2 for the session
+var _acp_want_kind = 0;           # 0.62.3: what the awaited reply answers: ACP_WANT_PERMISSION, or ACP_WANT_ELICIT
+var ACP_WANT_PERMISSION = 0;
+var ACP_WANT_ELICIT = 1;
+var _acp_elicit = 0;              # 0.62.3: 1 when the client said, at initialize, that it renders forms (clientCapabilities.elicitation.form)
 
 # 0.62.0 (ADR-0029): a session IS a conversation in the store, named by the conversation's id, with the directory it works in kept on it. There is no
 # table: a request finds its conversation by id each time, so a session another process made, or one this process made a hundred sessions ago, is found
@@ -549,6 +554,19 @@ fn _acp_initialize(params) {
         return 0;
     }
     _acp_ready = 1;
+    # 0.62.3: a client that renders forms gets the model's ask_user questions. One that does not keeps the honest refusal ask.cyr gives on a
+    # surface where nobody can be asked. The hook is this surface's alone: another surface's is never cleared here.
+    _acp_elicit = 0;
+    var cc = bayan_json_v_obj_get_by_cstr(params, "clientCapabilities");
+    if ((cc != 0) && (bayan_json_v_tag(cc) == JTAG_OBJ)) {
+        var el = bayan_json_v_obj_get_by_cstr(cc, "elicitation");
+        if ((el != 0) && (bayan_json_v_tag(el) == JTAG_OBJ)) {
+            var fm = bayan_json_v_obj_get_by_cstr(el, "form");
+            if ((fm != 0) && (bayan_json_v_tag(fm) == JTAG_OBJ)) { _acp_elicit = 1; }
+        }
+    }
+    if (_acp_elicit == 1) { ask_hook_set(&_acp_ask); }
+    elif (_ask_hook == &_acp_ask) { ask_hook_set(0); }
     _acp_result_open();
     _acp_puts("{\"protocolVersion\":");
     _acp_int(ACP_PROTOCOL);                                   # the one version here: the same as asked, or the latest it has
@@ -1350,6 +1368,7 @@ fn _acp_take_response(v, idv) {
     if (bayan_json_v_int(idv) != _acp_want_id) { return 0; }
     _acp_got = 1;
     _acp_answer = 0;
+    if (_acp_want_kind == ACP_WANT_ELICIT) { return _acp_take_elicit(v); }
     var res = bayan_json_v_obj_get_by_cstr(v, "result");
     if (res == 0) { return 0; }
     var oc = bayan_json_v_obj_get_by_cstr(res, "outcome");
@@ -1486,6 +1505,99 @@ fn _acp_is_write_verb(v) {
     return 0;
 }
 
+# --- the model's question, as a form (0.62.3) ----------------------------------------------------------------------------------------------
+#
+# ask_user's question goes to the editor as elicitation/create, a form tied to the call that asked: a free-text answer, and when the model
+# suggested answers, a choice among them. Only `accept` answers. The typed answer counts first; a choice counts only if it is one thoth offered.
+# Decline, cancel, an error, a malformed reply, a cancel of the turn and the client going away all leave the question unanswered, which
+# ask_user reports to the model as declined. The question and the options are ask.cyr's cleaned copies, and they go through the escaper.
+fn _acp_take_elicit(v) {
+    ask_cancel();                                             # unless an accept below says otherwise
+    var res = bayan_json_v_obj_get_by_cstr(v, "result");
+    if ((res == 0) || (bayan_json_v_tag(res) != JTAG_OBJ)) { return 0; }
+    var act = _acp_str_field(res, "action");
+    if ((act == 0) || (str_eq_cstr(bayan_json_v_str(act), "accept") == 0)) { return 0; }
+    var ct = bayan_json_v_obj_get_by_cstr(res, "content");
+    if ((ct == 0) || (bayan_json_v_tag(ct) != JTAG_OBJ)) { ask_set_answer(""); return 0; }
+    var af = _acp_str_field(ct, "answer");
+    if (af != 0) {
+        var a = bayan_json_v_str(af);
+        var n = str_len(a);
+        var blank = 1;
+        var i = 0;
+        while (i < n) {
+            var c = load8(str_data(a) + i) & 255;
+            if (c == 0) { return 0; }                             # a NUL would end the answer early, silently: none is taken
+            if (c > 32) { blank = 0; }
+            i = i + 1;
+        }
+        if (blank == 0) {
+            var t = alloc_via(_acp_alloc_turn, n + 1);
+            if (t == 0) { return 0; }
+            memcpy(t, str_data(a), n);
+            store8(t + n, 0);
+            ask_set_answer(t);
+            return 0;
+        }
+    }
+    var cf = _acp_str_field(ct, "choice");
+    if (cf != 0) {
+        var ch = bayan_json_v_str(cf);
+        var k = 0;
+        while (k < ask_option_count()) {
+            var o = ask_option_at(k);
+            if ((strlen(o) == str_len(ch)) && (memeq(o, str_data(ch), str_len(ch)) == 1)) { ask_pick_option(k); return 0; }
+            k = k + 1;
+        }
+        return 0;                                                 # a choice nobody offered is no answer
+    }
+    ask_set_answer("");                                           # accepted, and left empty
+    return 0;
+}
+fn _acp_ask() {
+    ask_cancel();
+    if ((_acp_elicit == 0) || (_acp_busy == 0) || (_acp_eof == 1) || (_acp_sid == 0)) { return 0; }
+    if (ask_is_authz() == 1) { return 0; }                        # thoth's own questions are permission requests, never forms
+    _acp_req_seq = _acp_req_seq + 1;
+    _acp_want_id = _acp_req_seq;
+    _acp_want_kind = ACP_WANT_ELICIT;
+    _acp_got = 0;
+    _acp_begin();
+    _acp_puts(",\"id\":");
+    _acp_int(_acp_want_id);
+    _acp_puts(",\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"");
+    _acp_esc_c(_acp_cur_sid());
+    _acp_puts("\"");
+    if (_acp_tc_last != 0) { _acp_puts(",\"toolCallId\":\""); _acp_put_tc(_acp_tc_last); _acp_puts("\""); }
+    _acp_puts(",\"mode\":\"form\",\"message\":\"");
+    _acp_esc_c(ask_question());
+    _acp_puts("\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{");
+    var n = ask_option_count();
+    if (n > 0) {
+        _acp_puts("\"choice\":{\"type\":\"string\",\"title\":\"Pick one\",\"oneOf\":[");
+        var i = 0;
+        while (i < n) {
+            if (i > 0) { _acp_puts(","); }
+            _acp_puts("{\"const\":\"");
+            _acp_esc_c(ask_option_at(i));
+            _acp_puts("\",\"title\":\"");
+            _acp_esc_c(ask_option_at(i));
+            _acp_puts("\"}");
+            i = i + 1;
+        }
+        _acp_puts("]},\"answer\":{\"type\":\"string\",\"title\":\"Or answer in your own words\"}}}}}");
+    } else {
+        _acp_puts("\"answer\":{\"type\":\"string\",\"title\":\"Your answer\"}},\"required\":[\"answer\"]}}}");
+    }
+    _acp_send();
+    while ((_acp_got == 0) && (_acp_eof == 0) && (intr_pending() == 0)) { _acp_pump(100); }
+    _acp_want_id = 0;
+    _acp_want_kind = ACP_WANT_PERMISSION;
+    if (_acp_got == 0) { ask_cancel(); return 0; }
+    if (intr_pending() == 1) { ask_cancel(); }                    # a cancel read in the same batch as an answer: the cancel wins
+    return 0;
+}
+
 # The wait polls: while a turn waits on the network or a command, drain stdin so a cancel is seen.
 fn _acp_poll() {
     if (_acp_busy == 0) { return 0; }                         # a wait outside a turn (a reload's probe) must not start another message
@@ -1588,6 +1700,9 @@ fn acp_test_reset(tap) {
     _acp_tc_n = 0;
     _acp_tc_last = 0;
     _acp_want_id = 0;
+    _acp_want_kind = ACP_WANT_PERMISSION;
+    _acp_elicit = 0;
+    if (_ask_hook == &_acp_ask) { ask_hook_set(0); }
     _acp_got = 0;
     _acp_rlen = 0;
     _acp_rpos = 0;
