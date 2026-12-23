@@ -416,11 +416,14 @@ fn test_context_fit() {
     _agent_work_len = _cx_round(_agent_work, 0, 1, 1, 60000);
     _agent_ctx_fit(0, 0, 100);
     assert_eq(_cx_tail(_agent_work, "[You have seen this result"), 0, "premise: 60,000 bytes are fine for a model nobody knows");
-    _ctx_sent = 62000; _ag_err_reset();
-    assert_eq(_agent_ctx_refused(), 0, "no refusal, nothing learned");
+    _ag_err_reset();
+    assert_eq(ctx_ask_again(62000, 0, 0, 1), 0, "no refusal, nothing learned");
     var eb = "{\"error\":{\"message\":\"prompt is too long: 20949 tokens > 16000 maximum\"}}";
     _ag_err_body(400, eb, strlen(eb));
-    assert_eq(_agent_ctx_refused(), 1, "a refusal for length is worth another try");
+    assert_eq(ctx_ask_again(CTX_BODY_MIN, 0, 0, 1), 0, "a refusal for length of a request no smaller one can follow stands");
+    assert_eq(ctx_ask_again(62000, 0, 2, 1), 0, "...and so does a third");
+    assert_eq(_ctx_learned, 0, "...with nothing learned from either");
+    assert_eq(ctx_ask_again(62000, 0, 1, 1), 2, "a refusal for length is worth another try");
     _agent_ctx_fit(0, 0, 100);
     assert_eq(_cx_tail(_agent_work, "[You have seen this result: 60000 bytes"), 1, "...without the result that made it too long");
     assert(_agent_share() < 25000, "...and the next one is smaller");

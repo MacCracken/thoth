@@ -112,6 +112,88 @@ fn child_env_copy(dst) {
     return n;
 }
 
+# --- a /run while thoth can be told to end (0.63.2) ---
+#
+# run_shell waited in one blocking call. A surface that holds SIGTERM and SIGHUP (src/term.cyr) has to look for them, and to end what the shell
+# started as well as the shell: PR_SET_PDEATHSIG takes the shell with thoth, but a fork clears it, and macOS has none.
+#ifdef CYRIUS_TARGET_MACOS
+# _run_tree: every process descended from `root`, into the floor's snapshot. Returns how many. There is no /proc to walk, and the floor's
+# answer, the child's process group, is thoth's own here: a /run keeps the terminal. KERN_PROC_ALL has one kinfo_proc for each process.
+var RUN_KINFO = 648;              # its size, and where it holds the pid and the parent's
+var RUN_KINFO_PID = 40;
+var RUN_KINFO_PPID = 560;
+fn _run_tree(root) {
+    if (_proc_tree_ready() == 0) { return 0; }
+    var mib[16];                                      # N BYTES: CTL_KERN, KERN_PROC, KERN_PROC_ALL and a 0, 32 bits each
+    store32(&mib, 1);
+    store32(&mib + 4, 14);
+    store32(&mib + 8, 0);
+    store32(&mib + 12, 0);
+    var len[8];
+    store64(&len, 0);
+    if (_sysctl_raw(&mib, 3, 0, &len, 0, 0) < 0) { return 0; }
+    var cap = load64(&len) + 64 * RUN_KINFO;          # and those that start between the two calls
+    var b = alloc(cap);                               # once at most: thoth is ending
+    if (b == 0) { return 0; }
+    store64(&len, cap);
+    if (_sysctl_raw(&mib, 3, b, &len, 0, 0) < 0) { return 0; }
+    var end = b + load64(&len);
+    var n = 0;
+    var k = 0;
+    var par = root;
+    while (par != 0) {
+        var e = b;
+        while ((e + RUN_KINFO) <= end) {
+            if ((load32(e + RUN_KINFO_PPID) == par) && (n < _PROC_TREE_CAP)) { store64(_proc_tree + n * 8, load32(e + RUN_KINFO_PID)); n = n + 1; }
+            e = e + RUN_KINFO;
+        }
+        par = 0;
+        if (k < n) { par = load64(_proc_tree + k * 8); k = k + 1; }
+    }
+    return n;
+}
+#endif
+
+#ifndef CYRIUS_TARGET_WIN
+#ifndef CYRIUS_TARGET_AGNOS
+# _run_end: the shell and all it started: SIGTERM, the floor's five seconds, SIGKILL. The floor's own kill in its steps, and not its
+# proc_kill_tree, so that a second SIGTERM is seen between them.
+fn _run_end(pid, stbuf) {
+    var ks[_PROC_KILL_STATE];                         # N BYTES
+    #ifdef CYRIUS_TARGET_MACOS
+    var n = _run_tree(pid);                           # before the shell goes: what it leaves is then nobody's descendant
+    #endif
+    _proc_kill_begin(&ks, pid, 0);
+    #ifdef CYRIUS_TARGET_MACOS
+    store64(&ks + 24, n);
+    #endif
+    var t0 = clock_now_ms();
+    while ((_proc_kill_step(&ks, stbuf) == 0) && ((clock_now_ms() - t0) < _PROC_GRACE_MS)) {
+        term_end_seen();
+        sleep_ms(10);
+    }
+    _proc_kill_finish(&ks, stbuf);
+    return 0;
+}
+# _run_wait: the floor's _proc_wait_deadline for a /run, while the signals are held: 1 when the shell ended, -1 when it cannot be waited for,
+# and 2 when thoth was told to end, and ended it.
+fn _run_wait(pid, stbuf) {
+    var t0 = clock_now_ms();
+    while (term_end_seen() == 0) {
+        var w = sys_waitpid(pid, stbuf, 1);           # 1 = WNOHANG
+        if (w == pid) { return 1; }
+        if ((w < 0) && (w != (0 - 4))) { return 0 - 1; }
+        var ran = clock_now_ms() - t0;
+        if (ran < 50) { sleep_ms(1); }
+        elif (ran < 1000) { sleep_ms(10); }
+        else { sleep_ms(50); }
+    }
+    _run_end(pid, stbuf);
+    return 2;
+}
+#endif
+#endif
+
 # run_shell executes `/bin/sh -c <cmdline>` via the PORTABLE process.cyr surface
 # (process.cyr #ifdefs to the agnos sys_spawn and Windows CreateProcessW
 # variants; POSIX fork/exec here). The child INHERITS thoth's stdout/stderr, so
@@ -124,6 +206,7 @@ fn child_env_copy(dst) {
 # died with the session, and the REPL went with it. On POSIX the wait now ignores SIGINT and SIGQUIT, as a shell does for its
 # foreground job, and the child takes the default back before exec (an ignored signal survives execve). Set before the
 # fork, or a Ctrl-C in the gap ends thoth.
+# 0.63.2: while a surface holds SIGTERM and SIGHUP, one that comes ends the command with all it started: -4 (_run_wait).
 fn run_shell(cmdline) {
     #ifndef CYRIUS_TARGET_WIN
     #ifndef CYRIUS_TARGET_AGNOS
@@ -136,6 +219,7 @@ fn run_shell(cmdline) {
     store64(&env0, 0);
     var ep = child_env(1);                             # before the fork: it allocates
     if (ep == 0) { ep = &env0; }
+    var front = term_lend(0);
     signal_ignore(SIGINT);
     signal_ignore(SIGQUIT);
     var ppid = sys_getpid();
@@ -144,14 +228,18 @@ fn run_shell(cmdline) {
         _proc_child_guard(ppid);
         signal_default(SIGINT);
         signal_default(SIGQUIT);
+        term_end_child();
         sys_execve("/bin/sh", &argv, ep);
         sys_exit(127);
     }
     var rc = 0 - 1;
     if (pid > 0) {
         var stbuf[4];
-        var reaped = _proc_wait_deadline(pid, &stbuf, proc_timeout_ms());
+        var reaped = 0;
+        if (term_end_held() == 1) { reaped = _run_wait(pid, &stbuf); }
+        else { reaped = _proc_wait_deadline(pid, &stbuf, proc_timeout_ms()); }
         if (reaped == 0) { rc = 0 - 2; }
+        elif (reaped == 2) { rc = 0 - 4; }
         elif (reaped > 0) {
             var st = load32(&stbuf);
             if (WIFEXITED(st) == 1) { rc = WEXITSTATUS(st); }
@@ -160,6 +248,7 @@ fn run_shell(cmdline) {
     term_sigint_drain();                               # 0.60.0: the Ctrl-C that ended the command was the command's, not a stop for what comes next
     term_sigint_parent();
     signal_default(SIGQUIT);
+    term_take_back(0, front);
     exec_child_done();   # 0.44.2: the child owned the terminal: let the front end re-assert its keyboard and mouse modes
     return rc;
     #endif
@@ -185,9 +274,12 @@ fn run_shell(cmdline) {
 # neither surface could Esc stop the command. 0.52.0 makes it a surface-owned POLL: main.cyr binds the
 # TUI's (tui_wait_poll: the spinner, and the tool phase's Esc drain), gui_run the window's (_gwait_poll:
 # the Wayland pump, the repaint, Esc and close). The poll RETURNS the surface's stop generation (intr_seq —
-# a number that moves when the operator asks to stop). The loop reads it as the child starts and, when it
+# a number that moves when the operator asks to stop). The loop reads it before the child starts and, when it
 # moves, kills the child's group exactly as the deadline does and reports -4 with the partial output.
 # An EDGE, not the turn's level flag: a stop asked for before this command began does not cancel it.
+# 0.63.2: but a key waits in the terminal until a poll reads it, and the one that gives the generation may be the first to look. A stop
+# found by that look was asked for since the line was sent, so the command is not started (-4 too, exec_capture_unbegun() is 1). It was
+# taken for the baseline: the Esc behind the Enter of an approval was read, and the command ran on. A request's wait does the same (netwait.cyr).
 # Unbound — every test binary that binds none — it is a null check; on a surface with no stop to offer
 # the generation never moves, so the line REPL and one-shot are byte-identical.
 var _exec_wait_poll = 0;
@@ -249,7 +341,9 @@ fn exec_sigpipe_ignored(v) { _exec_pipe_ignored = v; return 0; }
 # file is read whole, after the fact), and its total is what it returned.
 var _exec_cap_total = 0;
 var _exec_cap_tail = 0;
+var _exec_cap_unbegun = 0;            # 1 when the last capture was stopped before its command began (0.63.2)
 fn exec_capture_total() { return _exec_cap_total; }
+fn exec_capture_unbegun() { return _exec_cap_unbegun; }
 fn exec_shell_capture_tail(cmdline, buf, buflen, timeout_ms, status_out) {
     _exec_cap_tail = 1;
     var n = exec_shell_capture(cmdline, buf, buflen, timeout_ms, status_out);
@@ -466,7 +560,7 @@ fn job_wait(j, ms) { return 0; }
 #   AGNOS / Windows         no capture child of this shape (above): AGNOS has none, Windows its own residuals
 # The line REPL's /run (run_shell -> the floor's exec_vec) is NOT supervised: it shares thoth's terminal and process
 # group (job control, a password prompt), so it cannot leave the session as this child does; it keeps the floor's
-# parent-death signal, on the shell only.
+# parent-death signal, on the shell only. 0.63.2: a thoth that is told to end ends the rest of it too (_run_end).
 #
 # EXEC_SV_FD_SCAN: the supervisor closes descriptors 3..EXEC_SV_FD_SCAN-1 (the floor has no close_range/closefrom).
 # 1024 is the default soft RLIMIT_NOFILE on Linux; macOS's is 256. Thoth holds a few dozen.
@@ -485,6 +579,7 @@ var _exec_sv_ppid_witness = 1;
 # macOS: thoth blocks nothing on that lane — the signalfd is the Linux TUI's — so the mask half clears only what a
 # launcher set; signal_default reaches BSD sigaction. SIGXFSZ is 25 on Linux and Darwin alike.
 fn _exec_child_signals_reset() {
+    term_end_child();                                 # 0.63.2: first, while the mask still holds what it drops
     var none[16];                                     # N BYTES: a kernel sigset is 8 (rt_sigprocmask's sigsetsize)
     store64(&none, 0);
     store64(&none + 8, 0);
@@ -775,7 +870,7 @@ fn _exec_bg_note(pgid) {
 # (a pipe, 0.53.3), enforcing a wall-clock timeout. status_out points to TWO i64 slots:
 #   [0] = exit code: 0..127 normal, 128+sig on a signal, -1 on spawn/open failure, -2 on timeout-kill,
 #         -4 when the operator STOPPED it (0.52.0: the surface's wait poll moved its generation — Esc, or the
-#         window closing; the group is killed as the deadline kills it, the partial output kept)
+#         window closing; the group is killed as the deadline kills it, the partial output kept), or before it began
 #   [1] = 1 if the command was SIGKILLed by the deadline, else 0 (a stop is not a deadline: 0 with -4)
 # Returns the number of bytes kept (<= buflen; may be partial on timeout), exec_capture_total the number written. The child
 # runs with child_env's named list (0.56.2; it was an empty environment through 0.56.0);
@@ -806,8 +901,23 @@ fn _exec_cap_fail(status_out, a, b, c, d) {
 fn exec_shell_capture_env(cmdline, buf, buflen, timeout_ms, status_out, envp) {
     if (envp == 0) { envp = child_env(0); }            # before the fork: it allocates
     _exec_cap_total = 0;
+    _exec_cap_unbegun = 0;
     if (_exec_drain_buf == 0) { _exec_drain_buf = alloc(EXEC_DRAIN_CHUNK); }
     if ((_exec_drain_buf == 0) || (_exec_cap_refuse == 1)) { return _exec_cap_fail(status_out, 0 - 1, 0 - 1, 0 - 1, 0 - 1); }
+
+    # 0.52.0 (F7): the surface's stop generation before the child, so that a stop asked for in the first tick is a move, not the
+    # baseline. A stop this look itself finds is one for this command (0.63.2, the seam's comment).
+    var gen0 = 0;
+    if (_exec_wait_poll != 0) {
+        var raised = intr_seq();
+        gen0 = fncall0(_exec_wait_poll);
+        if (intr_seq() != raised) {
+            _exec_cap_unbegun = 1;
+            store64(status_out, 0 - 4);
+            store64(status_out + 8, 0);
+            return 0;
+        }
+    }
 
     # The capture pipe. Both ends close-on-exec, as the death pipe's are (fcntl F_SETFD FD_CLOEXEC, 2 and 1 on Linux and
     # Darwin; Darwin's pipe takes no flags word): the supervisor's dup2 onto 1 and 2 is what the command gets, and clears it.
@@ -851,11 +961,9 @@ fn exec_shell_capture_env(cmdline, buf, buflen, timeout_ms, status_out, envp) {
     var elapsed = 0;
     var reaped = 0;
     var code = 0;
-    # 0.52.0 (F7): the surface's stop generation as the child starts — read BEFORE the first sleep, so a stop asked
-    # for during the first tick is a move, not the baseline. `stop` is 1 once it has moved, 2 once one more look
-    # found the child still running: a child that exited on its own in the tick the stop arrived in keeps its REAL
-    # exit code (a pre_tool hook that had already answered keeps its verdict) instead of being reported stopped.
-    var gen0 = 0;
+    # 0.52.0 (F7): `stop` is 1 once the surface's stop generation has moved, 2 once one more look found the child still
+    # running: a child that exited on its own in the tick the stop arrived in keeps its REAL exit code (a pre_tool hook
+    # that had already answered keeps its verdict) instead of being reported stopped.
     var stop = 0;
     # 0.52.0: the deadline is WALL-clock, measured from here. It used to count the 100 ms sleeps, which was near enough
     # while the tick was a spinner glyph; the window's pump now repaints inside the tick (a full CPU raster on a large
@@ -863,7 +971,6 @@ fn exec_shell_capture_env(cmdline, buf, buflen, timeout_ms, status_out, envp) {
     var t_start = clock_now_ms();
     var t_poll = t_start;
     var eof = 0;
-    if (_exec_wait_poll != 0) { gen0 = fncall0(_exec_wait_poll); }
     while ((elapsed < timeout_ms) && (reaped == 0) && (stop < 2)) {
         var w = sys_waitpid(pid, &stbuf, 1);          # 1 = WNOHANG
         if (w == pid) {
@@ -1100,7 +1207,11 @@ fn job_wait(j, ms) {
     var t0 = clock_now_ms();
     var tp = t0;
     var gen0 = 0;
-    if (_exec_wait_poll != 0) { gen0 = fncall0(_exec_wait_poll); }
+    if (_exec_wait_poll != 0) {
+        var raised = intr_seq();
+        gen0 = fncall0(_exec_wait_poll);
+        if (intr_seq() != raised) { return 2; }       # 0.63.2: as before a capture
+    }
     while (job_poll(j) == 0) {
         var now = clock_now_ms();
         if ((now - t0) >= ms) { return 1; }

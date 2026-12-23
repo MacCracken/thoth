@@ -8,6 +8,9 @@
 > - **A new size is taken at most every 200 ms,** and the last one always. setu's client removes the buffer a size replaces while the desktop may not have read it yet, and on Linux aethersafha then disconnects the client, so an ordinary drag of the window's edge ended thoth. The repair belongs to setu and is filed there.
 > - **aethersafha 0.18.3 puts "(gone)" behind a finished client's title.** thoth's own line stays, because it names the key that closes the window. Where the desktop draws with a GPU it does not show a finished client's last frame, and the title is the only sign.
 
+> **Update (2026-12-22, 0.63.2):** the owl's eye beats only while the window has the focus. Both backends now say whether it has: setu's `INPUT_FOCUS`, and `enter` and `leave` of the Wayland keyboard. Without the focus the eye stands open, and nothing is drawn until something changes, so an idle
+> window copies its frame eight times a second only while it is the one in use. A desktop that says nothing of the focus counts as giving it. On Wayland a window that opens without the focus is still from the start.
+
 ## Context
 
 Through 0.62.5 `thoth gui` ran on Linux alone, over Wayland. AGNOS, thoth's primary home, had no window: its compositor, aethersafha, does not speak Wayland. Its clients speak **setu**. A client gets a channel from the compositor that

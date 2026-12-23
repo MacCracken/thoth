@@ -48,8 +48,10 @@ var SF_CELLS    = 5;
 #   SF_CTX    : the evicted-turn count (0 == fits; >0 == pressure — renderers color it red)
 #   SF_GIT    : SF_GIT_BRANCH=0 / SF_GIT_DETACHED=1
 #   SF_MODEL  : 0 == resolved id in SPTR ; 1 == unset (SPTR==0; leaf picks its placeholder)
+#   SF_TOKENS, SF_COST : SF_PART when the figure lacks a reply: at least this much, which a bar says with a `+` after it (0.63.2)
 var SF_GIT_BRANCH   = 0;
 var SF_GIT_DETACHED = 1;
+var SF_PART         = 1;
 
 var _sf_rows = 0;   # alloc(SF_COUNT * SF_CELLS * 8), lazy
 
@@ -104,8 +106,10 @@ fn status_snapshot() {
     # tokens / cost — omit-until-seen (ADR-0010).
     if (session_tokens_seen() == 1) { _sf_set(SF_TOKENS, SFC_PRESENT, 1); } else { _sf_set(SF_TOKENS, SFC_PRESENT, 0); }
     _sf_set(SF_TOKENS, SFC_IVAL, session_tokens());
+    if ((session_tokens_seen() == 1) && (session_tokens_whole() == 0)) { _sf_set(SF_TOKENS, SFC_STATE, SF_PART); } else { _sf_set(SF_TOKENS, SFC_STATE, 0); }
     if (session_cost_seen() == 1) { _sf_set(SF_COST, SFC_PRESENT, 1); } else { _sf_set(SF_COST, SFC_PRESENT, 0); }
     _sf_set(SF_COST, SFC_IVAL,  session_cost_micro());
+    if ((session_cost_seen() == 1) && (session_cost_whole() == 0)) { _sf_set(SF_COST, SFC_STATE, SF_PART); } else { _sf_set(SF_COST, SFC_STATE, 0); }
     _sf_set(SF_COST, SFC_IVAL2, session_cost_unpriced_count());
 
     # git — CACHE read (caller probes for fresh); detached in STATE, dirty count in IVAL, branch in SPTR.

@@ -265,15 +265,13 @@ fn main() {
     term_title_set();          # 0.22.3: set the terminal title (thoth - <model>); no-op at PT_PLAIN. Interactive-only (one-shot returned above).
     # T2 rich-TUI when the tier resolves to PT_RICH on a real tty; otherwise the
     # line-mode REPL (the guaranteed fallback — pipes / CI / T0-T1 / no raw mode).
-    # 0.41.0 (T2-4): the operator's session_start hook, fired once before either front end. After config,
-    # seams and the git probe, so a hook can see the resolved state; before any turn, so it can act on it.
-    hooks_session_start();
+    # Each front end runs the operator's session_start hook itself (0.63.2), once it is up and can stop a command.
     if (tui_active() == 1) {
         tui_loop();
+        exec_wait_poll_set(term_end_last());   # 0.63.2
         sess_persist_finish();
         jobs_session_end();                # 0.60.0 (gap 13): after the alternate screen is gone, so the line is seen
         hooks_session_end();
-        if (tui_term_sig() != 0) { return 128 + tui_term_sig(); }   # 0.54.1 (S-11): a signal ended the session
     } else {
         print_banner();
         # 0.27.0: line-mode input history — record submits + persist to [history].file, PARITY with the TUI
@@ -288,11 +286,13 @@ fn main() {
             else { ui_emit(ROLE_FAINT, "input history: cannot write "); emit_clean_line(config_path_display(hpath)); ui_emit(ROLE_FAINT, " — not persisted (in-memory only)"); oprintln(""); }
         }
         repl_loop();
+        exec_wait_poll_set(term_end_last());   # 0.63.2
         sess_persist_finish();
         jobs_session_end();                # 0.60.0 (gap 13)
         hooks_session_end();
-        println("scribe out.");
+        oprintln("scribe out.");
     }
+    if (term_end_seen() != 0) { return 128 + term_end_seen(); }   # 0.54.1 (S-11), 0.63.2: a signal ended the session, in order
     return 0;
 }
 

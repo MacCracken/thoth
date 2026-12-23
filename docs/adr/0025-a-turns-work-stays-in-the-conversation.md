@@ -3,6 +3,9 @@
 **Status**: Accepted
 **Date**: 2026-12-21
 
+> **Update (2026-12-22, 0.63.2):** a turn without tools (`[hoosh].tools = false`) learns the limit from a refusal too, and is asked again with less of the conversation. The first time only the older messages count towards the third
+> that goes: what is always sent can be most of so small a request. A question that gets no answer gives back what was left out for it.
+>
 > **Update (0.63.1):** a provider may refuse a request in which the model's own thinking does not come back (DeepSeek, Moonshot), and others refuse one in which it does. A model is sent none until its provider has refused for want of
 > it, and none again if it refuses that later. It is kept beside a turn's work and not in it, in a `THK` frame that an older thoth skips, so the check of a stored file is as strict as it was. When room runs out it goes before the results of the
 > same rounds do. hoosh takes a body of 8 MiB from 2.13.2; the 1 MB below is now thoth's own limit.

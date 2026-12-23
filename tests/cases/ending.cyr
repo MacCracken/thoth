@@ -1,0 +1,690 @@
+# tests/cases/ending.cyr — thoth is told to end (0.63.2): SIGTERM and SIGHUP held (src/term.cyr), a /run ended with all it started
+# (src/exec.cyr), and what the line REPL and `thoth acp` make of it. scripts/live/turn-drive.py sends them to the real programs.
+#
+# Each case runs in a child of the suite (_end_of, tests/cases/forked.cyr), and returns 0, or the number of the step that failed.
+
+#ifndef CYRIUS_TARGET_WIN
+#ifndef CYRIUS_TARGET_AGNOS
+fn _end_me(sig) { sys_kill(sys_getpid(), sig); sleep_ms(5); return 0; }
+# _end_later: the past: as if the first signal had come `ms` ago.
+fn _end_later(ms) { _term_end_at = clock_now_ms() - ms; return 0; }
+
+fn _ec_first() {
+    if ((term_end_held() != 0) || (term_end_seen() != 0)) { return 1; }
+    if (term_end_hold() != 1) { return 2; }
+    if ((term_end_held() != 1) || (term_end_seen() != 0)) { return 3; }
+    _end_me(15);
+    if (term_end_seen() != 15) { return 4; }
+    if (term_end_seen() != 15) { return 5; }          # every look answers the same
+    _end_me(1);
+    if (term_end_seen() != 15) { return 6; }          # the first one is what is told
+    return 0;
+}
+fn _ec_hup() { term_end_hold(); _end_me(1); _end_me(15); if (term_end_seen() != 1) { return 1; } return 0; }
+# `timeout` sends SIGTERM twice, microseconds apart; a person sends the second when the first did not do.
+fn _ec_pair() {
+    term_end_hold();
+    _end_me(15); term_end_seen();
+    _end_me(15); term_end_seen();
+    _end_later(TERM_END_AGAIN_MS - 200); _end_me(15); term_end_seen(); _end_me(15);
+    if (term_end_seen() != 15) { return 1; }
+    return 0;
+}
+# ...one that waits in the queue when that time is over came before thoth looked again, and is dropped too
+fn _ec_second() {
+    term_end_hold();
+    _end_me(15); term_end_seen();
+    _end_later(TERM_END_AGAIN_MS + 1);
+    _end_me(15);
+    if (term_end_seen() != 15) { return 1; }
+    _end_me(1); _end_me(1); term_end_seen();          # a terminal that closes sends more than one, a while apart
+    _end_due();
+    sys_kill(sys_getpid(), 15);                       # not looked at: thoth may be in any call
+    sleep_ms(200);
+    return 2;
+}
+fn _ec_ignored() {
+    signal_ignore(1);
+    if (term_end_hold() != 1) { return 1; }
+    _end_me(1);
+    if (term_end_seen() != 0) { return 2; }
+    _end_me(15);
+    if (term_end_seen() != 15) { return 3; }
+    _end_later(TERM_END_AGAIN_MS + 1);
+    term_end_seen();
+    if (term_end_seen() != 15) { return 4; }          # nothing is held any more, and it stays seen
+    term_end_child();
+    if (term_signal_ignored(1) != 1) { return 5; }    # it is the launcher's choice for a command too
+    return 0;
+}
+fn _ec_ignored_both() {
+    signal_ignore(1); signal_ignore(15);
+    if ((term_end_hold() != 0) || (term_end_held() != 0)) { return 1; }
+    _end_me(1); _end_me(15);
+    if (term_end_seen() != 0) { return 2; }
+    return 0;
+}
+# the last steps: what they wait with stops nothing
+fn _ec_last() {
+    term_end_hold();
+    _end_me(15);
+    var p = term_end_last();
+    var g = fncall0(p);
+    _end_me(15);                                      # still the first second: `timeout` again
+    if (fncall0(p) != g) { return 1; }
+    _end_later(TERM_END_AGAIN_MS + 1);
+    if (fncall0(p) != g) { return 2; }                # the hook is slow, and that look gives the next one its default action
+    _end_due();
+    sys_kill(sys_getpid(), 15);
+    sleep_ms(200);
+    return 3;
+}
+fn _ec_last_unasked() {
+    term_end_hold();
+    var p = term_end_last();
+    var g = fncall0(p);
+    _end_me(1);                                       # the terminal closes under the session_end hook
+    if (fncall0(p) != g) { return 1; }
+    if (term_end_seen() != 1) { return 2; }
+    _end_due();
+    sys_kill(sys_getpid(), 15);
+    sleep_ms(200);
+    return 3;
+}
+fn _ec_release_term() {
+    term_end_hold();
+    _end_me(1); term_end_seen();
+    term_end_release();
+    if ((term_end_held() != 0) || (term_end_seen() != 0)) { return 1; }
+    _end_due();
+    sys_kill(sys_getpid(), 15);
+    sleep_ms(200);
+    return 2;
+}
+fn _ec_release_hup() { term_end_hold(); term_end_release(); _end_due(); sys_kill(sys_getpid(), 1); sleep_ms(200); return 1; }
+# a command: both signals end it, whatever thoth holds
+fn _ec_command() {
+    exec_wait_poll_set(0);
+    exec_child_done_set(0);
+    term_end_hold();
+    var b[128];
+    var st[16];
+    exec_shell_capture("kill -TERM $$; echo no", &b, 100, 5000, &st);
+    if (load64(&st) != 143) { return 1; }
+    exec_shell_capture("kill -HUP $$; echo no", &b, 100, 5000, &st);
+    if (load64(&st) != 129) { return 2; }
+    if (run_shell("kill -TERM $$; exit 3") != (0 - 1)) { return 3; }
+    if (run_shell("kill -HUP $$; exit 3") != (0 - 1)) { return 4; }
+    return 0;
+}
+# the second SIGHUP of a closing terminal goes to thoth's process group, and a hook's process just forked is still in it
+fn _ec_forked() {
+    term_end_hold();
+    _end_me(1); _end_me(15);
+    _exec_child_signals_reset();
+    sleep_ms(20);
+    _end_due();
+    sys_kill(sys_getpid(), 1);
+    sleep_ms(200);
+    return 1;
+}
+
+fn test_end_hold() {
+    test_group("SIGTERM and SIGHUP held: the first asks for an end in order (term.cyr, 0.63.2)");
+    assert_eq(_end_of(&_ec_first), 0, "one that comes is seen at every look from then on, and the first is the one that is told");
+    assert_eq(_end_of(&_ec_hup), 0, "SIGHUP too");
+    assert_eq(_end_of(&_ec_pair), 0, "a second SIGTERM within the second is `timeout`'s own, and dropped");
+    assert_eq(_end_of(&_ec_second), END_BY + 15, "...after it, the next one ends thoth, looked at or not; SIGHUP never does");
+    assert_eq(_end_of(&_ec_ignored), 0, "one that was ignored at the start stays so, for a command too");
+    assert_eq(_end_of(&_ec_ignored_both), 0, "...and with both nothing is held");
+    assert_eq(_end_of(&_ec_last), END_BY + 15, "the last steps' poll stops none of them, and lets a later SIGTERM end them");
+    assert_eq(_end_of(&_ec_last_unasked), END_BY + 15, "a session that ends by itself is ended at once by a SIGTERM, and not by a SIGHUP");
+    assert_eq(_end_of(&_ec_release_term), END_BY + 15, "released, SIGTERM has its default action");
+    assert_eq(_end_of(&_ec_release_hup), END_BY + 1, "...and SIGHUP");
+    assert_eq(_end_of(&_ec_command), 0, "a command gets both with their default action");
+    assert_eq(_end_of(&_ec_forked), END_BY + 1, "one that reached a child before its command began was thoth's; the next is its own");
+    return 0;
+}
+
+# --- a /run ---
+var _er_file = "build/.thoth_t_ending";
+# _er_kill: after `ms`, SIGTERM to the process that calls this
+fn _er_kill(ms) {
+    var me = sys_getpid();
+    var c = sys_fork();
+    if (c == 0) { sleep_ms(ms); sys_kill(me, 15); sys_exit(0); }
+    return c;
+}
+# _er_gone: 1 when process `p` has ended. A container's init may never reap it.
+fn _er_gone(p) {
+    if (p <= 1) { return 0; }
+    var t0 = clock_now_ms();
+    while ((clock_now_ms() - t0) < 1000) {
+        if ((sys_kill(p, 0) != 0) || (_proc_zombie(p) == 1)) { return 1; }
+        sleep_ms(10);
+    }
+    sys_kill(p, 9);
+    return 0;
+}
+fn _er_told(cmd) {
+    exec_child_done_set(0);
+    term_end_hold();
+    xunlink(_er_file);
+    _er_kill(300);
+    var t0 = clock_now_ms();
+    if (run_shell(cmd) != (0 - 4)) { return 1; }
+    if (_er_gone(_prc_read_int(_er_file, 500)) == 0) { return 2; }
+    if ((clock_now_ms() - t0) > 3000) { return 3; }
+    return 0;
+}
+fn _er_list() { return _er_told("sleep 41 & echo $! > build/.thoth_t_ending; wait; true"); }
+fn _er_deep() { return _er_told("(sh -c 'sleep 41 & echo $! > build/.thoth_t_ending; wait; true'; true) | cat; true"); }
+# asked first: a command that cleans up has the time for it
+fn _er_asked() {
+    var r = _er_told("trap 'sleep 0.2; echo 0 > build/.thoth_t_ending; exit 0' TERM; echo 1 > build/.thoth_t_ending; while :; do sleep 0.05; done");
+    var b[16];
+    if ((file_read_all(_er_file, &b, 15) < 1) || (load8(&b) != 48)) { return 4; }
+    return 0;
+}
+fn _er_deaf() { _PROC_GRACE_MS = 200; return _er_told("trap '' TERM; echo $$ > build/.thoth_t_ending; while :; do sleep 0.05; done"); }
+fn _er_ends() {
+    exec_child_done_set(0);
+    term_end_hold();
+    if (run_shell("exit 0") != 0) { return 1; }
+    if (run_shell("sleep 0.08; exit 7") != 7) { return 2; }
+    if (run_shell("sleep 1.1; exit 9") != 9) { return 3; }
+    if (run_shell("/nonexistent/x 2>/dev/null") != 127) { return 4; }
+    _end_me(15);
+    if (run_shell("sleep 5") != (0 - 4)) { return 5; }
+    return 0;
+}
+# a second SIGTERM is seen while a command that does not listen is waited for
+fn _er_second() {
+    exec_child_done_set(0);
+    TERM_END_AGAIN_MS = 200;
+    term_end_hold();
+    _er_kill(300);
+    var me = sys_getpid();
+    var c = sys_fork();
+    if (c == 0) { sleep_ms(690); _end_due(); sleep_ms(10); sys_kill(me, 15); sys_exit(0); }
+    run_shell("trap '' TERM; exec sleep 2");
+    return 1;
+}
+
+fn test_end_run() {
+    test_group("a /run ends with thoth, and what it started too (exec.cyr, 0.63.2)");
+    assert_eq(_end_of(&_er_list), 0, "SIGTERM at thoth ends the shell and the command it had started");
+    assert_eq(_end_of(&_er_deep), 0, "...and one under a pipe, a subshell and another shell");
+    assert_eq(_end_of(&_er_asked), 0, "they are asked first, and one that cleans up is waited for");
+    assert_eq(_end_of(&_er_deaf), 0, "...one that ignores it is killed when the time is over");
+    assert_eq(_end_of(&_er_ends), 0, "the exit codes are the command's while the signals are held; told before it, thoth does not wait for one");
+    assert_eq(_end_of(&_er_second), END_BY + 15, "a second SIGTERM does not wait for a command that ignores the first");
+    xunlink(_er_file);
+    return 0;
+}
+
+# --- a line, and the line REPL ---
+var _el_in = 0;                   # the write end of what the case reads as fd 0
+fn _el_pipe() {
+    var p[16];
+    store64(&p, 0);
+    sys_pipe(&p);
+    sys_dup2(load32(&p), 0);
+    _el_in = load32(&p + 4);
+    _rl_pos = 0; _rl_len = 0;
+    return 0;
+}
+fn _el_say(s) { sys_write(_el_in, s, strlen(s)); return 0; }
+var _el_stop = 0;
+fn _el_refill() { _el_stop = _el_stop - 1; if (_el_stop == 0) { return 1; } return 0; }
+fn _ec_line() {
+    var b[64];
+    _el_pipe();
+    read_line_refill_set(&_el_refill);
+    _el_stop = 2;                                     # the first read is let through, the second not
+    _el_say("hel");
+    if (read_line(&b, 64) != (0 - 1)) { return 1; }
+    _el_say("lo\nnext\n");
+    if ((read_line(&b, 64) != 4) || (streq(&b, "next") == 0)) { return 2; }    # half a line is not one to run
+    _el_stop = 1;
+    if (read_line(&b, 64) != (0 - 1)) { return 3; }
+    _el_say("whole\n");
+    if ((read_line(&b, 64) != 5) || (streq(&b, "whole") == 0)) { return 4; }   # nothing had begun: nothing to drop
+    _el_say("hel"); _el_stop = 2;
+    if (read_line(&b, 64) != (0 - 1)) { return 5; }
+    read_line_whole();
+    _el_say("fresh\n");
+    if ((read_line(&b, 64) != 5) || (streq(&b, "fresh") == 0)) { return 6; }
+    _el_say("hel"); _el_stop = 2;
+    if (read_line(&b, 64) != (0 - 1)) { return 7; }
+    _el_say("lo");
+    sys_close(_el_in);
+    if (read_line(&b, 64) != (0 - 1)) { return 8; }                            # the end, and not the half that was left
+    return 0;
+}
+fn _ec_repl_read() {
+    var b[64];
+    _el_pipe();
+    term_sigint_hold();
+    term_end_hold();
+    read_line_refill_set(&_repl_refill);
+    _el_say("one\ntwo\n");
+    if (term_background(0) != 0) { return 8; }        # a pipe is nobody's terminal, whatever macOS answers for it
+    if (_repl_read(&b, 64) != 3) { return 1; }
+    if (_repl_read_wait() != 0) { return 2; }         # a piped answer waits already
+    var s0 = intr_seq();
+    _repl_poll();
+    if (intr_seq() != s0) { return 3; }
+    _end_me(15);
+    if (_repl_read(&b, 64) != (0 - 1)) { return 4; }  # the line that waits is not run
+    if (_repl_read_wait() != 1) { return 5; }         # ...and answers nothing
+    _repl_poll();
+    var s1 = intr_seq();
+    if (s1 == s0) { return 6; }
+    _repl_poll();
+    if (intr_seq() == s1) { return 7; }               # a wait that began after the first look ends as well
+    return 0;
+}
+fn _ec_repl_int() {
+    var b[64];
+    _el_pipe();
+    term_sigint_hold();
+    read_line_refill_set(&_repl_refill);
+    var me = sys_getpid();
+    var c = sys_fork();
+    if (c == 0) { _el_say("hel"); sleep_ms(300); sys_kill(me, 2); sleep_ms(500); _el_say("lo\nnext\n"); sys_exit(0); }
+    if ((_repl_read(&b, 64) != 4) || (streq(&b, "next") == 0)) { return 1; }
+    if (intr_pending() != 1) { return 2; }
+    c = sys_fork();
+    if (c == 0) { _el_say("hel"); sleep_ms(300); sys_kill(me, 2); sleep_ms(500); sys_kill(me, 2); sys_exit(0); }
+    if (_repl_read(&b, 64) != (0 - 1)) { return 3; }
+    return 0;
+}
+# the whole loop, over a pipe with a line begun in it: through 0.63.1 the signal ended the process here
+fn _ec_repl() {
+    _el_pipe();
+    inhist_init();
+    _el_say("hel");
+    _er_kill(400);
+    repl_loop();
+    if (term_end_seen() != 15) { return 1; }
+    if (_rl_refill != 0) { return 2; }
+    return 77;
+}
+
+fn test_end_repl() {
+    test_group("a line that is cut off, and the line REPL told to end (util.cyr, repl.cyr, 0.63.2)");
+    assert_eq(_end_of(&_ec_line), 0, "a stopped read gives up what was begun, and its rest");
+    assert_eq(_end_of(&_ec_repl_read), 0, "told to end, no line and no answer is read, and every wait is stopped");
+    assert_eq(_end_of(&_ec_repl_int), 0, "Ctrl-C is seen while a line is begun in a pipe, and a second one leaves");
+    assert_eq(_end_of(&_ec_repl), 77, "SIGTERM leaves the loop in order, a line begun or not");
+    return 0;
+}
+
+# --- output nobody takes ---
+# _eo_full: a pipe filled to its last byte as the descriptor `to`; its read end
+fn _eo_full(to) {
+    var p[16];
+    store64(&p, 0);
+    sys_pipe(&p);
+    var w = load32(&p + 4);
+    var b[4096];
+    memset(&b, 35, 4096);
+    var fl = fd_set_nonblocking(w);
+    while (sys_write(w, &b, 4096) > 0) { }
+    while (sys_write(w, &b, 1) > 0) { }
+    fd_restore_flags(w, fl);
+    sys_dup2(w, to);
+    sys_close(w);
+    return load32(&p);
+}
+fn _eo_drain(rd) {
+    var b[4096];
+    fd_set_nonblocking(rd);
+    while (sys_read(rd, &b, 4096) > 0) { }
+    return 0;
+}
+fn _ec_out() {
+    if (term_end_room(1, 99999) != 99999) { return 1; }       # one-shot, a suite, the TUI: a write as it always was
+    term_end_hold();
+    if (term_end_room(1, 99999) != 99999) { return 2; }
+    var rd = _eo_full(1);
+    sys_dup2(rd, 1);                                          # stdout closed, and a pipe's other end there since
+    term_end_writes(1);
+    if ((term_end_room(1, 99999) != 99999) || (fd1_all("x", 1) != 0)) { return 9; }
+    sys_dup2(term_end_fd(), 1);
+    term_end_writes(1);
+    if ((term_end_room(1, 99999) != 99999) || (fd1_all("x", 1) != 0)) { return 10; }
+    rd = _eo_full(1);
+    _eo_drain(rd);
+    term_end_writes(1);
+    if ((term_end_room(1, 99999) != TERM_ROOM) || (term_end_room(1, 7) != 7)) { return 3; }
+    rd = _eo_full(1);
+    var c = sys_fork();
+    if (c == 0) { sleep_ms(500); _eo_drain(rd); sleep_ms(3000); sys_exit(0); }
+    if (fd1_all("late", 4) != 4) { return 4; }                # a reader that is only slow
+    rd = _eo_full(1);
+    _er_kill(300);
+    var t0 = clock_now_ms();
+    if (fd1_all("lost", 4) != 0) { return 5; }
+    if ((clock_now_ms() - t0) > 1500) { return 6; }
+    _eo_drain(rd);
+    ofmt_int(12345);
+    oprintln("more");
+    fd_wait_ready(rd, 0, 0);
+    if (fd_wait_ready(rd, 0, 50) != 0) { return 7; }          # nothing comes after the gap
+    if (term_end_room(2, 5) != 5) { return 8; }               # the other one may well be read
+    return 0;
+}
+# a terminal is ready when it has room for a byte, and waits inside a write for the rest: a file shown in one piece, and nobody reads it
+fn _ec_out_tty() {
+    if ((_term_piece("ab\ncd", 5) != 2) || (_term_piece("\ncd", 3) != 1) || (_term_piece("a\tb", 3) != 1) || (_term_piece("abc", 3) != 3)) { return 1; }
+    var b = alloc(200000);
+    memset(b, 35, 200000);
+    if (_term_piece(b, 200000) != TERM_ROOM_TTY) { return 2; }
+    term_end_hold();
+    var dev = sys_open("/dev/random", 2, 0);                  # a device that is no terminal: Linux says that it has no room, ever
+    if (dev >= 0) {
+        sys_dup2(dev, 1);
+        term_end_writes(1);
+        if (term_end_room(1, 99999) != 99999) { return 3; }
+    }
+    #ifdef CYRIUS_TARGET_LINUX
+    var z[8];
+    store64(&z, 0);
+    var m = sys_open("/dev/ptmx", 2 | 256, 0);                # 256 = O_NOCTTY
+    sys_ioctl(m, 0x40045431, &z);                             # TIOCSPTLCK: unlock
+    var s = sys_ioctl(m, 0x5441, 2 | 256);                    # TIOCGPTPEER: its terminal, whose other end nobody reads
+    if (s < 0) { return 0; }                                  # no pty here
+    sys_dup2(s, 1);
+    var i = 60;
+    while (i < 200000) { store8(b + i, 10); i = i + 61; }
+    term_end_writes(1);
+    _er_kill(300);
+    var t0 = clock_now_ms();
+    if (fd1_all(b, 200000) >= 200000) { return 4; }
+    if ((clock_now_ms() - t0) > 1500) { return 5; }
+    #endif
+    return 0;
+}
+fn _ec_out_repl() {
+    _el_pipe();
+    inhist_init();
+    _el_say("/help\n/help\n");
+    _eo_full(1);
+    _er_kill(400);
+    repl_loop();
+    if (term_end_seen() != 15) { return 1; }
+    return 77;
+}
+fn _ec_out_acp() {
+    term_end_hold();
+    _acp_tap = 0;
+    _acp_out = 101;
+    var rd = _eo_full(_acp_out);
+    term_end_writes(_acp_out);
+    _er_kill(300);
+    var t0 = clock_now_ms();
+    _acp_write("{}\n", 3);
+    if ((_acp_eof != 1) || ((clock_now_ms() - t0) > 1500)) { return 1; }
+    _eo_drain(rd);
+    _acp_write("{}\n", 3);
+    if (fd_wait_ready(rd, 0, 50) != 0) { return 2; }
+    return 0;
+}
+# a client that reads thoth's stdout and never its stderr: the line is lost, not the session
+fn _ec_err_acp() {
+    var rd = _eo_full(2);
+    term_end_writes(1);
+    term_err_drops();
+    var t0 = clock_now_ms();
+    var i = 0;
+    while (i < 40) { emit_err("lost\n"); i = i + 1; }
+    if ((clock_now_ms() - t0) > 1500) { return 1; }           # one wait, not one a line
+    _eo_drain(rd);
+    emit_err("read\n");
+    emit_err_n("again", 5);
+    var b[64];
+    if (sys_read(rd, &b, 60) != 10) { return 2; }             # it is read again: what comes then is written, and all of it
+    if (memeq(&b, "read\nagain", 10) != 1) { return 3; }
+    var c = sys_fork();
+    rd = _eo_full(2);
+    if (c == 0) { sys_exit(0); }
+    c = sys_fork();
+    if (c == 0) { sleep_ms(60); _eo_drain(rd); sys_exit(0); }
+    if (fd2_all("slow", 4) != 4) { return 4; }                # a reader that is only slow loses nothing
+    sys_close(2);
+    emit_err("nowhere");
+    return 0;
+}
+# the log on stderr, [log].level with no file: thoth's lines and a vendored bundle's
+fn _ec_err_log() {
+    var b[600];
+    var rd = _eo_full(2);
+    term_end_hold();
+    term_end_writes(1);
+    _cfg_log_file = 0; _cfg_log_level = "error";
+    log_init();                                               # what the level leaves out waits for no room
+    _er_kill(300);
+    var t0 = clock_now_ms();
+    sakshi_error("held", 4);
+    if ((clock_now_ms() - t0) > 1500) { return 1; }           # the line REPL: until thoth is told to end
+    rd = _eo_full(2);
+    term_end_writes(1);
+    term_err_drops();
+    sakshi_set_level(SK_INFO);
+    t0 = clock_now_ms();
+    var i = 0;
+    while (i < 40) { log_begin("lost"); log_commit(SK_INFO); sakshi_warn("lost", 4); i = i + 1; }
+    if ((clock_now_ms() - t0) > 1500) { return 2; }           # thoth acp: the lines are lost
+    _eo_drain(rd);
+    log_begin("read"); log_commit(SK_INFO);
+    var n = sys_read(rd, &b, 599);
+    if (n < 0) { return 3; }
+    store8(&b + n, 0);
+    if ((load8(&b) != 91) || (strstr(&b, "] [INFO] event=read\n") < 0)) { return 4; }      # as sakshi writes it
+    return 0;
+}
+fn test_end_output() {
+    test_group("told to end while nobody reads the output (term.cyr, 0.63.2)");
+    assert_eq(_end_of(&_ec_out), 0, "a full pipe is waited for, a signal ends the wait, and nothing is written after what was lost");
+    assert_eq(_end_of(&_ec_out_tty), 0, "...as does the wait of a terminal, in the middle of a long text; a device that is never ready is not waited for");
+    assert_eq(_end_of(&_ec_out_repl), 77, "the line REPL leaves its loop in order");
+    assert_eq(_end_of(&_ec_out_acp), 0, "...and so does thoth acp, under an editor that hangs");
+    assert_eq(_end_of(&_ec_err_acp), 0, "thoth acp loses a line of stderr that nobody reads, and does not stand still over it");
+    assert_eq(_end_of(&_ec_err_log), 0, "the log on stderr ends with thoth too, or is lost, whoever wrote the line");
+    return 0;
+}
+
+# --- who started the job ---
+# _es_job: a shell that runs a script that runs thoth, each a fork: what thoth makes of its starter before the shell goes and after it. The script stays.
+fn _es_say(w, v) { var b[8]; store8(&b, v); sys_write(w, &b, 1); return 0; }
+fn _ec_starter() {
+    var p[16];
+    var q[16];
+    var b[16];
+    store64(&p, 0); store64(&q, 0);
+    sys_pipe(&p);                                             # what thoth says
+    sys_pipe(&q);                                             # when the shell may go
+    var shell = sys_fork();
+    if (shell == 0) {
+        sys_setsid();
+        if (sys_fork() == 0) {
+            sys_setsid();
+            var t = sys_fork();
+            if (t == 0) {
+                term_end_hold();
+                _term_behind = 1;                             # as a look in the background leaves it
+                _es_say(load32(&p + 4), 48 + term_left());
+                var t0 = clock_now_ms();
+                while ((term_left() == 0) && ((clock_now_ms() - t0) < 3000)) { sleep_ms(10); }
+                _es_say(load32(&p + 4), 48 + term_left());
+                _term_behind = 0;                             # in front, nobody has to bring it back
+                _es_say(load32(&p + 4), 48 + term_left());
+                sys_exit(0);
+            }
+            sys_waitpid(t, &b, 0);
+            sys_exit(0);
+        }
+        sys_read(load32(&q), &b, 1);
+        sys_exit(0);
+    }
+    if ((sys_read(load32(&p), &b, 1) != 1) || (load8(&b) != 48)) { return 1; }
+    _es_say(load32(&q + 4), 1);
+    if ((sys_read(load32(&p), &b, 1) != 1) || (load8(&b) != 49)) { return 2; }
+    if ((sys_read(load32(&p), &b, 1) != 1) || (load8(&b) != 48)) { return 3; }
+    return 0;
+}
+# a /run of an interactive shell that ends without giving the terminal back: killed here, and `zsh -ic ls` does it by itself
+fn _ec_lend() {
+    #ifdef CYRIUS_TARGET_LINUX
+    var z[8];
+    store64(&z, 0);
+    sys_setsid();
+    var m = sys_open("/dev/ptmx", 2 | 256, 0);                # 256 = O_NOCTTY
+    sys_ioctl(m, 0x40045431, &z);                             # TIOCSPTLCK: unlock
+    var s = sys_ioctl(m, 0x5441, 2 | 256);                    # TIOCGPTPEER
+    if (s < 0) { return 0; }                                  # no pty here
+    sys_ioctl(s, 0x540E, 0);                                  # TIOCSCTTY: this child leads the session, in front
+    sys_dup2(s, 0);
+    var me = term_lend(0);
+    if (me != sys_getpid()) { return 1; }
+    if ((term_take_back(0, me + 1) != 0) || (term_lend(0) != me)) { return 2; }      # who is in front lives, and keeps it
+    exec_child_done_set(0);
+    if (run_shell("sh -ic 'exit 3' 2>/dev/null") != 3) { return 3; }
+    if (term_lend(0) != me) { return 4; }
+    run_shell("sh -ic 'kill -9 $$' 2>/dev/null");
+    if (term_lend(0) != me) { return 5; }
+    if (term_signal_ignored(22) != 0) { return 6; }
+    #endif
+    return 0;
+}
+fn test_end_starter() {
+    test_group("in the background, the shell that could bring thoth back (term.cyr, 0.63.2)");
+    assert_eq(_end_of(&_ec_starter), 0, "it has gone when it has, though a script between the two is still there");
+    assert_eq(_end_of(&_ec_lend), 0, "a /run that took the terminal and died leaves it to thoth");
+    return 0;
+}
+
+# --- a FIFO that nobody has at the other end ---
+var _ef_pipe = "build/.thoth_t_fifo";
+fn _ef_make() {
+    var b[64];
+    var st[16];
+    xunlink(_ef_pipe);
+    exec_shell_capture("mkfifo -m 600 build/.thoth_t_fifo", &b, 60, 5000, &st);
+    return 0;
+}
+fn _ec_fifo_write() {
+    if (file_open_anew(_ef_pipe, 0x180) >= 0) { return 1; }
+    if (_write_in_place(_ef_pipe, "x", 1) != (0 - 1)) { return 2; }
+    var rd = sys_open(_ef_pipe, _fd_o_nonblock(), 0);
+    var w = file_open_anew(_ef_pipe, 0x180);                  # one that is read is written as ever, and its writes wait
+    if (w < 0) { return 3; }
+    if ((sys_fcntl(w, 3, 0) & _fd_o_nonblock()) != 0) { return 4; }      # F_GETFL
+    sys_close(w);
+    sys_close(rd);
+    file_write_all(_er_file, "longer", 6);
+    w = file_open_anew(_er_file, 0x180);
+    if ((w < 0) || (file_bytes(_er_file) != 0)) { return 5; }
+    return 0;
+}
+fn _ec_fifo_config() {
+    config_path_recheck();
+    if (_cfg_wait_writer(_ef_pipe) != 0) { return 1; }        # at the start there is no surface, and a signal ends thoth
+    term_sigint_hold();
+    term_end_hold();
+    intr_check_hook_set(&_repl_poll);
+    net_poll_set(&_repl_net_poll);
+    if (_cfg_wait_writer(_er_file) != 0) { return 2; }
+    var c = sys_fork();
+    if (c == 0) { sleep_ms(200); var w = sys_open(_ef_pipe, O_WRONLY, 0); sys_write(w, "x", 1); sleep_ms(400); sys_exit(0); }
+    if (_cfg_wait_writer(_ef_pipe) != 0) { return 3; }
+    sleep_ms(700);
+    var me = sys_getpid();
+    c = sys_fork();
+    if (c == 0) { sleep_ms(200); sys_kill(me, 2); sys_exit(0); }
+    if ((_cfg_wait_writer(_ef_pipe) != 1) || (config_left() != 1)) { return 4; }     # Ctrl-C
+    if ((_cfg_there(_ef_pipe, "build") != 1) || (_cfg_shut(_ef_pipe) != 0) || (_cfg_same_bytes(_ef_pipe, _er_file) != 0)) { return 5; }
+    config_path_recheck();
+    _er_kill(200);
+    if (_cfg_wait_writer(_ef_pipe) != 1) { return 6; }
+    return 0;
+}
+fn test_end_fifo() {
+    test_group("a FIFO where a file is written or a config read (util.cyr, config.cyr, 0.63.2)");
+    _ef_make();
+    if (file_exists_noblock(_ef_pipe) != 1) { assert(1, "(mkfifo unavailable here: not exercised, stated)"); return 0; }
+    assert_eq(_end_of(&_ec_fifo_write), 0, "one that nobody reads is no file to write, and is not waited for");
+    assert_eq(_end_of(&_ec_fifo_config), 0, "one that nobody writes is waited for until Ctrl-C or a signal, and not opened after that");
+    xunlink(_ef_pipe);
+    xunlink(_er_file);
+    return 0;
+}
+
+# --- the last save ---
+fn _ec_lost() {
+    var p[16];
+    var b[256];
+    store64(&p, 0);
+    sys_pipe(&p);
+    sys_dup2(load32(&p + 4), 2);
+    var rd = load32(&p);
+    sess_persist_finish();
+    if (fd_wait_ready(rd, 0, 0) != 0) { return 1; }           # all is saved: nothing to say
+    _sess_busy = 1;
+    sess_persist_finish();
+    store8(&b + sys_read(rd, &b, 255), 0);
+    if (strstr(&b, "another thoth held the session file") < 0) { return 2; }
+    _sess_busy = 0; _sess_broke = 1;
+    sess_persist_finish();
+    store8(&b + sys_read(rd, &b, 255), 0);
+    if (strstr(&b, "the session file could not be written") < 0) { return 3; }
+    sess_persist_broke_ack();
+    sess_persist_finish();
+    if (fd_wait_ready(rd, 0, 0) != 0) { return 4; }           # said already
+    return 0;
+}
+fn test_end_save() {
+    test_group("a last save that is not made is said (session.cyr, 0.63.2)");
+    assert_eq(_end_of(&_ec_lost), 0, "on stderr, with the reason, and once");
+    return 0;
+}
+
+# --- thoth acp ---
+fn _ec_acp() {
+    _at_session();
+    term_end_hold();
+    _at_script = 11;                                  # told to end in the middle of the turn
+    _at_say("x");
+    if (_at_has("\"id\":7,\"result\":{\"stopReason\":\"cancelled\"}") != 1) { return 1; }
+    if (_acp_eof != 1) { return 2; }
+    _acp_eof = 0;
+    _at_clear();
+    _at_feed("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+    _acp_pump(0);
+    if ((_acp_eof != 1) || (_at_frames() != 0)) { return 3; }    # a request that waits is not begun
+    _acp_eof = 0;
+    var s0 = _acp_wait_poll();                        # a hook outside a turn: one at the start could hang
+    if ((_acp_eof != 1) || (_acp_wait_poll() == s0)) { return 4; }
+    return 0;
+}
+fn test_end_acp() {
+    test_group("thoth acp told to end (acp.cyr, 0.63.2)");
+    assert_eq(_end_of(&_ec_acp), 0, "the prompt under way is cancelled, the next one not begun, and a hook is not waited for");
+    return 0;
+}
+
+fn test_ending() {
+    test_end_hold();
+    test_end_run();
+    test_end_repl();
+    test_end_output();
+    test_end_starter();
+    test_end_fifo();
+    test_end_save();
+    test_end_acp();
+    return 0;
+}
+#endif
+#endif

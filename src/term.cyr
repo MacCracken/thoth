@@ -91,11 +91,17 @@ fn fd1_write(p, n) {
     if (_term_con == 1) { return _tc_write(p, n); }
     return sys_write(1, p, n);
 }
-# fd1_all: all of it. One write can take part of a span. Returns the bytes taken.
-fn fd1_all(p, n) {
+# fd1_all: all of it. One write can take part of a span. Returns the bytes taken: fewer when it failed, and when nobody reads and thoth is to end.
+fn fd1_all(p, n) { return _fd_all(1, p, n); }
+fn fd2_all(p, n) { return _fd_all(2, p, n); }
+fn _fd_all(fd, p, n) {
     var sent = 0;
     while (sent < n) {
-        var w = fd1_write(p + sent, n - sent);
+        var k = term_end_room(fd, n - sent);
+        if (k == 0) { return sent; }
+        if ((_term_end_tty & fd) != 0) { k = _term_piece(p + sent, k); }
+        var w = 0;
+        if (fd == 1) { w = fd1_write(p + sent, k); } else { w = sys_write(fd, p + sent, k); }
         if (w > 0) { sent = sent + w; }
         elif (w != (0 - 4)) { return sent; }
     }
@@ -482,6 +488,7 @@ fn term_out_init() {
 # the same way. Windows has neither call, and no type-ahead to speak of.
 fn term_flush_input() {
     if (_term_src != TERM_SRC_NONE) { term_key_drain(); return 1; }
+    if (term_background(0) == 1) { return 1; }                    # 0.63.2: what is typed goes to the job in front, and the call would stop thoth
     #ifdef CYRIUS_TARGET_AGNOS
     if (tty_flush_input(0) == 0) { return 1; }
     #endif
@@ -584,12 +591,17 @@ fn term_raw_held() { return _term_raw_on; }
 #ifndef CYRIUS_TARGET_AGNOS
 fn term_winsize(fd, out_rows, out_cols) { return tty_winsize(fd, out_rows, out_cols); }
 fn term_raw(fd) {
+    if (term_front(fd) == 0) { return 0 - 1; }                    # 0.63.2: `thoth &`
     var rc = tty_raw(fd);
     if (rc == 0) { _term_raw_on = 1; }
     return rc;
 }
 fn term_raw_nonblock(fd) { return tty_raw_nonblock(fd); }
-fn term_cooked() { _term_raw_on = 0; return tty_cooked(); }
+fn term_cooked() {
+    _term_raw_on = 0;
+    if (term_background(0) == 1) { return 0; }                    # 0.63.2: the mode is the shell's by now
+    return tty_cooked();
+}
 #endif
 #ifdef CYRIUS_TARGET_AGNOS
 # term_kernel_terminal: 1 when the kernel itself says `fd` is a terminal thoth can drive, with no TERM to say so: kybernet
@@ -643,6 +655,30 @@ fn term_sigmask_winch() { return TTY_SIGMASK_WINCH; }
 #   Windows  nothing.
 var _term_int_held = 0;
 var _term_int_fd = 0 - 1;         # Linux: the signalfd. macOS: the kqueue
+#ifdef CYRIUS_TARGET_MACOS
+# _term_kq_add: `sig` ignored, and counted on `kq` whatever its disposition. 1 when it is.
+fn _term_kq_add(kq, sig) {
+    var ch[32];                                       # N BYTES: one Darwin kevent
+    store64(&ch, sig);                                # ident
+    store16(&ch + 8, 65530);                          # EVFILT_SIGNAL (-6)
+    store16(&ch + 10, 1);                             # EV_ADD
+    store32(&ch + 12, 0);
+    store64(&ch + 16, 0);
+    store64(&ch + 24, 0);
+    if (sys_kevent(kq, &ch, 1, 0, 0, 0) < 0) { return 0; }
+    signal_ignore(sig);
+    return 1;
+}
+# _term_kq_take: the next signal `kq` has counted, or 0.
+fn _term_kq_take(kq) {
+    var ev[32];                                       # N BYTES: one Darwin kevent
+    var ts[16];                                       # a zero timespec: look, do not wait
+    store64(&ts, 0);
+    store64(&ts + 8, 0);
+    if (sys_kevent(kq, 0, 0, &ev, 1, &ts) <= 0) { return 0; }
+    return load64(&ev);
+}
+#endif
 fn term_sigint_held() { return _term_int_held; }
 fn term_sigint_hold() {
     if (_term_int_held == 1) { return 1; }
@@ -653,16 +689,8 @@ fn term_sigint_hold() {
     #ifdef CYRIUS_TARGET_MACOS
     var kq = sys_kqueue();
     if (kq >= 0) {
-        var ch[32];                                   # N BYTES: one Darwin kevent
-        store64(&ch, 2);                              # ident: SIGINT
-        store16(&ch + 8, 65530);                      # EVFILT_SIGNAL (-6)
-        store16(&ch + 10, 1);                         # EV_ADD
-        store32(&ch + 12, 0);
-        store64(&ch + 16, 0);
-        store64(&ch + 24, 0);
-        if (sys_kevent(kq, &ch, 1, 0, 0, 0) >= 0) {
+        if (_term_kq_add(kq, SIGINT) == 1) {
             _term_int_fd = kq;
-            signal_ignore(SIGINT);
             _term_int_held = 1;
         } else { sys_close(kq); }
     }
@@ -678,12 +706,7 @@ fn term_sigint_take() {
     return 1;
     #endif
     #ifdef CYRIUS_TARGET_MACOS
-    var ev[32];                                       # N BYTES: one Darwin kevent
-    var ts[16];                                       # a zero timespec: look, do not wait
-    store64(&ts, 0);
-    store64(&ts + 8, 0);
-    if (sys_kevent(_term_int_fd, 0, 0, &ev, 1, &ts) > 0) { return 1; }
-    return 0;
+    if (_term_kq_take(_term_int_fd) != 0) { return 1; }
     #endif
     return 0;
 }
@@ -721,5 +744,362 @@ fn term_sigint_release() {
     #endif
     _term_int_fd = 0 - 1;
     _term_int_held = 0;
+    return 0;
+}
+
+# --- SIGTERM and SIGHUP: thoth is told to end (0.63.2) ------------------------------------------------------------------------------
+# Their default action ended the line REPL and an editor's session on the spot: the turn in flight was lost, the session_end hook did not
+# run, and what a /run had started ran on. A surface with something to leave in order takes them with term_end_hold at its start, before a
+# thread exists, and asks term_end_seen in each of its waits. Every look answers the same from then on, so a wait that begins after the
+# first one saw it ends too. One-shot holds neither: it has nothing to leave, and a script expects it gone.
+#   The second SIGTERM ends thoth at once, whatever it is doing. But `timeout` sends its own twice, microseconds apart, and that cost the
+#   TUI its hook: for TERM_END_AGAIN_MS after the first signal, more of them are dropped.
+#   SIGHUP is held to the end of the process: a terminal that closes sends one, and the end of its shell another, a while after.
+#   One that was ignored when thoth started stays so (`nohup thoth`): blocked, it would be queued all the same.
+# Linux blocks them and reads a signalfd, macOS ignores them and counts them with kqueue, as SIGINT above. AGNOS gives SIGTERM no default
+# action and sends no hang-up, and Windows has neither: nothing to hold.
+var TERM_END_AGAIN_MS = 1000;
+var TERM_BIT_HUP = 1;             # signal 1
+var TERM_BIT_TERM = 16384;        # signal 15
+var _term_end_fd = 0 - 1;         # Linux: the signalfd. macOS: the kqueue
+var _term_end_mask = 0;           # what is held: TERM_BIT_*
+var _term_end_sig = 0;            # the first that came
+var _term_end_at = 0;             # ...and when
+fn term_end_fd() { return _term_end_fd; }
+fn term_end_held() { if (_term_end_fd >= 0) { return 1; } return 0; }
+
+# term_signal_ignored: 1 when `sig` is ignored. Asked before a hold, that is what whoever started thoth chose.
+fn term_signal_ignored(sig) {
+    var act[32];                                      # N BYTES: the kernel's struct, whose first word is the handler; 1 is SIG_IGN
+    store64(&act, 1);
+    #ifndef CYRIUS_TARGET_AGNOS
+    #ifndef CYRIUS_TARGET_WIN
+    #ifdef CYRIUS_ARCH_X86
+    syscall(13, sig, 0, &act, 8);                     # rt_sigaction. The macOS floor makes these two its own sigaction
+    #endif
+    #ifdef CYRIUS_ARCH_AARCH64
+    syscall(134, sig, 0, &act, 8);
+    #endif
+    #endif
+    #endif
+    if (load64(&act) == 1) { return 1; }
+    return 0;
+}
+
+# term_end_hold: 1 when one of them is held.
+fn term_end_hold() {
+    if (_term_end_fd >= 0) { return 1; }
+    var mask = 0;
+    if (term_signal_ignored(1) == 0) { mask = TERM_BIT_HUP; }
+    if (term_signal_ignored(SIGTERM) == 0) { mask = mask | TERM_BIT_TERM; }
+    if (mask == 0) { return 0; }
+    var fd = 0 - 1;
+    #ifdef CYRIUS_TARGET_LINUX
+    fd = term_open_signalfd(mask);
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    fd = sys_kqueue();
+    if (fd >= 0) {
+        if ((mask & TERM_BIT_HUP) != 0) { if (_term_kq_add(fd, 1) == 0) { mask = mask & TERM_BIT_TERM; } }
+        if ((mask & TERM_BIT_TERM) != 0) { if (_term_kq_add(fd, SIGTERM) == 0) { mask = mask & TERM_BIT_HUP; } }
+    }
+    #endif
+    if (fd < 0) { return 0; }
+    _term_end_fd = fd;
+    _term_end_mask = mask;
+    _term_parent = _term_starter();
+    return 1;
+}
+
+fn _term_end_take() {
+    #ifdef CYRIUS_TARGET_LINUX
+    if (fd_wait_ready(_term_end_fd, 0, 0) != 1) { return 0; }
+    var info[128];                                    # N BYTES: one signalfd_siginfo
+    if (sys_read(_term_end_fd, &info, 128) != 128) { return 0; }
+    return load32(&info);
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    return _term_kq_take(_term_end_fd);
+    #endif
+    return 0;
+}
+
+# _term_end_again: SIGTERM has its default action back: the next one ends thoth.
+fn _term_end_again() {
+    if ((_term_end_mask & TERM_BIT_TERM) == 0) { return 0; }
+    _term_end_mask = _term_end_mask & TERM_BIT_HUP;
+    #ifdef CYRIUS_TARGET_LINUX
+    var m[8];
+    store64(&m, TERM_BIT_TERM);
+    sys_sigprocmask(SIG_UNBLOCK, &m, 0);
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    signal_default(SIGTERM);
+    #endif
+    return 0;
+}
+
+# term_end_seen: the first signal that asked thoth to end, 0 while none has. Each look takes what came, and keeps the rule for a second one.
+fn term_end_seen() {
+    if (_term_end_fd < 0) { return 0; }
+    var s = _term_end_take();
+    while (s != 0) {
+        if (_term_end_sig == 0) { _term_end_sig = s; _term_end_at = clock_now_ms(); }
+        s = _term_end_take();
+    }
+    if ((_term_end_sig != 0) && ((clock_now_ms() - _term_end_at) >= TERM_END_AGAIN_MS)) { _term_end_again(); }
+    return _term_end_sig;
+}
+
+# term_end_room (0.63.2): how many of `n` bytes a write to `fd` takes without a wait, for a surface that has called term_end_writes; 0 when there is no room and
+# thoth was told to end. A pipe whose reader has stopped takes no more, and a write that waits for one sees no signal: `timeout 3 thoth < script | less`
+# stayed for ever, and so did `thoth acp` under an editor that hangs. Past that the rest is dropped: a part, and then what comes after a gap, is
+# worse than an end, and for an editor half a frame would run into the next. The TUI does not ask: it owes its terminal the way back.
+#ifdef CYRIUS_TARGET_MACOS
+var TERM_ROOM = 512;              # PIPE_BUF: what a pipe takes whole once poll says that it has room
+#endif
+#ifndef CYRIUS_TARGET_MACOS
+var TERM_ROOM = 4096;
+#endif
+var TERM_ROOM_MS = 200;           # how long a signal can wait to be seen, as at the line REPL's prompt
+var _term_end_out = 0 - 1;        # the surface's output, and stderr, where they are something that can be full
+var _term_end_err = 0 - 1;
+var _term_end_full = 0;           # which of the two took nothing more from a thoth that is ending: bits 1 and 2
+var _term_end_tty = 0;            # which of stdout and stderr is a terminal: the same bits
+# _term_fills: `fd` if it is written to and can be full: a pipe, a socket, a terminal. Started with its stdout closed (`>&-`), thoth has a descriptor of its
+# own there, and one that is never ready for a write would be waited for for ever.
+fn _term_fills(fd) {
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    var st[256];
+    if ((sys_fstat(fd, &st) != 0) || ((sys_fcntl(fd, 3, 0) & 3) == 0)) { return 0 - 1; }      # F_GETFL; O_RDONLY
+    var kind = load32(&st + STAT_MODE) & 0xF000;
+    #ifdef CYRIUS_TARGET_MACOS
+    if ((kind == 0x1000) && ((sys_fcntl(fd, 3, 0) & 3) != 1)) { return 0 - 1; }      # a kqueue says that it is a FIFO, but is open for both
+    #endif
+    if ((kind == 0x2000) && (term_isatty(fd) == 1)) { _term_end_tty = _term_end_tty | fd; return fd; }     # /dev/random is a device too, and never ready
+    if ((kind == 0x1000) || (kind == 0xC000)) { return fd; }
+    #endif
+    #endif
+    return 0 - 1;
+}
+fn term_end_writes(fd) { _term_end_tty = 0; _term_end_out = _term_fills(fd); _term_end_err = _term_fills(2); return 0; }
+# _term_piece: of `n` bytes, what a terminal that is ready takes whole. Its room comes in 256s (tty_buffer.c), and the kernel asks for room again at each line
+# break, tab and backspace: a file shown in one write was a wait in the middle of it once the reader stopped, and no signal ended that.
+var TERM_ROOM_TTY = 256;
+fn _term_piece(p, n) {
+    if (n > TERM_ROOM_TTY) { n = TERM_ROOM_TTY; }
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        if ((c == 8) || (c == 9) || (c == 10) || (c == 13)) { if (i == 0) { return 1; } return i; }
+        i = i + 1;
+    }
+    return n;
+}
+# term_err_drops: from here on a stderr that is full loses the line instead of holding thoth. For `thoth acp`: a client can drain stdout alone, and its
+# 64 KB of stderr are full after sixteen calls under a post_tool hook that complains, with thoth in the middle of a turn that no cancel reaches.
+# The first line that finds no room waits for it a moment, the ones after it do not, until there is room again.
+var _term_err_drop = 0;           # 1: may be dropped; 2: there was no room the last time
+fn term_err_drops() { _term_err_drop = 1; return 0; }
+fn _term_err_room(n) {
+    var ms = TERM_ROOM_MS;
+    if (_term_err_drop == 2) { ms = 0; }
+    var r = fd_wait_ready(_term_end_err, 1, ms);
+    while (r == (0 - 4)) { r = fd_wait_ready(_term_end_err, 1, ms); }
+    if (r == 0) { _term_err_drop = 2; return 0; }
+    _term_err_drop = 1;
+    if (n > TERM_ROOM) { return TERM_ROOM; }
+    return n;
+}
+fn term_end_room(fd, n) {
+    if ((_term_err_drop > 0) && (fd >= 0) && (fd == _term_end_err)) { return _term_err_room(n); }
+    if ((_term_end_fd < 0) || (fd < 0)) { return n; }
+    var bit = 0;
+    if (fd == _term_end_out) { bit = 1; }
+    elif (fd == _term_end_err) { bit = 2; }
+    else { return n; }
+    if ((_term_end_full & bit) != 0) { return 0; }
+    var r = fd_wait_ready(fd, 1, TERM_ROOM_MS);
+    while ((r == 0) || (r == (0 - 4))) {
+        if ((r == 0) && (term_end_seen() != 0)) { _term_end_full = _term_end_full | bit; return 0; }
+        r = fd_wait_ready(fd, 1, TERM_ROOM_MS);
+    }
+    if (n > TERM_ROOM) { return TERM_ROOM; }
+    return n;
+}
+
+# _term_proc: a process's parent, its group, and on Linux the group in front of its terminal, into out[0..2]. `pid` 0 is thoth. 1, or 0 when it is not there.
+fn _term_proc(pid, out) {
+    #ifdef CYRIUS_TARGET_LINUX
+    # /proc and not a call: /proc/self numbers all of them as one pid namespace does, and getpgid has no number that is right on arm64 (docs/architecture/004).
+    var path[40];
+    var b[512];                                       # "pid (name) S ppid pgrp session tty tpgid ..."
+    var k = 4;
+    memcpy(&path, "/proc/self/stat", 16);
+    if (pid > 0) { k = fmt_int_buf(pid, &path + 6); memcpy(&path + 6 + k, "/stat", 6); }
+    var h = sys_open(&path, 0, 0);
+    if (h < 0) { return 0; }
+    var n = sys_read(h, &b, 511);
+    sys_close(h);
+    if (n <= 0) { return 0; }
+    store8(&b + n, 0);
+    var i = n - 1;
+    while ((i > 0) && (load8(&b + i) != 41)) { i = i - 1; }       # the last ')'
+    var f = 2;
+    while (i < n) {
+        if (load8(&b + i) == 32) {
+            f = f + 1;
+            if (f == 4) { store64(out, atoi(&b + i + 1)); }
+            if (f == 5) { store64(out + 8, atoi(&b + i + 1)); }
+            if (f == 8) { store64(out + 16, atoi(&b + i + 1)); return 1; }
+        }
+        i = i + 1;
+    }
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    if (pid == 0) { pid = sys_getpid(); }
+    var mib[16];                                      # N BYTES: CTL_KERN, KERN_PROC, KERN_PROC_PID and the pid, 32 bits each
+    store32(&mib, 1);
+    store32(&mib + 4, 14);
+    store32(&mib + 8, 1);
+    store32(&mib + 12, pid);
+    var ki[648];                                      # one kinfo_proc (_run_tree, src/exec.cyr): the parent at 560, and the group behind it
+    store32(&ki + 564, 0);                            # one that is not there leaves it as it is
+    var len[8];
+    store64(&len, 648);
+    if ((_sysctl_raw(&mib, 4, &ki, &len, 0, 0) < 0) || (load32(&ki + 564) == 0)) { return 0; }
+    store64(out, load32(&ki + 560));
+    store64(out + 8, load32(&ki + 564));
+    return 1;
+    #endif
+    return 0;
+}
+# _term_starter: the process that started thoth's job, and can bring it back: the first one above thoth that is in another group. Not its parent alone: a script
+# that runs thoth is in the job too, and stays when the shell has gone.
+fn _term_starter() {
+    var me[24];
+    var up[24];
+    if (_term_proc(0, &me) == 0) { return 0; }
+    var p = load64(&me);
+    while ((p > 0) && (_term_proc(p, &up) == 1)) {
+        if (load64(&up + 8) != load64(&me + 8)) { return p; }
+        p = load64(&up);
+    }
+    return p;
+}
+
+# term_background (0.63.2): 1 when `fd` is thoth's terminal and another job has it: its shell put thoth in the background. To read there, to drop what was
+# typed or to change the mode is to be stopped, and again each time it is continued: `kill %1` sent a SIGTERM and a SIGCONT, and thoth never looked. So a
+# surface that holds the signals waits instead, for as long as the one is there that can bring it back.
+var _term_parent = 0;             # _term_starter's answer at the start
+var _term_behind = 0;             # what the last look found
+fn term_background(fd) {
+    if ((_term_end_fd < 0) || (term_isatty(fd) == 0)) { return 0; }      # macOS answers TIOCGPGRP for a pipe too
+    var me[24];
+    var front = 0;
+    #ifdef CYRIUS_TARGET_LINUX
+    var fg[8];
+    if (syscall(SYS_IOCTL, fd, 0x540F, &fg) < 0) { return 0; }    # TIOCGPGRP: not a file, a pipe or another session's terminal
+    if (_term_proc(0, &me) == 0) { return 0; }
+    front = load64(&me + 16);
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    var mfg[8];
+    store64(&mfg, 0);
+    if (syscall(SYS_IOCTL, fd, 0x40047477, &mfg) < 0) { return 0; }
+    if (_term_proc(0, &me) == 0) { return 0; }
+    front = load32(&mfg);
+    #endif
+    _term_behind = 0;
+    if ((front <= 0) || (load64(&me + 8) <= 0) || (front == load64(&me + 8))) { return 0; }
+    _term_behind = 1;
+    return 1 - term_left();
+}
+# term_left: 1 when thoth was in the background and the shell that put it there has gone: nobody brings it back, and what is typed is not meant for it.
+fn term_left() {
+    if ((_term_behind == 1) && (_term_starter() != _term_parent)) { return 1; }
+    return 0;
+}
+
+# term_front: once `fd`'s terminal is thoth's: 1, or 0 when it was told to end before, or left.
+fn term_front(fd) {
+    while (term_background(fd) == 1) {
+        if (term_end_seen() != 0) { return 0; }
+        sleep_ms(TERM_ROOM_MS);
+    }
+    if (term_left() == 1) { return 0; }
+    return 1;
+}
+
+# term_lend, term_take_back (0.63.2): around a command that shares the terminal. An interactive shell puts its own group in front, and one that runs its last
+# command in its place (`zsh -ic ls`), or is killed, leaves it there: thoth stood behind a group that was gone, and no key reached anybody, Ctrl-C and Ctrl-Z
+# neither. Only from one that is gone: a shell that has put thoth in the background since has its terminal by right.
+fn _term_fg(fd) {
+    if (term_isatty(fd) == 0) { return 0; }
+    var g[8];
+    store64(&g, 0);
+    #ifdef CYRIUS_TARGET_LINUX
+    syscall(SYS_IOCTL, fd, 0x540F, &g);
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    syscall(SYS_IOCTL, fd, 0x40047477, &g);
+    #endif
+    return load32(&g);
+}
+# term_lend: thoth's group if it is the one in front of `fd`, else 0.
+fn term_lend(fd) {
+    var me[24];
+    if (_term_proc(0, &me) == 0) { return 0; }
+    if (_term_fg(fd) != load64(&me + 8)) { return 0; }
+    return load64(&me + 8);
+}
+fn term_take_back(fd, mine) {
+    var g[8];
+    store64(&g, _term_fg(fd));
+    if ((mine == 0) || (load64(&g) == 0) || (load64(&g) == mine) || (sys_kill(0 - load64(&g), 0) != (0 - 3))) { return 0; }      # ESRCH
+    store64(&g, mine);
+    var kept = term_signal_ignored(22);               # SIGTTOU, which stops one that does this from behind
+    signal_ignore(22);
+    #ifdef CYRIUS_TARGET_LINUX
+    syscall(SYS_IOCTL, fd, 0x5410, &g);
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    syscall(SYS_IOCTL, fd, 0x80047476, &g);
+    #endif
+    if (kept == 0) { signal_default(22); }
+    return 1;
+}
+
+# term_end_last: a surface's last steps begin (its save, its jobs, the session_end hook). Returns the poll their waits are given in place
+# of the surface's, which looks and stops nothing: what is asked for is under way. If no signal began it, a SIGTERM that comes now wants
+# more than that, and ends thoth as it always did there.
+fn _term_end_quiet() { term_end_seen(); return 0; }
+fn term_end_last() {
+    if (term_end_seen() == 0) { _term_end_again(); }
+    return &_term_end_quiet;
+}
+
+# term_end_child: in a child, before its mask is cleared: the default action back for what is held. Ignoring one first drops one that came
+# since the fork: it was sent to thoth's process group, and the second SIGHUP of a closing terminal killed the session_end hook at its start.
+fn term_end_child() {
+    if ((_term_end_mask & TERM_BIT_HUP) != 0) { signal_ignore(1); signal_default(1); }
+    if ((_term_end_mask & TERM_BIT_TERM) != 0) { signal_ignore(SIGTERM); signal_default(SIGTERM); }
+    return 0;
+}
+
+# term_end_release: the default action back for both: a surface that cannot look at them while it waits must not hold them.
+fn term_end_release() {
+    if (_term_end_fd < 0) { return 0; }
+    #ifdef CYRIUS_TARGET_LINUX
+    term_close_signalfd(_term_end_fd, _term_end_mask);
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    term_end_child();
+    sys_close(_term_end_fd);
+    #endif
+    _term_end_fd = 0 - 1;
+    _term_end_mask = 0;
+    _term_end_sig = 0;
     return 0;
 }

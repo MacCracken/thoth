@@ -1136,14 +1136,18 @@ fn tui_status_emit() {
     # tok: omitted until hoosh reports usage (0.10.2, ADR-0010 — never a placeholder).
     if (status_present(SF_TOKENS) == 1) {
         ui_emit(ROLE_FAINT, "  tok ");
-        emit(ui_sgr(ROLE_FG)); ofmt_int(status_ival(SF_TOKENS)); emit(ui_reset());
+        emit(ui_sgr(ROLE_FG)); ofmt_int(status_ival(SF_TOKENS));
+        if (status_state(SF_TOKENS) == SF_PART) { emit("+"); }      # 0.63.2: a reply is missing from it: at least this much
+        emit(ui_reset());
     }
     # cost: omitted until a priced response accumulates (0.10.3, ADR-0010).
     if (status_present(SF_COST) == 1) {
         var _cbuf[24];
         cost_fmt(&_cbuf, status_ival(SF_COST));
         ui_emit(ROLE_FAINT, "  ");
-        emit(ui_sgr(ROLE_GREEN)); emit(&_cbuf); emit(ui_reset());
+        emit(ui_sgr(ROLE_GREEN)); emit(&_cbuf);
+        if (status_state(SF_COST) == SF_PART) { emit("+"); }
+        emit(ui_reset());
     }
     # grants (0.46.0): session grants still acting — omitted at zero; in the accent, because it is authority
     if (status_present(SF_GRANTS) == 1) {
@@ -1723,23 +1727,38 @@ fn _tui_pick_enter() {
 }
 
 # --- the greeting and the probe's answer (0.54.0, M-9) -----------------------------------------------------------------------
-var _tui_greet_rows = 0;      # feed rows when the greeting landed: the rebuild is only for a feed holding nothing else
+var _tui_start_rows = 0;      # feed rows when the start was over: the greeting, and what the start said under it. More, and the operator's lines follow
 var _tui_reprobing = 0;       # 1 while a Ctrl-R waits for its answer
+var TUI_GREET_ROOM = 512;     # feed rows a rewrite wants free: twice what a greeting can take (GREET_ROWS_CAP rows wrapped GREET_SEGS_CAP times, its frame and help)
 
-# _tui_greet_show: the greeting block and the help line, into the feed under OUT_RING.
+# _tui_greet_show: the greeting block and the help line, into the feed under OUT_RING. It is the feed's top until it says how hoosh is.
 fn _tui_greet_show() {
-    var up = GREET_PROBING;
-    if (hoosh_health_pending() == 0) {
-        up = 0;
-        if (hoosh_health() == HOOSH_HEALTH_UP) { up = 1; }
-    }
-    greet_build(up);
+    _tui_greet_emit();
+    if (greet_up() >= GREET_PROBING) { feed_top_set(feed_count()); }
+    _tui_start_rows = feed_count();
+    return 0;
+}
+# _tui_greet_again (0.63.2): the greeting anew, where it stands: what follows it stays. 1 when it was written.
+fn _tui_greet_again() {
+    if ((feed_top() == 0) || ((feed_count() + TUI_GREET_ROOM) > FEED_ROWS)) { return 0; }
+    var m = feed_count();
+    out_mode_set(OUT_RING);
+    _tui_greet_emit();
+    out_mode_set(OUT_FD1);
+    feed_top_replace(m);
+    var by = feed_count() - m;
+    _tui_start_rows = _tui_start_rows + by;
+    if (greet_up() < GREET_PROBING) { feed_top_set(0); }
+    if (_fsearch_active == 1) { fsearch_rescan_moved(by); }    # an open search counts by row, and the user may have stepped back in it
+    return 1;
+}
+fn _tui_greet_emit() {
+    greet_build(greet_up());
     tui_greeting_emit(tui_feed_width(_tui_cols, _tui_show_tree), _tui_feed_rows() - 2);   # -2: the open row + the help line below
     oprintln("");                                                 # an open row between the block and the help line (0.45.3; a bare newline seals a blank feed row — flush alone would not)
     _tui_spaces(greet_help_indent());                              # two tabs in
     ui_emit(ROLE_FAINT, "type a task, or /help. Ctrl-X exits.");   # the first line under the block
     feed_flush_pending();
-    _tui_greet_rows = feed_count();
     return 0;
 }
 
@@ -1756,19 +1775,14 @@ fn _tui_reprobe_note() {
     return 0;
 }
 
-# _tui_probe_land: a slow probe's answer. The greeting is rewritten while it is all the feed holds. Once anything follows it, the
-# greeting stays as it was and a failure is a line of its own, so "checking hoosh" never stands as the last word.
+# _tui_probe_land: a slow probe's answer, written into the greeting. Once the operator's lines follow, the greeting may be out of sight,
+# and a failure is a line of its own too.
 fn _tui_probe_land() {
     if (hoosh_health_land() == 0) { return 0; }
+    var written = _tui_greet_again();
     if (_tui_reprobing == 1) { return _tui_reprobe_note(); }
-    if (feed_count() == _tui_greet_rows) {
-        out_mode_set(OUT_RING);
-        feed_clear();
-        _tui_greet_show();
-        out_mode_set(OUT_FD1);
-        tui_relayout();
-    } elif (hoosh_health() != HOOSH_HEALTH_UP) { _tui_reprobe_note(); }
-    else { tui_relayout(); }
+    if ((hoosh_health() != HOOSH_HEALTH_UP) && ((written == 0) || (feed_count() != _tui_start_rows))) { return _tui_reprobe_note(); }
+    tui_relayout();
     return 0;
 }
 
@@ -2227,11 +2241,10 @@ fn spin_tick() {
 }
 
 # tui_wait_poll (0.52.0, F7): the TUI's half of exec's wait poll (src/exec.cyr), bound by main.cyr for every front end
-# but the window. It does what the 0.44.2 tick did — advance the working indicator — and drains the terminal for Esc
-# through intr_check, which reads stdin ONLY while something armed the poll mode: agent_turn around the tool phase (a
-# model's `shell` call, a pre_tool / post_tool hook, a [verify] run) and _cmd_run_captured around a /run. An Esc there
-# moves the generation this returns and exec stops the command. Nothing is armed for the session hooks, the line REPL
-# or one-shot, so they read nothing here and see a generation that never moves — byte-identical.
+# but the window. It does what the 0.44.2 tick did — advance the working indicator — and reads the keys through
+# intr_check, whose hook is _tui_turn_poll for as long as a line runs (0.60.0), or the session_start hook (0.63.2). An Esc there
+# moves the generation this returns and exec stops the command. Nothing is read for one-shot, which
+# reads nothing here and sees a generation that never moves; the line REPL's hook looks at its signals (src/repl.cyr).
 fn tui_wait_poll() {
     spin_tick();
     intr_check();
@@ -2249,23 +2262,13 @@ fn _tui_net_poll() {
 
 # --- SIGTERM and SIGHUP (0.54.1, S-11) --------------------------------------------------------------------------------------
 # They ended thoth on the spot: raw mode, the alternate screen, the kitty and mouse modes and the bracketed paste all stayed on,
-# and the shell it left behind took no typing. The floor sets no handlers (lib has signal_ignore and signal_default only), so they
-# are blocked for the session and read from a signalfd, as SIGWINCH and SIGINT are. The event loop sees them at once; a wait
-# sees them through the surface poll, which raises the stop, so a turn ends and the loop leaves through its one teardown. A
-# signal someone ignored before starting thoth reaches the fd too: Linux queues a blocked signal, ignored or not. Exit status 128 + the signal.
-var _sigterm_fd = 0 - 1;
-var _tui_term_sig = 0;            # the signal that ended the session, once read
-var TUI_TERM_MASK = 16385;        # bits 0 and 14: signals 1 (HUP) and 15 (TERM)
-fn tui_term_sig() { return _tui_term_sig; }
+# and the shell it left behind took no typing. They are held for the session (term_end_hold, src/term.cyr). The event loop sees one at
+# once; a wait sees it through the surface poll, which raises the stop, so a turn ends and the loop leaves through its one teardown.
+# Exit status 128 + the signal. 0.63.2: the hold outlasts the loop, or a closing terminal's second SIGHUP cost the session_end hook.
 
-# _tui_term_seen: 1 once a signal has asked the session to end. Reads the fd once.
+# _tui_term_seen: 1 once a signal has asked the session to end. Each look raises the stop: a wait may have begun after the first one.
 fn _tui_term_seen() {
-    if (_tui_term_sig != 0) { return 1; }
-    if (_sigterm_fd < 0) { return 0; }
-    if (fd_wait_ready(_sigterm_fd, 0, 0) != 1) { return 0; }
-    var info[128];
-    if (sys_read(_sigterm_fd, &info, 128) != 128) { return 0; }
-    _tui_term_sig = load32(&info);
+    if (term_end_seen() == 0) { return 0; }
     _tui_running = 0;
     intr_signal();
     return 1;
@@ -2276,7 +2279,7 @@ fn _tui_term_seen() {
 # 0.60.0 (gap 13): and when Ctrl-C was pressed at it. A cooked line turns Ctrl-C into SIGINT, which the session blocks; it waited in
 # the signalfd while the prompt waited for a line. Now it is no answer, which refuses, and the line is stopped.
 fn _tui_read_wait() {
-    if ((_sigterm_fd < 0) && (_sigint_fd < 0)) { return 0; }
+    if ((term_end_held() == 0) && (_sigint_fd < 0)) { return 0; }
     while (_tui_term_seen() == 0) {
         if (_tui_sigint_seen() == 1) { if (_tui_turn_live == 1) { _tui_stop(); } return 1; }
         if (fd_wait_ready(0, 0, 100) != 0) { return 0; }
@@ -2968,6 +2971,7 @@ fn tui_relayout() {
 fn _tui_relayout_paint() {
     _tui_read_winsize();
     tui_repaint_body();
+    if (_mpick_active == 1) { _tui_pick_paint_band(); }    # 0.24.0: the picker owns the feed band while open. 0.63.2: here, as a late probe's answer covered it too
     return 0;
 }
 
@@ -3015,6 +3019,25 @@ fn tui_git_refresh() {
     if (git_probe_begin() == 0) { git_probe(); tui_relayout(); }
     return 0;
 }
+# _tui_line_begin / _tui_line_end (0.63.2, out of tui_run_line): the input is live while something runs, a line or the session_start hook.
+fn _tui_line_begin() {
+    _tui_turn_live = 1;
+    _tui_turn_stopped = 0;
+    _tui_queue_full = 0;
+    _tui_turn_h = tui_cur_composer_height();
+    intr_reset();                                # a stop belongs to the line it was asked for
+    intr_check_hook_set(&_tui_turn_poll);
+    spin_begin();                                # show the working indicator for the dispatch window
+    _tui_turn_paint(0);                          # and the input's own words for a turn: it was painted for the prompt just before
+    return 0;
+}
+fn _tui_line_end() {
+    spin_end();                                  # stop the indicator (the caller's relayout repaints the input)
+    intr_check_hook_set(0);
+    _tui_turn_live = 0;
+    out_mode_set(OUT_FD1);                        # stop capturing before any chrome paints
+    return 0;
+}
 fn tui_run_line(line) {
     feed_scroll_set(0);                          # a new turn jumps back to the newest output
     out_mode_set(OUT_RING);                      # capture dispatch output into the feed ring
@@ -3024,19 +3047,10 @@ fn tui_run_line(line) {
     # 0.60.0 (gap 13): the terminal stays RAW, and the input stays live: every wait reads keys through _tui_turn_poll. It dropped to
     # cooked here for the gate's y/n, which its bracket now does for itself (tui_confirm_begin), and in cooked mode a typed key was
     # echoed over the frame and then thrown away, and Ctrl-C was a signal nothing read.
-    _tui_turn_live = 1;
-    _tui_turn_stopped = 0;
-    _tui_queue_full = 0;
-    _tui_turn_h = tui_cur_composer_height();
-    intr_reset();                                # a stop belongs to the line it was asked for
-    intr_check_hook_set(&_tui_turn_poll);
-    spin_begin();                                # show the working indicator for the dispatch window
-    _tui_turn_paint(0);                          # and the input's own words for a turn: it was painted for the prompt just before
+    _tui_line_begin();
     var keep = dispatch(line);
-    spin_end();                                  # stop the indicator (the caller's relayout repaints the input)
-    intr_check_hook_set(0);
-    _tui_turn_live = 0;
-    out_mode_set(OUT_FD1);                        # stop capturing before any chrome paints
+    _tui_line_end();
+    _tui_term_seen();                            # 0.63.2: a wait inside the line may have taken the signal, and nothing would wake the event loop for it
     _tui_git_due = 1;                            # the turn may have changed the worktree (/run, agentic edit); 0.53.3 (M-3): probed once the prompt is back (tui_git_refresh) — refresh git for the status bar (the following tui_relayout repaints it)
     if (term_raw(0) < 0) { return 0; }           # couldn't re-enter raw -> end the session cleanly
     feed_flush_pending();                        # seal a trailing un-newlined dispatch line
@@ -3083,9 +3097,11 @@ fn _tui_sigint_seen() {
     return 0;
 }
 
-# _tui_stop: the line was asked to stop. The turn sees it at its next look, and a running command is stopped by its wait.
+# _tui_stop: the line was asked to stop. The turn sees it at its next look, and a running command is stopped by its wait. Each press is a
+# stop (0.63.2): only the first one was, and one read before a wait began left that wait with nothing that could end it.
 fn _tui_stop() {
-    if (_tui_turn_stopped == 0) { _tui_turn_stopped = 1; intr_signal(); }
+    _tui_turn_stopped = 1;
+    intr_signal();
     return 0;
 }
 
@@ -3210,11 +3226,16 @@ fn _tui_queue_to_input() {
     return 1;
 }
 
-# _tui_submit: run a line, then what was queued while it ran, as if each were typed when the last one ended. A line that was
-# stopped hands the queue back to the input instead. Returns dispatch's keep-going flag.
+# _tui_submit: run a line, then what was queued while it ran. Returns dispatch's keep-going flag.
 fn _tui_submit(line) {
     var keep = tui_run_line(line);
     _tui_after_line(keep);
+    return _tui_queue_run(keep);
+}
+
+# _tui_queue_run: what was queued while the last line ran, as if each were typed when the one before it ended. One that was stopped hands
+# the queue back to the input instead.
+fn _tui_queue_run(keep) {
     while ((keep == 1) && (_tui_running == 1) && (_tui_turn_stopped == 0) && (steer_count() > 0)) {
         var next = steer_take_next();
         if (next != 0) {
@@ -3247,7 +3268,7 @@ fn _tui_after_line(keep) {
         feed_flush_pending();
         out_mode_set(OUT_FD1);
     }
-    if (sess_persist_broke() == 1) {     # 0.24.2: a conversation-file save failed mid-session -> announce ONCE
+    if ((sess_persist_broke() == 1) && (_tui_running == 1) && (keep != 0)) {     # 0.24.2: a conversation-file save failed mid-session -> announce ONCE. Leaving: sess_persist_finish says it
         sess_persist_broke_ack();
         out_mode_set(OUT_RING);
         ui_emit(ROLE_FAINT, "session file: write failed — resume disabled for this session");
@@ -3300,7 +3321,7 @@ var _events_ok = 0;           # 1 if the epoll multiplex is up (else a bare bloc
 # top-level `var`s of one name ONE variable, silently. `thoth --events` with no task opens this TUI with events on:
 # tui_events_init sized the shared buffer at 64 bytes and every event line was then built into it (a 379-byte
 # `tool_call` line, measured in a pty), over `_winch_drain` and whatever the heap held after it.
-var _tui_epoll_buf = 0;       # epoll_wait output: maxevents * 12 (packed epoll_event)
+var _tui_epoll_buf = 0;       # epoll_wait output: maxevents * EPOLL_EVENT_SIZE
 var _winch_drain = 0;         # 128-byte signalfd_siginfo drain buffer
 
 # tui_events_init: open the WINCH signalfd, create the epoll instance, and register
@@ -3330,8 +3351,7 @@ fn tui_events_init() {
     if (_winch_drain == 0) { _winch_drain = alloc(128); }
     sys_epoll_ctl(_epfd, EPOLL_CTL_ADD, 0, epoll_event_new(EPOLLIN, 0));            # stdin, data=0
     sys_epoll_ctl(_epfd, EPOLL_CTL_ADD, _winch_fd, epoll_event_new(EPOLLIN, _winch_fd));
-    _sigterm_fd = term_open_signalfd(TUI_TERM_MASK);   # 0.54.1 (S-11): failing leaves today's behaviour, the default action
-    if (_sigterm_fd >= 0) { sys_epoll_ctl(_epfd, EPOLL_CTL_ADD, _sigterm_fd, epoll_event_new(EPOLLIN, _sigterm_fd)); }
+    if (term_end_held() == 1) { sys_epoll_ctl(_epfd, EPOLL_CTL_ADD, term_end_fd(), epoll_event_new(EPOLLIN, term_end_fd())); }   # 0.54.1 (S-11)
     return 1;
     #endif
 }
@@ -3373,12 +3393,13 @@ fn tui_wait_event() {
     if ((_tui_ctrlc_at != 0) && (tmo < 0)) { tmo = 250; }        # 0.60.0: Ctrl-C's question lapses on its own
     var n = sys_epoll_wait(_epfd, _tui_epoll_buf, 3, tmo);
     if ((n == 0) && (tmo >= 0)) { return EV_TICK; }
-    if (n <= 0) { return EV_KEY; }                      # EINTR/spurious -> attempt a read
+    if (n == (0 - 4)) { return EV_TICK; }               # 0.63.2: stopped and continued: no key waits, and a read for one saw no signal and no new size
+    if (n <= 0) { return EV_KEY; }                      # no wait to be had -> attempt a read
     var i = 0;
     var winch = 0;
     while (i < n) {
-        var d = load64(_tui_epoll_buf + i * 12 + 4);    # data @ +4
-        if (d == _sigterm_fd) { return EV_TERM; }
+        var d = epoll_event_data(_tui_epoll_buf + i * EPOLL_EVENT_SIZE);    # 0.63.2: read as x86_64 packs it, aarch64 never saw a resize or a signal at rest
+        if (d == term_end_fd()) { return EV_TERM; }
         if (d == _winch_fd) { winch = 1; }
         i = i + 1;
     }
@@ -3397,7 +3418,7 @@ fn tui_drain_winch() {
     return 0;   # off Linux: no WINCH signalfd was opened — nothing to drain
 }
 
-# tui_events_teardown: close both signalfds (restoring the thread signal mask) and the
+# tui_events_teardown: close the loop's own signalfds (restoring the thread signal mask) and the
 # epoll fd. Also fixes the 0.9.0/0.9.1 leak where the SIGINT signalfd was opened but
 # never closed (its SIG_BLOCK persisted after the TUI exited).
 fn tui_events_teardown() {
@@ -3408,7 +3429,6 @@ fn tui_events_teardown() {
     #ifdef CYRIUS_TARGET_LINUX
     if (_winch_fd >= 0) { term_close_signalfd(_winch_fd, term_sigmask_winch()); _winch_fd = 0 - 1; }
     if (_sigint_fd >= 0) { term_close_signalfd(_sigint_fd, 2); _sigint_fd = 0 - 1; }
-    if (_sigterm_fd >= 0) { term_close_signalfd(_sigterm_fd, TUI_TERM_MASK); _sigterm_fd = 0 - 1; }
     if (_epfd >= 0) { file_close(_epfd); _epfd = 0 - 1; }
     return 0;
     #endif
@@ -3525,12 +3545,49 @@ fn _tui_mouse_click() {
     return 0;
 }
 
+# _tui_probes_begin: is hoosh there, and what does git say. 0.54.0 (M-9): the probe seeds the status-bar dot and no longer holds the first
+# frame. Off the event loop nothing would collect its answer, so that floor keeps the blocking probe.
+fn _tui_probes_begin() {
+    if (_events_ok == 1) { hoosh_health_begin(); } else { hoosh_health_probe(); }
+    if ((_events_ok == 0) || (git_probe_begin() == 0)) { git_probe(); }   # 0.54.1: the walk stays off the first frame too (1.2 s at 100k files)
+    return 0;
+}
+
+# _tui_session_start (0.63.2): the session_start hook, run as a line is: the input is live, Esc and Ctrl-C stop it, what is entered waits in
+# the queue, and its report lands in the feed, under the greeting. It ran before the alternate screen, which covered all it said, over a
+# blank terminal where nothing stopped it but the end of thoth. Then the probes, whose answer the hook may have changed, and the queue.
+fn _tui_session_start() {
+    out_mode_set(OUT_RING);
+    _tui_line_begin();
+    _tui_turn_poll();                              # what was typed before the hook began: words wait, and an Esc among it is no stop of it
+    _tui_turn_stopped = 0;
+    if (_tui_running == 1) {
+        spin_label_set("[hook session_start]");
+        hooks_session_start();
+        feed_flush_pending();
+    }
+    _tui_line_end();
+    greet_hook_set(0);
+    if (_tui_running == 0) { return 0; }           # told to end, or the terminal is gone: nothing queued is run
+    _tui_start_rows = feed_count();
+    _tui_probes_begin();
+    _tui_read_winsize();                           # a new size waits for the loop, and the greeting is laid out here
+    _tui_greet_again();
+    tui_relayout();
+    if (_tui_queue_run(1) == 0) { _tui_running = 0; }
+    else { tui_relayout(); tui_git_refresh(); }
+    return 0;
+}
+
 # tui_loop: the T2 front-end. Alt-screen + raw mode + the pinned-status / self-managed
 # feed / raw-composer layout. Falls back to repl_loop if the tty isn't usable. This
 # is interactive terminal control — verify on a live TTY (`--tier=rich`), not piped.
 fn tui_loop() {
+    # The signals first: whatever the session starts with goes below them, so that none of it is cut off by one.
+    term_end_hold();                               # 0.54.1 (S-11); 0.63.2: before the terminal is touched. Failing leaves them their default action
     if (term_isatty(0) == 0) { return repl_loop(); }
     if (term_raw(0) < 0) {                         # no raw mode -> degrade to the REPL
+        if ((term_end_seen() != 0) || (term_left() == 1)) { return 0; }    # 0.63.2: in the background, and told to end there
         if (term_too_old() == 1) { emit_err("thoth: the full-screen interface needs agnos 1.57.18 or later; this is the line REPL\n"); }
         return repl_loop();
     }
@@ -3563,6 +3620,7 @@ fn tui_loop() {
     read_wait_hook_set(&_tui_read_wait);          # 0.54.1: and a cooked answer does not outwait SIGTERM
     read_reader_hook_set(&_tui_read_answer);      # 0.61.0: and an answer is read raw, with the feed above it scrollable
     _events_ok = tui_events_init();      # the stdin + SIGWINCH epoll multiplex (instant resize; 0 on agnos)
+    if ((_events_ok == 0) && (term_end_seen() == 0)) { term_end_release(); }   # 0.63.2: a bare read of the keys would never look at them
     term_alt_enter();
     tui_kitty_enable();                           # 0.11.9: Shift+Enter via the kitty keyboard protocol
     tui_bpaste_enable();                          # 0.17.0: bracketed paste (multi-line paste -> composer)
@@ -3592,10 +3650,9 @@ fn tui_loop() {
     # local hoosh answered -> "READY", masking that the user's config never loaded); greet_build states the
     # config source honestly, plus 0.43.2's legacy-file, 0.43.3's two-layer and 0.43.5's unknown-key notes.
     _tui_read_winsize();
-    # 0.54.0 (M-9): the probe seeds the status-bar dot and no longer holds the first frame. Off the event loop nothing would
-    # collect its answer, so that floor keeps the blocking probe.
-    if (_events_ok == 1) { hoosh_health_begin(); } else { hoosh_health_probe(); }
-    if ((_events_ok == 0) || (git_probe_begin() == 0)) { git_probe(); }   # 0.54.1: the walk stays off the first frame too (1.2 s at 100k files)
+    var hook = hooks_session_start_set();          # 0.63.2: it runs once the frame is up, and what it started or changed is asked after it
+    greet_hook_set(hook);
+    if (hook == 0) { _tui_probes_begin(); }
     _tui_greet_show();
     # 0.38.6: announce a lost SIGINT guard rather than faking it. `tty_open_signalfd`
     # is what blocks SIGINT for the session; if it failed (EMFILE / ENOMEM) SIGINT is
@@ -3614,9 +3671,12 @@ fn tui_loop() {
     # (0.24.2's "resumed N messages …" feed line moved into the greeting box's session row at 0.48.0, and 0.11.2's
     # "input history: …" line into its history row at 0.50.1 — greet_build, bound above)
     feed_flush_pending();
+    _tui_start_rows = feed_count();
     out_mode_set(OUT_FD1);
     _tui_running = 1;
+    _tui_term_seen();                              # 0.63.2: one that a wait above has taken leaves nothing for the event loop to wake for
     tui_relayout();
+    if ((hook == 1) && (_tui_running == 1)) { _tui_session_start(); }
     while (_tui_running == 1) {
         # wait on stdin + the SIGWINCH signalfd (instant resize); EV_KEY -> read a key.
         var ev = EV_KEY;
@@ -3625,7 +3685,6 @@ fn tui_loop() {
             tui_drain_winch();
             frame_clear();                 # geometry changed; full repaint at the new size
             tui_relayout();
-            if (_mpick_active == 1) { _tui_pick_paint(); }         # 0.24.0: the picker owns the feed band while open
         } elif (ev == EV_TICK) {
             if ((_tui_ctrlc_at != 0) && (_tui_ctrlc_asked(clock_now_ms()) == 0)) { _tui_ctrlc_at = 0; tui_draw_composer(); }   # 0.60.0: the question lapsed
             _tui_probe_land();

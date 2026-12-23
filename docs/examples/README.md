@@ -79,12 +79,15 @@ their own names and thoth's actions under reserved ones: `thoth_run`, `thoth_wri
 
 ```sh
 thoth --json 'summarize the changes' | jq -r .response     # one JSON object per turn
-thoth --json 'summarize' | jq '{model, turns, tokens, cost}'
+thoth --json 'summarize' | jq '{model, turns, tokens, cost, uncounted}'
 source <(thoth --completion bash)                          # tab-complete thoth's flags
 ```
 
-The `--json` envelope is `{response, model, turns, tokens?, cost?, finish_reason?, reply_cut?, elapsed_ms}`. The marked
-fields appear only when known, never faked: `finish_reason` is the provider's word (`"length"` means the reply hit its output ceiling, or that the
+The `--json` envelope is `{response, model, turns, tokens?, cached_tokens?, cost?, uncounted?, finish_reason?, reply_cut?, elapsed_ms}`.
+The marked fields appear only when known, never faked. `tokens`, `cached_tokens` and `cost` are for the whole turn, delegates included, and are left out
+when a reply came with no token count: what the others add up to is a part. `uncounted` says how many had none, so a script that holds `tokens`
+or `cost` to a limit looks at it first. `cost` is left out as well when a reply had no price. `turn_end` in `--events` has `tokens`, `cached_tokens` and `uncounted`
+by the same rule. `finish_reason` is the provider's word (`"length"` means the reply hit its output ceiling, or that the
 model's context window was full), and
 `reply_cut` says thoth kept only part of a very long one. A turn thoth
 stopped itself prints the same object with an empty `response`, plus `stopped` (`budget`, `iterations`

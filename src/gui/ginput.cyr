@@ -251,51 +251,34 @@ fn gclose_reset() { _gclose_req = 0; return 0; }        # tests only — the win
 
 # --- SIGHUP, SIGINT and SIGTERM (0.63.1) ---------------------------------------------------------------------------
 # A Ctrl-C in the terminal that started the window, that terminal closing, or a kill ended it on the spot: over setu its shared buffer
-# stayed in /dev/shm until a reboot, and on Wayland too the session_end hook and the session's last write never ran. As in the TUI
-# (src/tui.cyr, 0.54.1) they are blocked and read from a signalfd, at each look the window takes at its events, and are a close request.
-# The first one lifts the block, so a second ends the process at once. A child starts with none blocked (_exec_child_signals_reset).
-var _gsig_fd = 0 - 1;
-var _gsig_mask = 0;
-var _gsig_got = 0;                # the signal that closed the window: the exit status is 128 more, as the TUI's
-# gsig_hold: from here on they are read. One that was ignored when thoth started stays so (`nohup thoth gui`): blocked, it would be queued.
+# stayed in /dev/shm until a reboot, and on Wayland too the session_end hook and the session's last write never ran. They are held, and
+# each look the window takes at its events reads them: one is a close request. A child starts with none held (_exec_child_signals_reset).
+# 0.63.2: SIGHUP and SIGTERM are the terminal front ends' own hold (term_end_hold, src/term.cyr), with its rule for a second one: `timeout`
+# sends SIGTERM twice at once, and the second ended the window before its hook had run.
+var _gsig_int = 0;                # 1 when a Ctrl-C closed the window
+# gsig_hold: from here on they are read. A SIGINT that was ignored when thoth started stays so, as the other two do.
 fn gsig_hold() {
-    #ifdef CYRIUS_TARGET_LINUX
-    var nr = 13;                                          # rt_sigaction
-    #ifdef CYRIUS_ARCH_AARCH64
-    nr = 134;
-    #endif
-    var i = 0;
-    while (i < 3) {
-        var sig = load8("\x01\x02\x0f" + i);
-        var act[32];                                      # N BYTES: the kernel's struct, whose first word is the handler; 1 is SIG_IGN
-        store64(&act, 1);
-        syscall(nr, sig, 0, &act, 8);
-        if (load64(&act) != 1) { _gsig_mask = _gsig_mask | (1 << (sig - 1)); }
-        i = i + 1;
-    }
-    if (_gsig_mask != 0) { _gsig_fd = term_open_signalfd(_gsig_mask); }
-    #endif
+    term_end_hold();
+    if (term_signal_ignored(SIGINT) == 0) { term_sigint_hold(); }
     return 0;
 }
-# gsig_release: what has come is read, and SIGINT and SIGTERM have their default action back, so that a second one ends thoth at once. SIGHUP does not: a terminal
-# that closes sends one, and its shell's end sends another, which may be a while after.
+# gsig_release: SIGINT has its default action back, so that a second Ctrl-C ends thoth at once.
 fn gsig_release() {
-    if (_gsig_fd < 0) { return 0; }
-    var info[128];                                        # N BYTES: one signalfd_siginfo
-    while (fd_wait_ready(_gsig_fd, 0, 0) == 1) {
-        if (sys_read(_gsig_fd, &info, 128) != 128) { break; }
-        _gsig_got = load32(&info);
-    }
-    term_close_signalfd(_gsig_fd, _gsig_mask & 0x4002);
-    _gsig_fd = 0 - 1;
+    if (term_sigint_drain() == 1) { _gsig_int = 1; }
+    term_sigint_release();
     return 0;
 }
 # gsig_look: one that came closes the window.
 fn gsig_look() {
-    if (_gsig_fd < 0) { return 0; }
-    if (fd_wait_ready(_gsig_fd, 0, 0) != 1) { return 0; }
-    gsig_release();
-    gclose_request();
+    var s = term_end_seen();
+    if (term_sigint_take() == 1) { _gsig_int = 1; s = SIGINT; }
+    if (s != 0) { gsig_release(); gclose_request(); }
+    return 0;
+}
+# gsig_status: the exit status: 128 more than the signal that closed the window, as the TUI's, or 0.
+fn gsig_status() {
+    if (term_end_seen() != 0) { return 128 + term_end_seen(); }
+    if (_gsig_int == 1) { return 128 + SIGINT; }
     return 0;
 }
 

@@ -8,12 +8,18 @@
 # default action takes the process. SIGINT is now held for the session (term_sigint_hold) and read at every check of the interrupt
 # seam, where it stops the turn, the command or the request in flight, as Esc does in the TUI. At the prompt a second press within two
 # seconds leaves, and Ctrl-D still does at once. Where it cannot be held (AGNOS, whose console sends no SIGINT) nothing changes.
+#
+# SIGTERM and SIGHUP (0.63.2) are held beside it (term_end_hold). Either stops what runs, as Ctrl-C does, answers no question, and leaves: no
+# further line is read, one that waits in a pipe included, and main saves, stops the jobs and runs the session_end hook.
 var REPL_INT_MS = 2000;
 var _repl_int_at = 0;             # when Ctrl-C at the prompt asked to be pressed again, or 0
+var _repl_int = 0;                # 1 when a Ctrl-C ended the read of a line
 
-# _repl_poll: the interrupt seam's hook for the session: a SIGINT since the last look is a stop.
+# _repl_poll: the interrupt seam's hook for the session: a SIGINT since the last look is a stop. So is each look once thoth was told to end:
+# a wait that begins after the first one ends too.
 fn _repl_poll() {
     if (term_sigint_take() == 1) { intr_signal(); }
+    if (term_end_seen() != 0) { intr_signal(); }
     return intr_pending();
 }
 # _repl_net_poll: a network wait's tick (netwait.cyr): the same look, so a request that hangs is stopped too.
@@ -21,55 +27,67 @@ fn _repl_net_poll() {
     intr_check();
     return intr_seq();
 }
+# _repl_refill: read_line's hook: waits until fd 0 has something, in steps, so that a signal is seen while a line is awaited. 1 when one came.
+fn _repl_refill() {
+    while (term_end_seen() == 0) {
+        if (term_sigint_take() == 1) { intr_signal(); _repl_int = 1; return 1; }
+        if (term_left() == 1) { return 1; }                     # 0.63.2: the end, as a closed terminal is
+        var r = fd_wait_ready(0, 0, 200);
+        if ((r != 0) && (r != (0 - 4))) {
+            if (term_background(0) == 0) { return 0; }          # a line, the end, or an error read_line reports
+            sleep_ms(200);                                      # what is typed is the shell's, and a read would stop thoth past any signal
+        }
+    }
+    return 1;
+}
 # _repl_read_wait: read_line_prompt's hook (the gate's y/N, ask_user's question): Ctrl-C there is no answer, which refuses, and a stop.
 fn _repl_read_wait() {
-    if (read_line_carry() > 0) { return 0; }
-    while (1 == 1) {
-        if (term_sigint_take() == 1) { intr_signal(); println(""); return 1; }
-        if (fd_wait_ready(0, 0, 200) != 0) { return 0; }
-    }
-    return 0;
+    if ((read_line_carry() > 0) && (term_end_seen() == 0)) { return 0; }
+    if (_repl_refill() == 0) { return 0; }
+    oprintln("");
+    return 1;
 }
 fn _repl_prompt() { emit(ui_sgr(ROLE_ACCENT)); emit("{(o> "); emit(ui_reset()); return 0; }
 
-# _repl_read: the next line, or -1 at its end. While SIGINT is held, waits for one in steps, so a Ctrl-C at the prompt is seen: the
-# terminal has already dropped what was typed on that line, so the prompt is drawn again; a second within REPL_INT_MS leaves.
-fn _repl_read(buf, cap, held) {
-    if (held == 0) { return read_line(buf, cap); }
-    var ready = 0;
-    if (read_line_carry() > 0) { ready = 1; }
-    while (ready == 0) {
-        if (term_sigint_take() == 1) {
-            var now = clock_now_ms();
-            if ((_repl_int_at != 0) && (now >= _repl_int_at) && ((now - _repl_int_at) < REPL_INT_MS)) { println(""); return 0 - 1; }
-            _repl_int_at = now;
-            if (_repl_int_at == 0) { _repl_int_at = 1; }
-            println("");
-            ui_emit(ROLE_FAINT, "  press Ctrl-C again to exit · Ctrl-D exits"); println("");
-            _repl_prompt();
-        }
-        if (fd_wait_ready(0, 0, 200) != 0) { ready = 1; }   # a line, the end, or an error read_line reports
+# _repl_read: the next line, or -1 at its end, and when thoth was told to end. A Ctrl-C at the prompt: the terminal has already dropped what
+# was typed on that line, so the prompt is drawn again; a second within REPL_INT_MS leaves.
+fn _repl_read(buf, cap) {
+    while (term_end_seen() == 0) {
+        _repl_int = 0;
+        if (term_isatty(0) == 1) { read_line_whole(); }         # also of half an answer to the last question
+        var n = read_line(buf, cap);
+        if (_repl_int == 0) { _repl_int_at = 0; return n; }
+        var now = clock_now_ms();
+        if ((_repl_int_at != 0) && (now >= _repl_int_at) && ((now - _repl_int_at) < REPL_INT_MS)) { oprintln(""); return 0 - 1; }
+        _repl_int_at = now;
+        if (_repl_int_at == 0) { _repl_int_at = 1; }
+        oprintln("");
+        ui_emit(ROLE_FAINT, "  press Ctrl-C again to exit · Ctrl-D exits"); oprintln("");
+        _repl_prompt();
     }
-    var n = read_line(buf, cap);
-    _repl_int_at = 0;
-    return n;
+    return 0 - 1;
 }
 
 fn repl_loop() {
     var line[4096];
     var running = 1;
+    # The signals first: whatever the session starts with goes below them, so that none of it is cut off by one.
     var held = term_sigint_hold();
+    if (term_end_hold() == 1) { held = 1; }
     if (held == 1) {
         intr_check_hook_set(&_repl_poll);
         net_poll_set(&_repl_net_poll);
         read_wait_hook_set(&_repl_read_wait);
+        read_line_refill_set(&_repl_refill);
+        term_end_writes(1);
     }
+    hooks_session_start();                                # 0.63.2: from here, so that Ctrl-C stops the hook and not thoth
     while (running == 1) {
         _repl_prompt();
-        var n = _repl_read(&line, 4096, held);
+        var n = _repl_read(&line, 4096);
         if (n == (0 - 1)) {
             running = 0;
-            println("");
+            oprintln("");
         } else {
             if (n > 0) {
                 var stored = inhist_push(&line, n);          # 0.27.0: record the submitted input (line-mode history parity)
@@ -78,20 +96,21 @@ fn repl_loop() {
                 if (dispatch(&line) == 0) { running = 0; }
                 if (sess_persist_broke() == 1) {   # 0.24.2: a conversation-file save failed mid-session -> announce ONCE
                     sess_persist_broke_ack();
-                    ui_emit(ROLE_FAINT, "session file: write failed — resume disabled for this session"); println("");
+                    ui_emit(ROLE_FAINT, "session file: write failed — resume disabled for this session"); oprintln("");
                 }
                 if (inhist_persist_broke() == 1) {   # 0.27.0: a history-file save failed mid-session -> announce ONCE
                     inhist_persist_broke_ack();
-                    ui_emit(ROLE_FAINT, "input history: write failed — persistence disabled for this session"); println("");   # 0.50.1: the TUI's wording (one line on the three surfaces)
+                    ui_emit(ROLE_FAINT, "input history: write failed — persistence disabled for this session"); oprintln("");   # 0.50.1: the TUI's wording (one line on the three surfaces)
                 }
                 if (toolpin_store_broke() == 1) {    # 0.51.0 (F6): a pin-store write failed mid-session -> announce ONCE
                     toolpin_store_broke_ack();
-                    ui_emit(ROLE_RED, "tool pins: store write failed — pins are session-scoped from here"); println("");
+                    ui_emit(ROLE_RED, "tool pins: store write failed — pins are session-scoped from here"); oprintln("");
                 }
             }
         }
     }
     if (held == 1) {
+        read_line_refill_set(0);
         read_wait_hook_set(0);
         net_poll_set(0);
         intr_check_hook_set(0);

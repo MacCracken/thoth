@@ -282,7 +282,7 @@ fn git_probe_begin() {
     var pid = fork_safe();        # 0.56.2: with the allocator's locks held across it. A network worker may be holding one, and the child walks on this heap
     if (pid < 0) { sys_close(rd); sys_close(wr); return 0; }
     # 0.63.1: the signals a surface holds were held in this child too, so in a large repository it walked on after thoth had ended, deaf to all but SIGKILL.
-    if (pid == 0) { _proc_child_guard(ppid); _git_child(rd, wr); }
+    if (pid == 0) { _proc_child_guard(ppid); term_end_child(); _git_child(rd, wr); }
     sys_close(wr);
     sys_fcntl(rd, F_SETFL, _fd_o_nonblock());
     _git_job_pid = pid;

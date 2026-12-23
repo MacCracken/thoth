@@ -479,10 +479,24 @@ fn _state_reason_row() {
     return 0;
 }
 
-# _state_uncounted_tail (0.63.1): the end of the tokens and the cost row: how many responses came with no count, and are in neither.
-fn _state_uncounted_tail() {
-    if (session_uncounted() > 0) { ui_emit(ROLE_FAINT, " — "); ofmt_int(session_uncounted()); ui_emit(ROLE_FAINT, " uncounted response(s) omitted"); }
+# _state_hooks_row: the configured hooks. `runs` 0: this target has no shell to run one (AGNOS), so none of them does. 0.44.2 said so of
+# pre_tool, whose deny is then not there; 0.63.2 says it of all four.
+fn _state_hooks_row(runs) {
+    ui_label("  hooks   : ");
+    if (config_hook_session_start() != 0) { emit("session_start "); }
+    if (config_hook_pre_tool() != 0) { if (runs == 1) { ui_emit(ROLE_ACCENT, "pre_tool(blocking) "); } else { emit("pre_tool "); } }
+    if (config_hook_post_tool() != 0) { emit("post_tool "); }
+    if (config_hook_session_end() != 0) { emit("session_end "); }
+    if (runs == 0) { ui_emit(ROLE_RED, "— NOT RUNNING: no shell on this target"); }
+    if (hooks_fired() > 0) { emit("— "); ofmt_int(hooks_fired()); emit(" fired"); }
+    if (hooks_blocked() > 0) { ui_emit(ROLE_RED, ", "); ofmt_int(hooks_blocked()); ui_emit(ROLE_RED, " blocked"); }
     oprintln("");
+    return 0;
+}
+
+# _uncounted_tail (0.63.1): the end of a tokens or a cost row: how many responses came with no count, and are in neither.
+fn _uncounted_tail() {
+    if (session_uncounted() > 0) { ui_emit(ROLE_FAINT, " — "); ofmt_int(session_uncounted()); ui_emit(ROLE_FAINT, " uncounted response(s) omitted"); }
     return 0;
 }
 
@@ -612,10 +626,13 @@ fn cmd_state() {
         ofmt_int(status_ival(SF_TOKENS)); ui_emit(ROLE_MUTED, " total (hoosh usage, this session)");
         if (session_cached_tokens() > 0) { ui_emit(ROLE_MUTED, ", "); ofmt_int(session_cached_tokens()); ui_emit(ROLE_MUTED, " of them from the provider's cache"); }
     }
-    _state_uncounted_tail();
+    _uncounted_tail(); oprintln("");
     ui_label("  cost    : ");
+    var _nopr = status_ival2(SF_COST);
+    var _pm = _hoosh_model();
     if (status_present(SF_COST) == 0) {
-        if (status_ival2(SF_COST) > 0) { ui_emit(ROLE_FAINT, "(unpriced — add [pricing.<model>] for the active model in .thoth/config.cyml)"); }
+        if ((config_price_input(_pm) >= 0) && (config_price_output(_pm) >= 0)) { ui_emit(ROLE_FAINT, "(none yet)"); }     # 0.63.2: its price is there already
+        elif (_nopr > 0) { ui_emit(ROLE_FAINT, "(unpriced — add [pricing.<model>] for the active model in .thoth/config.cyml)"); _nopr = 0; }
         else { ui_emit(ROLE_FAINT, "(none yet — add [pricing.<model>] in .thoth/config.cyml to price usage)"); }
     } else {
         var _cbuf[24];
@@ -623,11 +640,9 @@ fn cmd_state() {
         emit(&_cbuf);
         if (session_cost_gateway_count() > 0) { ui_emit(ROLE_MUTED, " total (with the gateway's figure, this session)"); }   # 0.54.3
         else { ui_emit(ROLE_MUTED, " total ([pricing], this session)"); }
-        if (status_ival2(SF_COST) > 0) {
-            ui_emit(ROLE_FAINT, " — "); ofmt_int(status_ival2(SF_COST)); ui_emit(ROLE_FAINT, " unpriced response(s) omitted");
-        }
     }
-    _state_uncounted_tail();
+    if (_nopr > 0) { ui_emit(ROLE_FAINT, " — "); ofmt_int(_nopr); ui_emit(ROLE_FAINT, " unpriced response(s) omitted"); }
+    _uncounted_tail(); oprintln("");
     ui_label("  git     : ");
     if (status_present(SF_GIT) == 0) { ui_emit(ROLE_FAINT, "absent (no git/.sit repo at the working directory)"); oprintln(""); }
     else {
@@ -711,22 +726,7 @@ fn cmd_state() {
         }
         oprintln("");
     }
-    if (config_hooks_any() == 1) {
-        ui_label("  hooks   : ");
-        # 0.44.2: on a target with no shell a configured hook CANNOT RUN, and this row used to claim
-        # `pre_tool(blocking)` in accent anyway — a capability reported present while its seam is absent.
-        var hooks_runnable = shell_supported();
-        if (config_hook_session_start() != 0) { emit("session_start "); }
-        if (config_hook_pre_tool() != 0) {
-            if (hooks_runnable == 1) { ui_emit(ROLE_ACCENT, "pre_tool(blocking) "); }
-            else { ui_emit(ROLE_RED, "pre_tool(NOT RUNNING - no shell on this target) "); }
-        }
-        if (config_hook_post_tool() != 0) { emit("post_tool "); }
-        if (config_hook_session_end() != 0) { emit("session_end "); }
-        if (hooks_fired() > 0) { emit("— "); ofmt_int(hooks_fired()); emit(" fired"); }
-        if (hooks_blocked() > 0) { ui_emit(ROLE_RED, ", "); ofmt_int(hooks_blocked()); ui_emit(ROLE_RED, " blocked"); }
-        oprintln("");
-    }
+    if (config_hooks_any() == 1) { _state_hooks_row(shell_supported()); }
     if (config_ask_enabled() == 1) {
         # 0.44.0 (T4-1): this row's real job is naming WHICH SURFACE can answer. The tool is advertised
         # to the model wherever it is enabled, but a question is only answerable where a human can be
@@ -1301,7 +1301,7 @@ fn cmd_save(line) {
         ui_emit(ROLE_FAINT, "nothing to save — no feed scrollback and no conversation yet"); oprintln(""); return 0;
     }
     if (_save_buf == 0) { _save_buf = alloc(SAVE_BUF); }
-    var fd = file_open(fs_path(path), O_WRONLY | O_CREAT | O_TRUNC, 0x1A4);   # 0644, like the -o tee
+    var fd = file_open_anew(fs_path(path), 0x1A4);   # 0644, like the -o tee
     # 0.45.0: `path` is the operator's argument — typed, or a repo-local [alias] expansion — and a filename can hold a
     # control byte, so every result line below names it through the LABEL sanitiser; the file is opened with the raw bytes.
     if (fd < 0) { ui_emit(ROLE_RED, "could not open "); emit_clean_line(path); ui_emit(ROLE_FAINT, " for writing"); oprintln(""); return 0; }
@@ -1732,7 +1732,7 @@ fn _write_incomplete_note(path, rc, want) {
 # reached. Returns -1 when the open failed (the file as it was), else the bytes written: len, or fewer when a write
 # failed partway.
 fn _write_in_place(path, buf, len) {
-    var fd = file_open(fs_path(path), O_WRONLY | O_CREAT | O_TRUNC, 0x1A4);
+    var fd = file_open_anew(fs_path(path), 0x1A4);
     if (fd < 0) { return 0 - 1; }
     var off = 0;
     var go = 1;
@@ -1789,7 +1789,7 @@ fn cmd_write(line) {
     if (_write_old == 0) { _write_old = alloc(WRITE_OLD_CAP); }
     var oldlen = 0;
     var old_toobig = 0;
-    if (file_exists(fs_path(_write_path)) == 1) {
+    if (file_is_regular(fs_path(_write_path)) == 1) {        # 0.63.2: a FIFO has no old text, and the open waited for a writer
         var rn = file_read_all(fs_path(_write_path), _write_old, WRITE_OLD_CAP - 1);
         if (rn >= (WRITE_OLD_CAP - 1)) { old_toobig = 1; }   # truncated read -> don't diff a lie
         elif (rn > 0) { oldlen = rn; }
@@ -2152,6 +2152,7 @@ fn cmd_run(line) {
     if ((out_mode() == OUT_RING) && (shell_supported() == 1)) { return _cmd_run_captured(cmdline); }
     var rc = run_shell(cmdline);
     if (rc == (0 - 1)) { oprintln("  (no exit status: it could not start, or a signal ended it)"); return 0; }   # 0.53.3 (P-11): the floor answers -1 for both
+    if (rc == (0 - 4)) { oprintln("  interrupted — thoth was told to end; the command and what it started were stopped"); return 0; }   # 0.63.2
     emit("  exit "); ofmt_int(rc); oprintln("");
     return 0;
 }
@@ -2187,6 +2188,7 @@ fn _cmd_run_captured(cmdline) {
         ui_emit(ROLE_FAINT, "  (only the last "); ofmt_int(n); ui_emit(ROLE_FAINT, " of "); ofmt_int(exec_capture_total()); ui_emit(ROLE_FAINT, " bytes are above)"); oprintln("");
     }
     if (timed == 1) { ui_emit(ROLE_RED, "  timed out"); ui_emit(ROLE_FAINT, " — killed after "); ofmt_int(config_shell_timeout_ms()); ui_emit(ROLE_FAINT, "ms"); oprintln(""); return 0; }
+    if ((code == (0 - 4)) && (exec_capture_unbegun() == 1)) { ui_emit(ROLE_MUTED, "  interrupted"); ui_emit(ROLE_FAINT, " — before the command started; nothing ran"); oprintln(""); return 0; }   # 0.63.2
     if (code == (0 - 4)) { ui_emit(ROLE_MUTED, "  interrupted"); ui_emit(ROLE_FAINT, " — stopped by the operator (the process group was killed)"); oprintln(""); return 0; }   # 0.52.0 (F7)
     emit("  exit "); ofmt_int(code); oprintln("");
     return 0;
@@ -2440,12 +2442,14 @@ fn _context_cache_row() {
     ui_label("  cache   : ");
     if (session_input_tokens() == 0) {
         if (config_hoosh_prompt_cache() == 0) { ui_emit(ROLE_MUTED, "not asked for ([hoosh].prompt_cache = false)"); }
+        elif ((session_tokens_seen() == 1) || (session_uncounted() > 0)) { ui_emit(ROLE_MUTED, "no reply so far came with a count of its input"); }     # 0.63.2
         else { ui_emit(ROLE_MUTED, "nothing sent yet"); }
         oprintln("");
         return 0;
     }
     ofmt_int(session_cached_tokens() / (session_input_tokens() / 100 + 1)); emit("% of "); ofmt_int(session_input_tokens());
-    emit(" input tokens read from the provider's cache ("); ofmt_int(session_cached_last()); emit(" of "); ofmt_int(session_input_last()); emit(" in the last request)");
+    emit(" input tokens read from the provider's cache ("); ofmt_int(session_cached_last()); emit(" of "); ofmt_int(session_input_last());
+    if (session_uncounted() > 0) { emit(" in the last one counted)"); } else { emit(" in the last request)"); }     # 0.63.2
     if (config_hoosh_prompt_cache() == 0) { ui_emit(ROLE_MUTED, " — not asked for ([hoosh].prompt_cache = false)"); }
     elif (_hoosh_cache_refused == 1) { ui_emit(ROLE_MUTED, " — the gateway refused to be asked for it"); }
     oprintln("");
@@ -2496,10 +2500,14 @@ fn cmd_context() {
     if (hoosh_compact_floor() > 0) {
         ui_label("  compact : "); emit("floor at "); ofmt_int(hoosh_compact_floor()); oprintln(" (by /compact, [hoosh].compact_at, or for room)");
     }
-    ui_label("  tokens  : "); ofmt_int(session_tokens()); emit(" this session");
+    ui_label("  tokens  : ");
+    if (budget_uncounted() == 1) { emit("none counted"); } else { ofmt_int(session_tokens()); }      # 0.63.2: it was "0"
+    emit(" this session");
+    _uncounted_tail();
     if (config_hoosh_compact_at() > 0) {
         emit(" — auto-compact at "); ofmt_int(config_hoosh_compact_at());
     } else { ui_emit(ROLE_MUTED, " — [hoosh].compact_at to auto-compact"); }
+    if (session_uncounted() > 0) { ui_emit(ROLE_FAINT, ", which they do not count toward"); }
     oprintln("");
     _context_cache_row();
     return 0;
@@ -2525,7 +2533,7 @@ fn cmd_compact(line) {
     }
     var n = session_history_len();
     if (n == 0) { oprintln("nothing to compact — the conversation is empty."); return 0; }
-    if (n <= keep) { emit("nothing to compact — only "); ofmt_int(n); emit(" message(s), keeping "); ofmt_int(keep); oprintln("."); return 0; }
+    if ((n <= keep) && (hoosh_ctx_evicted() == 0)) { emit("nothing to compact — only "); ofmt_int(n); emit(" message(s), keeping "); ofmt_int(keep); oprintln("."); return 0; }
     ui_emit(ROLE_MUTED, "  compacting… (a small model call for every 24 KB)"); oprintln("");
     var done = hoosh_compact_now(keep);
     if (done < 0) {
@@ -2533,14 +2541,16 @@ fn cmd_compact(line) {
         ui_emit(ROLE_FAINT, "  nothing was dropped; the conversation is unchanged."); oprintln("");
         return 0;
     }
-    if (done == 0) { emit("already compacted to that point ("); ofmt_int(keep); oprintln(" recent messages kept)."); return 0; }
+    if (done == 0) { emit("already compacted to that point ("); ofmt_int(n - hoosh_ctx_evicted()); oprintln(" recent messages kept)."); return 0; }
     if (hoosh_recap_err() != HOOSH_SUM_OK) {                    # 0.56.2: some of the calls arrived
-        emit("compacted "); ofmt_int(done); emit(" message(s) and stopped: "); emit(hoosh_recap_err_msg(hoosh_recap_err()));
-        oprintln(". The rest is still sent as it was.");
+        var why = hoosh_recap_err_msg(hoosh_recap_err());
+        emit("compacted "); ofmt_int(done); emit(" message(s) and stopped: "); emit(why);
+        if (load8(why + strlen(why) - 1) != 46) { emit("."); }      # a provider's sentence may have its own
+        oprintln(" The rest is as it was.");
         return 0;
     }
     emit("compacted "); ofmt_int(done); emit(" message(s) into a recap; keeping the newest ");
-    ofmt_int(keep); oprintln(" verbatim.");
+    ofmt_int(n - hoosh_ctx_evicted()); oprintln(" verbatim.");
     ui_emit(ROLE_FAINT, "  they stay in your transcript — they just stop being sent. /context to see the result."); oprintln("");
     return 0;
 }
@@ -2682,7 +2692,14 @@ fn cmd_reload() {
     var prev_src = config_source();
     var prev_path = config_path();
     config_path_recheck();
-    if ((config_global_path() == 0) && (config_local_path() == 0)) {        # 0.63.1: one that may not be read is there, and is named below
+    var there = 0;
+    if (config_global_path() != 0) { there = 1; }
+    if (config_local_path() != 0) { there = 1; }                            # both, so that a wait for either is over before anything is read
+    if (config_left() == 1) {                                               # 0.63.2
+        ui_emit(ROLE_RED, "reload stopped"); ui_emit(ROLE_FAINT, " — a config file is a pipe that nobody writes (config unchanged)"); oprintln("");
+        return 0;
+    }
+    if (there == 0) {        # 0.63.1: one that may not be read is there, and is named below
         ui_emit(ROLE_RED, "no "); emit(config_path()); ui_emit(ROLE_FAINT, " found — nothing to reload"); oprintln("");
         return 0;
     }
@@ -2801,7 +2818,7 @@ fn _audit_export(path) {
     var n = strlen(json);
     # 0600 on CREATE. An already-existing file keeps its own mode — thoth never silently re-tightens a
     # path the operator chose, and never asserts a mode it did not set (the same rule [history].file follows).
-    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0x180);
+    var fd = file_open_anew(path, 0x180);
     # 0.45.0: `path` — typed, or a repo-local [alias] expansion — is named through the LABEL sanitiser on every line below;
     # a filename can hold a control byte, so the file is opened with the raw bytes.
     if (fd < 0) {

@@ -1,0 +1,571 @@
+# tests/cases/again.cyr: 0.63.2, a turn without tools that was refused. It was asked again only when the refusal came as an HTTP status and was of the cache
+# field. hoosh sends a provider's refusal inside the stream, so there it stood, and for its length it always did: every question after it was refused too.
+
+# --- a gateway in front of a provider with rules ----------------------------------------------------------------------------------------
+var RF_STATUS = 0;                 # a refusal is an HTTP status, of a stream too: hoosh's own
+var RF_FRAME = 1;                  # ...an error in the stream; unstreamed, a 502
+var RF_THOUGHT = 2;                # ...the same behind a thought
+var RF_WHOLE = 3;                  # ...in a whole response with status 200
+var RF_HALF = 4;                   # ...behind half an answer
+var RF_CACHE = "cache_control: Extra inputs are not permitted";
+var RF_LONG = "prompt is too long: 9000 tokens > 8000 maximum";
+var _rf_where = 0;
+var _rf_cache = 0;                 # 1: no request may have the cache field
+var _rf_limit = 0;                 # the most bytes a request may be, 0 for any
+var _rf_always = 0;                # what every request is refused with, or 0
+var _rf_len_first = 0;             # 1: the length is looked at before the field
+var _rf_counts = 0;                # 1: a refusal has a token count
+var _rf_bare = 0;                  # 1: an answer has none
+var _rf_esc = 0;                   # 1: Esc arrives with the refusal
+var _rf_gone = 0;                  # the request that finds no gateway, or 0
+var _rf_reqs = 0;                  # every request, whole
+var _rf_shape = 0;                 # a pair of letters for each: s or b, streamed or whole, and + R -, answered, refused or no gateway
+var _rf_o = 0;
+fn _rf_req(i) { if (i >= vec_len(_rf_reqs)) { return ""; } return vec_get(_rf_reqs, i); }
+fn _rf_msg(i) { if (i >= session_history_len()) { return ""; } return session_history_content(i); }
+fn _rf_last() { return _rf_req(vec_len(_rf_reqs) - 1); }
+fn _rf_note(stream, how) {
+    if (_rf_o > 0) { store8(_rf_shape + _rf_o, 32); _rf_o = _rf_o + 1; }
+    if (stream == 1) { store8(_rf_shape + _rf_o, 115); } else { store8(_rf_shape + _rf_o, 98); }
+    store8(_rf_shape + _rf_o + 1, how);
+    _rf_o = _rf_o + 2;
+    store8(_rf_shape + _rf_o, 0);
+    return 0;
+}
+fn _rf_fake(j) {
+    var a = load64(j + NJ_ARENA);
+    if (a == 0) { a = default_alloc(); }
+    var b = load64(j + NJ_BODY);
+    var n = load64(j + NJ_LEN);
+    if (b == 0) { return 0; }
+    var stream = 0;
+    if (load64(j + NJ_KIND) == NET_STREAM) { stream = 1; }
+    var c = alloc(n + 1); memcpy(c, b, n); store8(c + n, 0);
+    vec_push(_rf_reqs, c);
+    _bk_stop = 0;
+    if (vec_len(_rf_reqs) == _rf_gone) {
+        _rf_note(stream, 45);
+        if (stream == 1) { return _sandhi_stream_result_a(a, 0, 0, SANDHI_ERR_CONNECT, 0); }
+        return _sandhi_resp_err_a(a, SANDHI_ERR_CONNECT);
+    }
+    var why = _rf_always;
+    if ((why == 0) && (_rf_cache == 1)) { if (_t_has(c, "cache_control") == 1) { why = RF_CACHE; } }
+    if ((_rf_limit > 0) && (n > _rf_limit) && ((why == 0) || (_rf_len_first == 1))) { why = RF_LONG; }
+    if (why == 0) {
+        _rf_note(stream, 43);
+        if (stream == 0) { return _thk_http(a, 200, "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"the answer\"},\"finish_reason\":\"stop\"}]}"); }
+        _bk_delta(j, "content", "the answer"); _bk_fin(j, "stop");
+        if (_rf_bare == 0) { _bk_usage(j); }
+        _bk_done(j);
+        return _sandhi_stream_result_a(a, 200, 3, SANDHI_OK, _bk_stop);
+    }
+    _rf_note(stream, 82);
+    if ((stream == 1) && (_rf_where == RF_STATUS)) { return _sandhi_stream_result_a(a, 400, 0, SANDHI_ERR_REMOTE, 0); }
+    if (stream == 1) {
+        if (_rf_where == RF_THOUGHT) { _bk_delta(j, "reasoning_content", "hm"); }
+        if (_rf_where == RF_HALF) { _bk_delta(j, "content", "half an ans"); }
+        if (_rf_counts == 1) { _bk_usage(j); }
+        _bk_err(j, "400", why);
+        if (_rf_esc == 1) { intr_signal(); while (atomic_load(&_nt_release) == 0) { sleep_ms(1); } }
+        return _sandhi_stream_result_a(a, 200, 3, SANDHI_OK, _bk_stop);
+    }
+    var body = alloc(1024);
+    var o = 0;
+    if (_rf_where == RF_WHOLE) { o = _append_cstr(body, 0, "{\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":\"error\"}],\"error\":{\"code\":400,\"message\":\""); }
+    else { o = _append_cstr(body, 0, "{\"error\":{\"type\":\"upstream_error\",\"message\":\""); }
+    if (_rf_where == RF_FRAME) { o = _append_cstr(body, o, "upstream provider returned HTTP 400: "); }
+    o = _append_cstr(body, o, why);
+    _append_cstr(body, o, "\"}}");
+    if (_rf_where == RF_STATUS) { return _thk_http(a, 400, body); }
+    if (_rf_where == RF_WHOLE) { return _thk_http(a, 200, body); }
+    return _thk_http(a, 502, body);
+}
+# _rf_new: a new conversation of `n` exchanges, each side of it `size` bytes, with a provider that takes everything, on a gateway that was up.
+fn _rf_new(n, size) {
+    _bk_start(0);
+    _rf_where = RF_FRAME; _rf_cache = 0; _rf_limit = 0; _rf_always = 0; _rf_len_first = 0; _rf_counts = 0; _rf_bare = 0; _rf_esc = 0; _rf_gone = 0;
+    _ctx_model = 0; ctx_model(); _ctx_asked = 1; _hoosh_cache_refused = 0; _hoosh_plain_fixed = 0;
+    _cfg_hoosh_stream = 1; _cfg_hoosh_history = 1;
+    var i = 0;
+    while (i < (2 * n)) {
+        var t = alloc(size + 16);
+        var o = _append_int(t, _append_cstr(t, 0, "said-"), 100 + i);
+        while (o < size) { store8(t + o, 46); o = o + 1; }
+        store8(t + o, 0);
+        if ((i % 2) == 0) { session_history_append("user", t, o); } else { session_history_append("assistant", t, o); }
+        i = i + 1;
+    }
+    return 0;
+}
+fn _rf_ask(text) {
+    _rf_reqs = vec_new(); _rf_o = 0; store8(_rf_shape, 0);
+    feed_init(); agent_stop_why_clear();
+    session_bump_turn();
+    return hoosh_send(text);
+}
+fn _rf_seen(s) { feed_flush_pending(); return _t_ag_feed_plain_count(s); }
+fn _rf_big(n) { var b = alloc(n + 1); memset(b, 98, n); store8(b + n, 0); return b; }
+var RF_LINE_CACHE = "  [the gateway does not take cache_control: asking again without it]";
+var RF_LINE_LONG = "  [longer than this model takes: leaving older messages out and asking again]";
+fn _rf_quiet(what) {
+    assert_eq(_rf_seen("refused") + _rf_seen("hoosh returned") + _rf_seen("too long") + _rf_seen("stopped before"), 0, what);
+    assert_eq(_rf_seen("-> hoosh ("), 1, "...and one line that the turn began");
+    return 0;
+}
+
+# where a refusal shows, and what the requests of a turn that was refused once are
+fn _rf_cell(i) {
+    _cfg_hoosh_stream = 1;
+    if (i == 0) { _rf_where = RF_FRAME; return "sR s+"; }
+    if (i == 1) { _rf_where = RF_THOUGHT; return "sR s+"; }
+    if (i == 2) { _rf_where = RF_STATUS; return "sR bR s+"; }
+    _cfg_hoosh_stream = 0;
+    if (i == 3) { _rf_where = RF_FRAME; return "bR b+"; }
+    if (i == 4) { _rf_where = RF_STATUS; return "bR b+"; }
+    _rf_where = RF_WHOLE;
+    return "bR b+";
+}
+fn _rf_cell_name(i) {
+    if (i == 0) { return "an error in the stream"; }
+    if (i == 1) { return "an error behind a thought"; }
+    if (i == 2) { return "an HTTP status, of a stream"; }
+    if (i == 3) { return "a 502 for a whole reply"; }
+    if (i == 4) { return "a 400 for a whole reply"; }
+    return "an error in a 200";
+}
+
+fn test_again_cache() {
+    test_group("with no tools, a refusal of the cache field is asked again without it, however it came (hoosh.cyr, 0.63.2)");
+    var i = 0;
+    while (i < 6) {
+        _rf_new(1, 40);
+        var shape = _rf_cell(i); _rf_cache = 1;
+        assert_eq(_rf_ask("go on"), 0, _rf_cell_name(i));
+        assert_streq(_rf_shape, shape, "...is asked again once");
+        assert_eq(_t_has(_rf_req(0), "cache_control") * 10 + _t_has(_rf_last(), "cache_control"), 10, "...without the field");
+        assert_eq(_rf_seen(RF_LINE_CACHE), 1, "...which one line says");
+        _rf_quiet("...and nothing says that the turn failed");
+        assert_eq(session_history_len(), 4, "the question and its answer are in the conversation");
+        assert_streq(_rf_msg(3), "the answer", "...as they came");
+        assert_eq(agent_err_seen() + hoosh_last_reason_len(), 0, "...with no error, and no thought of the request that was refused");
+        assert_streq(hoosh_finish_word(hoosh_finish()), "stop", "...nor its ending");
+        _rf_ask("and then");
+        assert_eq(vec_len(_rf_reqs) * 10 + _rf_seen("asking again"), 10, "the next question is asked once, and nothing said");
+        i = i + 1;
+    }
+    # the field is not there to leave out
+    _rf_new(0, 0); _rf_always = RF_CACHE;
+    assert_eq(_rf_ask("go"), 0, "a first question does not send it, and a refusal that names it");
+    assert_streq(_rf_shape, "sR", "...stands");
+    assert_eq(_rf_seen("asking again") * 10 + _rf_seen("the request was refused (HTTP 400): cache_control"), 1, "...in the provider's words, with nothing promised");
+    assert_eq(session_history_len(), 0, "...and the question is taken back");
+    _rf_new(1, 40); _rf_always = RF_CACHE;
+    _rf_ask("go");
+    assert_streq(_rf_shape, "sR sR", "one that names it although it was left out stands too");
+    assert_eq(_rf_seen("the request was refused (HTTP 400): cache_control"), 1, "...and is told once");
+    _rf_ask("go");
+    assert_streq(_rf_shape, "sR", "...and at the next question it is not tried again");
+    return 0;
+}
+
+# _rf_whole: 1 when the request ends with this question and begins, after what is thoth's own, with one.
+fn _rf_whole(r, q) {
+    var end = alloc(strlen(q) + 64);
+    var o = _append_cstr(end, 0, "{\"role\":\"user\",\"content\":\"");
+    o = _append_cstr(end, o, q);
+    _append_cstr(end, o, "\"}],\"max_tokens\":");
+    var first = "{\"role\":\"user\",\"content\":\"";
+    var ans = "{\"role\":\"assistant\",\"content\":\"";
+    var u = _cw_find(r, strlen(r), first, strlen(first));
+    var a = _cw_find(r, strlen(r), ans, strlen(ans));
+    if ((_t_has(r, end) == 0) || (u < 0) || ((a >= 0) && (a < u))) { return 0; }
+    return 1;
+}
+fn test_again_length() {
+    test_group("...and one of its length with less (hoosh.cyr, context.cyr, 0.63.2)");
+    var i = 0;
+    while (i < 6) {
+        _rf_new(6, 1500);
+        var shape = _rf_cell(i); _rf_limit = 14000;
+        assert_eq(_rf_ask("now this"), 0, _rf_cell_name(i));
+        assert_streq(_rf_shape, shape, "...is asked again once");
+        assert(strlen(_rf_last()) < 14000, "...and is short enough");
+        assert_eq(_rf_whole(_rf_last(), "now this"), 1, "...beginning with a question, and ending with this one");
+        assert_eq(_rf_seen(RF_LINE_LONG), 1, "...which one line says");
+        _rf_quiet("...and nothing says that the turn failed");
+        assert_eq(session_history_len(), 14, "no message leaves the conversation");
+        assert_streq(_rf_msg(13), "the answer", "...and the answer is in it");
+        assert_eq(agent_err_seen() + hoosh_last_reason_len(), 0, "...with no error, and no thought of the request that was refused");
+        assert(hoosh_ctx_evicted() > 0, "/context says that some are not sent");
+        assert((_hoosh_plain_fixed + hoosh_ctx_budget()) < strlen(_rf_req(0)), "...and that this model takes less than was refused");
+        # the front of a request holds still, for the provider's cache
+        var was = _rf_last(); var from = hoosh_ctx_evicted();
+        var k = 0;
+        while (k < 8) { _rf_ask("and more"); assert_eq(vec_len(_rf_reqs), 1, "a later question is asked once"); k = k + 1; }
+        assert_eq(hoosh_ctx_evicted(), from, "...and what is sent begins where it did");
+        var cut = _cw_find(was, strlen(was), "],\"max_tokens\"", 14);
+        assert_eq(_ca_same(was, cut, _rf_last(), strlen(_rf_last())), cut, "...with the same bytes");
+        i = i + 1;
+    }
+    # what is not the conversation's: counted from what was sent
+    _rf_new(3, 100);
+    _rf_ask("0123456789");
+    assert_eq(_hoosh_plain_fixed, strlen(_rf_last()) - 6 * 116 - 26 - ctx_beside_bytes(6), "what a request takes beside the conversation is what it took");
+    # both refusals in one turn, in either order
+    i = 0;
+    while (i < 2) {
+        _rf_new(6, 1500); _rf_cache = 1; _rf_limit = 14000; _rf_len_first = i;
+        assert_eq(_rf_ask("now this"), 0, "the field and the length, refused one after the other");
+        assert_streq(_rf_shape, "sR sR s+", "...are each asked again once");
+        assert_eq(_rf_seen(RF_LINE_CACHE) * 10 + _rf_seen(RF_LINE_LONG), 11, "...and each is said");
+        i = i + 1;
+    }
+    # another model takes what it takes
+    session_set_model_copy("roomy");
+    assert_eq(hoosh_ctx_budget(), 32768, "a limit is one model's");
+    session_set_model(0);
+    return 0;
+}
+
+fn test_again_memory() {
+    test_group("a model that takes little beside a long memory still gets a conversation (context.cyr, 0.63.2)");
+    _rf_new(5, 300);
+    var rec = _rf_big(8000);
+    session_set_recap(rec, 2); hoosh_compact_floor_set(2);
+    _rf_ask("a");
+    var n = strlen(_rf_last());
+    assert_eq(_t_has(_rf_last(), "said-102"), 1, "premise: a request with 8 KB of its own, and all of the conversation that is not in the recap");
+    _rf_limit = n + 200;
+    _rf_ask("b"); _rf_ask("c"); _rf_ask("d");
+    assert_streq(_rf_shape, "sR s+", "premise: it grew past what the model takes");
+    assert_eq(_rf_whole(_rf_last(), "d"), 1, "what is asked again");
+    assert_eq(_t_has(_rf_last(), "\"content\":\"c\""), 1, "...has the question before it");
+    assert(hoosh_ctx_budget() > 1000, "...and there is room for more");
+    _rf_ask("e");
+    assert_streq(_rf_shape, "s+", "the next");
+    assert_eq(_t_has(_rf_last(), "\"content\":\"d\""), 1, "...is asked with the last");
+    # the rule itself
+    _rf_new(0, 0);
+    var body = "{\"error\":{\"message\":\"prompt is too long\"}}";
+    _ag_err_body(400, body, strlen(body));
+    assert_eq(ctx_ask_again(12000, 3000, 0, 0), 2, "no request is too small to be asked again with less, when something can go");
+    assert_eq(_ctx_learned, 11000, "...the first time by a third of that");
+    assert_eq(ctx_ask_again(9000, 1500, 1, 0), 2, "...and the second");
+    assert_eq(_ctx_learned, 6000, "...by a third of everything");
+    assert_eq(ctx_ask_again(9000, 1500, 2, 0), 0, "...and no more");
+    assert_eq(ctx_ask_again(9000, 0, 0, 0), 0, "nor when the question is alone");
+    assert_eq(_ctx_learned, 6000, "...from which nothing is learned");
+    assert_eq(ctx_ask_again(24000, 0, 0, 1), 2, "with tools");
+    assert_eq(_ctx_learned, 16000, "...it is a third of everything, as it was");
+    # the map goes with the question it was beside, and comes back beside this one
+    _rf_new(3, 1000);
+    session_history_map_set(0, "MAP-A"); _ca_map("MAP-A");
+    session_history_append("user", "q", 1);
+    ctx_model(); _ctx_learned = 3000;
+    _hoosh_history_room();
+    assert(hoosh_compact_floor() > 0, "premise: the first question is left out");
+    var m = session_history_map(6);
+    if (m == 0) { m = ""; }
+    assert_streq(m, "MAP-A", "the project map is beside the question now");
+    _ca_map(0);
+    return 0;
+}
+
+fn test_again_stands() {
+    test_group("a refusal that nothing helps against (hoosh.cyr, 0.63.2)");
+    # one too long for every length: with less twice, and no more
+    _rf_new(6, 1500); _rf_limit = 100;
+    assert_eq(_rf_ask("now"), 0, "a refusal in the stream is an answer");
+    assert_streq(_rf_shape, "sR sR sR", "...asked again with less, twice");
+    assert(strlen(_rf_req(2)) < strlen(_rf_req(1)), "...each time with less");
+    assert_eq(_rf_seen(RF_LINE_LONG) * 10 + _rf_seen("the request was refused (HTTP 400): prompt is too long: 9000 tokens > 8000 maximum"), 21, "...and told once");
+    assert_eq(_bk_said(0, "the request was refused (HTTP 400): prompt is too long"), 1, "...to a script and an editor as well");
+    assert_eq(session_history_len() * 100 + hoosh_compact_floor(), 1200, "the question is taken back, and the conversation is not begun later for it");
+    _rf_limit = 0;
+    assert_eq(_rf_ask("a small one") * 10 + _rf_whole(_rf_last(), "a small one"), 1, "...which is asked, with what then fits");
+    _rf_new(24, 300); _rf_limit = 100;
+    _rf_ask("now");
+    assert_streq(_rf_shape, "sR sR sR", "...however much there is to leave out");
+    _rf_new(6, 1500); _rf_limit = 100; _rf_where = RF_STATUS;
+    hoosh_compact_floor_set(4);
+    assert_eq(_rf_ask("now"), 400, "the same as a status");
+    assert_streq(_rf_shape, "sR bR sR bR sR bR", "...with a whole request for the reason of each");
+    assert_eq(_rf_seen("hoosh returned HTTP 400") * 10 + _rf_seen("  prompt is too long: 9000"), 11, "...which is told once");
+    assert_eq(hoosh_compact_floor(), 4, "...and what /compact left out stays out");
+
+    # a question that is too long alone
+    var q = _rf_big(5000);
+    var way = 0;
+    while (way < 3) {
+        _rf_new(0, 0); _rf_limit = 3000;
+        if (way == 1) { _rf_new(2, 100); _rf_limit = 3000; _cfg_hoosh_history = 0; }
+        if (way == 2) { _rf_where = RF_STATUS; _cfg_hoosh_stream = 0; }
+        var rc = _rf_ask(q);
+        assert_eq(vec_len(_rf_reqs) * 10 + _rf_seen("asking again"), 10, "a question too long by itself is asked once: a first one, one with no history kept, one as a status");
+        assert_eq(_rf_seen("prompt is too long"), 1, "...and its refusal is told");
+        if (way == 2) { assert_eq(rc, 400, "...as what it was"); }
+        way = way + 1;
+    }
+    _cfg_hoosh_history = 1; _cfg_hoosh_stream = 1;
+    _rf_new(3, 200); _rf_limit = 5200;
+    _rf_ask(q);
+    assert(vec_len(_rf_reqs) <= 3, "one that is, in a conversation, is tried with less of that");
+    assert_eq(_rf_seen("the request was refused"), 1, "...and refused");
+    assert_eq(hoosh_compact_floor(), 0, "...and the conversation");
+    _rf_ask("a small one");
+    assert_eq(_t_has(_rf_last(), "said-100"), 1, "...goes with the next question, as it did");
+
+    # a conversation past the budget already, whose front moves for the question
+    _rf_new(6, 5000); _rf_always = "your credits are depleted";
+    _rf_ask("go");
+    assert_eq(_t_has(_rf_last(), "said-100") * 10 + hoosh_compact_floor(), 0, "what was left out for a question that was refused comes back with it");
+    _rf_always = 0;
+    _rf_ask("go");
+    assert(hoosh_compact_floor() > 0, "...and is left out for one that is answered");
+
+    # what is none of these
+    _rf_new(1, 40); _rf_always = THK_WANTS;
+    _rf_ask("go");
+    assert_streq(_rf_shape, "sR", "a request without tools has no thinking to bring");
+    assert_eq(_rf_seen("wants its own thinking") * 10 + _rf_seen("must be passed back"), 1, "...and promises none");
+    _rf_new(1, 40); _rf_always = "your credits are depleted";
+    _rf_ask("go");
+    assert_streq(_rf_shape, "sR", "any other refusal stands");
+    _rf_new(6, 1500); _rf_limit = 14000; _rf_where = RF_HALF;
+    assert(_rf_ask("go") < 0, "one behind half an answer cuts it off");
+    assert_streq(_rf_shape, "sR", "...and is not asked again: what was read cannot be taken back");
+    assert_eq(session_history_len(), 14, "...and the half is kept");
+    return 0;
+}
+
+fn test_again_ends() {
+    test_group("what ends a turn between two requests (hoosh.cyr, 0.63.2)");
+    _rf_new(6, 1500); _rf_limit = 14000; _rf_esc = 1;
+    assert_eq(_rf_ask("go"), 0, "Esc, as the refusal arrives");
+    assert_streq(_rf_shape, "sR", "...ends it there");
+    assert_eq(_rf_seen("asking again") + _rf_seen("refused"), 0, "...with nothing said of a refusal");
+    assert_eq(session_history_len() * 100 + hoosh_compact_floor(), 1200, "...and the question is taken back");
+    _nt_arm(0); net_do_set(&_rf_fake); intr_reset();
+
+    _rf_new(6, 1500); _rf_limit = 14000; _rf_gone = 2;
+    assert(_rf_ask("go") < 0, "a gateway that is gone at the second request");
+    assert_streq(_rf_shape, "sR s-", "...is not asked a third time");
+    assert_eq(_bk_said(0 - 1, "unreachable") * 10 + hoosh_health(), 10 + HOOSH_HEALTH_DOWN, "...and is what is told, not the refusal");
+    assert_eq(session_history_len() * 100 + hoosh_compact_floor(), 1200, "...with the conversation as it was");
+
+    # spend: what was refused may have been paid for
+    var sv_bt = _cfg_budget_tokens;
+    _cfg_budget_tokens = 1000; budget_reset_warned();
+    _rf_new(6, 1500); _rf_limit = 14000; _rf_counts = 1; _rf_where = RF_THOUGHT;
+    assert_eq(_rf_ask("go"), 0, "a [budget] that the refused request reached");
+    assert_streq(_rf_shape, "sR", "...buys no second one");
+    assert_eq(_bk_said(0, "[budget]") * 10 + agent_err_seen(), 10, "...and is the reason that is told");
+    assert_eq(session_history_len() * 100 + hoosh_compact_floor(), 1200, "...with the conversation as it was");
+    assert_eq(hoosh_last_reason_len(), 0, "...and no thought of a turn without an answer");
+    _rf_new(6, 1500); _rf_limit = 14000; _rf_where = RF_STATUS;
+    session_add_tokens(1000);
+    assert_eq(_rf_ask("go"), 0, "the same as a status");
+    assert_streq(_rf_shape, "sR bR", "...with the request for its reason");
+    assert_eq(_rf_seen("hoosh returned") * 10 + _bk_said(0, "[budget]"), 1, "...is told as the budget, not as the status");
+    _cfg_budget_tokens = sv_bt; budget_reset_warned(); agent_stop_why_clear();
+
+    _rf_new(6, 1500); _rf_limit = 14000; _rf_where = RF_THOUGHT;
+    _rf_ask("go");
+    assert_eq(conv_cost_unpriced(conv_active()), 1, "a thought nobody counted leaves the cost unknown, though the answer was counted");
+    _rf_new(6, 1500); _rf_limit = 14000;
+    _rf_ask("go");
+    assert_eq(conv_cost_unpriced(conv_active()) * 10 + conv_cost_known(conv_active()), 1, "...and a refusal that brought nothing does not");
+    _rf_new(6, 1500); _rf_limit = 14000; _rf_where = RF_THOUGHT; _rf_counts = 1; _rf_bare = 1;
+    _rf_ask("go");
+    assert_eq(conv_cost_unpriced(conv_active()), 1, "...nor does a refusal that was counted stand for the answer");
+    return 0;
+}
+
+# _rf_sum_fake: the same gateway, which also makes recaps, and keeps in one what an earlier one held.
+var _rf_sums = 0;
+fn _rf_sum_fake(j) {
+    var n = load64(j + NJ_LEN);
+    var c = alloc(n + 1); memcpy(c, load64(j + NJ_BODY), n); store8(c + n, 0);
+    if (_t_has(c, "You compress conversation history") == 0) { return _rf_fake(j); }
+    var a = load64(j + NJ_ARENA);
+    if (a == 0) { a = default_alloc(); }
+    var said = "{\"choices\":[{\"message\":{\"content\":\"a first recap\"}}]}";
+    if (_t_has(c, "what the cap dropped") > 0) { said = "{\"choices\":[{\"message\":{\"content\":\"what the cap dropped, and more\"}}]}"; }
+    _rf_sums = _rf_sums + 1;
+    return _thk_http(a, 200, said);
+}
+fn test_again_recap() {
+    test_group("a question with no answer takes nothing from the recap (hoosh.cyr, 0.63.2)");
+    var sv = _cfg_hoosh_summarize;
+    var q = _rf_big(20000);
+    var way = 0;
+    while (way < 7) {
+        _rf_new(6, 1500);
+        net_do_set(&_rf_sum_fake); _cfg_hoosh_summarize = 1; _rf_sums = 0;
+        session_set_recap("what the cap dropped", 2); hoosh_compact_floor_set(2);
+        var name = "a refusal for its length"; _rf_limit = 100;
+        if (way == 1) { name = "any other"; _rf_limit = 0; _rf_always = "rate limited"; }
+        if (way == 2) { name = "a status"; _rf_limit = 0; _rf_always = "rate limited"; _rf_where = RF_STATUS; }
+        if (way == 3) { name = "a gateway that is gone"; _rf_limit = 0; _rf_gone = 1; }
+        if (way == 4) { name = "Esc before any text"; _rf_esc = 1; }
+        if (way == 5) { name = "a whole reply that is refused"; _cfg_hoosh_stream = 0; }
+        if (way == 6) { name = "a refusal after a recap that was made anew"; q = _rf_big(15000); hoosh_compact_floor_set(0); session_set_recap("what the cap dropped", 11); }
+        _rf_ask(q);
+        assert_eq(session_history_len() * 10 + _rf_sums, 121, name);            # the question is taken back, and one recap was made for it
+        if (way < 6) { assert_eq(session_recap_covers() * 10 + hoosh_compact_floor(), 22, "...leaves the conversation as it was"); }
+        else { assert_eq(session_recap_covers() * 10 + hoosh_compact_floor(), 110, "...the same"); }
+        assert_streq(session_recap(), "what the cap dropped", "...and the recap of what came before");
+        _nt_arm(0); net_do_set(&_rf_sum_fake); intr_reset();
+        if (way < 6) {
+            _rf_limit = 0; _rf_always = 0; _rf_gone = 0; _rf_esc = 0;
+            if (way == 5) { session_rewind_to_last_user(); }                       # /retry
+            _rf_ask("a small one");
+            assert_eq(_t_has(_rf_last(), "what the cap dropped") * 10 + _t_has(_rf_last(), "said-102"), 11, "...which go with the next question, and with /retry");
+            assert_eq(_rf_sums, 1, "...and no recap is made for that");
+        }
+        way = way + 1;
+    }
+    _cfg_hoosh_summarize = sv; net_do_set(&_rf_fake);
+    return 0;
+}
+
+fn _rf_acp_turn(text) { return hoosh_send(text); }
+fn test_again_acp() {
+    test_group("...and an editor gets the answer, and no word of it (acp.cyr, 0.63.2)");
+    _rf_new(0, 0);
+    _at_session();
+    _ctx_model = 0; ctx_model(); _ctx_asked = 1; _hoosh_cache_refused = 0;
+    _acp_turn_fn = &_rf_acp_turn; reply_observer_set(&_acp_on_reply);
+    _rf_cache = 1; _rf_reqs = vec_new(); _rf_o = 0;
+    _at_say("one");
+    _at_clear();
+    _at_say("two");
+    assert_streq(_rf_shape, "s+ sR s+", "premise: the second prompt was refused and asked again");
+    assert_eq(_at_has("\"stopReason\":\"end_turn\"") * 10 + _at_has("the answer"), 11, "the prompt has its answer");
+    assert_eq(_at_has("asking again") + _at_has("\"error\""), 0, "...and nothing else");
+    assert(_at_frames() > 0, "...in strict frames");
+    _acp_turn_fn = &_at_turn; reply_observer_set(0);
+    return 0;
+}
+
+# --- /compact ----------------------------------------------------------------------------------------------------------------------------
+var _rf_rc_ok = 0;                 # recaps that come before the one that does not
+var _rf_rc_status = 0;
+var _rf_rc_body = 0;
+fn _rf_recap_fake(j) {
+    var a = load64(j + NJ_ARENA);
+    if (a == 0) { a = default_alloc(); }
+    if (_rf_rc_ok > 0) { _rf_rc_ok = _rf_rc_ok - 1; return _thk_http(a, 200, "{\"choices\":[{\"message\":{\"content\":\"so far\"}}]}"); }
+    return _thk_http(a, _rf_rc_status, _rf_rc_body);
+}
+fn _rf_compact(ok, status, body) {
+    _rf_new(12, 4000);
+    _rf_rc_ok = ok; _rf_rc_status = status; _rf_rc_body = body;
+    cmd_compact("/compact 2");
+    return 0;
+}
+fn test_again_compact() {
+    test_group("/compact says why it failed (hoosh.cyr, commands.cyr, 0.63.2)");
+    net_do_set(&_rf_recap_fake);
+    _rf_compact(0, 502, "{\"error\":{\"message\":\"upstream provider returned HTTP 400: prompt is too long: 7967 tokens > 7333 maximum\"}}");
+    assert_eq(_rf_seen("compact failed — the gateway returned an error (HTTP 502): upstream provider returned HTTP 400: prompt is too long: 7967 tokens > 7333 maximum"), 1, "in the provider's words");
+    assert_eq(_rf_seen("nothing was dropped") * 100 + hoosh_compact_floor(), 100, "...and that nothing was dropped");
+    _rf_compact(0, 503, "");
+    assert_eq(_rf_seen("the gateway returned an error (HTTP 503)") * 10 + _rf_seen("too long"), 10, "one with no words says its status, and not the last one's words");
+    _rf_compact(0, 200, "{\"choices\":[{\"message\":{\"content\":null}}],\"error\":{\"code\":402,\"message\":\"your credits are depleted\"}}");
+    assert_eq(_rf_seen("compact failed — the gateway returned an error (HTTP 402): your credits are depleted"), 1, "an error in a 200 says so");
+    _rf_compact(0, 200, "{\"choices\":[{\"message\":{\"content\":\"\"}}],\"error\":\"overloaded\"}");
+    assert_eq(_rf_seen("compact failed — the gateway returned an error: overloaded"), 1, "...one with no status too");
+    _rf_compact(0, 200, "{\"choices\":[{\"message\":{\"content\":\"\"}}]}");
+    assert_eq(_rf_seen("compact failed — the gateway returned no recap text"), 1, "...and one that is only empty is that");
+    _rf_compact(1, 502, "{\"error\":{\"message\":\"Try later.\"}}");
+    assert_eq(_rf_seen("message(s) and stopped: the gateway returned an error (HTTP 502): Try later. The rest is as it was."), 1, "one that stopped part way says why, with one full stop");
+    _rf_compact(1, 502, "{\"error\":{\"message\":\"overloaded\"}}");
+    assert_eq(_rf_seen("(HTTP 502): overloaded. The rest is as it was."), 1, "...and always with one");
+    # a turn's own error is still to be told when [hoosh].compact_at compacts behind it
+    var e = "{\"error\":{\"code\":402,\"message\":\"your credits are depleted\"}}";
+    var sv_at = _cfg_hoosh_compact_at;
+    _rf_new(12, 4000);
+    _ag_err_body(402, e, strlen(e));
+    _rf_rc_ok = 0; _rf_rc_status = 502; _rf_rc_body = "{\"error\":{\"message\":\"overloaded\"}}";
+    _cfg_hoosh_compact_at = 1; hoosh_compact_mark_clear(); session_add_tokens(100);
+    hoosh_compact_auto();
+    assert_eq(_rf_seen("[auto-compact failed: the gateway returned an error (HTTP 502): overloaded — nothing dropped]"), 1, "the automatic one says it too");
+    assert_streq(ev_error_text(402, 0, 0), "hoosh returned an error (HTTP 402): your credits are depleted", "...and the turn before it keeps its own reason");
+    _cfg_hoosh_compact_at = sv_at;
+    _ag_err_reset();
+    net_do_set(&_rf_fake);
+    return 0;
+}
+
+# hoosh hands on 511 bytes of a provider's reason, and puts 37 before them when a reply is not streamed. DeepSeek's say what is wrong last.
+fn test_again_reason() {
+    test_group("a long reason is whole on every surface (hoosh.cyr, events.cyr, 0.63.2)");
+    var why = alloc(4096);
+    var i = 0;
+    while (i < 254) { _append_cstr(why, i * 2, "\xc3\xa9"); i = i + 1; }
+    _append_cstr(why, 508, "END");
+    var all = alloc(1024);
+    _append_cstr(all, _append_cstr(all, 0, "upstream provider returned HTTP 400: "), why);
+    assert_eq(strlen(all), 548, "premise: hoosh's longest");
+    _rf_new(0, 0); _rf_always = why; _cfg_hoosh_stream = 0;
+    var svt = _cfg_hoosh_tools;
+    i = 0;
+    while (i < 2) {
+        _cfg_hoosh_tools = i;
+        _rf_reqs = vec_new(); _rf_o = 0; feed_init(); session_bump_turn();
+        var rc = 0;
+        if (i == 0) { rc = hoosh_send("go"); } else { rc = agent_turn("go"); }
+        assert_eq(rc, 502, "a refusal of a reply that is not streamed, without tools and with them");
+        assert_streq(agent_err_msg(), all, "...is kept to its last word");
+        assert_eq(_ui_contains(ev_error_text(rc, 0, 0), all), 1, "...and told so");
+        events_enable(); events_reset(); events_finish_set(0);
+        events_error(1, rc, 0, agent_err_code(), agent_err_msg());
+        assert_eq(_t_count_sub(_ev_buf, strlen(_ev_buf), all, 548), 2, "...in both fields of the event as well");
+        events_disable(); events_reset();
+        i = i + 1;
+    }
+    assert_eq(_ui_contains(subagent_run("look", 3), "END"), 1, "...and to a parent, of the child it delegated to");
+    _cfg_hoosh_tools = svt; _cfg_hoosh_stream = 1;
+    i = 0;
+    while (i < 1500) { _append_cstr(why, i * 2, "\xc3\xa9"); i = i + 1; }
+    var b = alloc(4096);
+    _append_cstr(b, _append_cstr(b, _append_cstr(b, 0, "{\"error\":{\"message\":\"x"), why), "\"}}");
+    _ag_err_body(502, b, strlen(b));
+    assert_eq(strlen(agent_err_msg()), 767, "one longer than any of hoosh's ends at a whole letter");
+    assert_eq(load8(agent_err_msg() + 766) & 255, 0xa9, "...the last that fits");
+    _ag_err_reset();
+    return 0;
+}
+
+fn test_again() {
+    if (_rf_shape == 0) { _rf_shape = alloc(256); }
+    if (_bk_buf == 0) { _bk_buf = alloc(BK_BUF); }
+    var sv_mode = out_mode(); out_mode_set(OUT_RING); feed_init();
+    var sv_url = _cfg_hoosh_url; var sv_h = _hoosh_health; var sv_stream = _cfg_hoosh_stream; var sv_hist = _cfg_hoosh_history;
+    var sv_tools = _cfg_hoosh_tools; var sv_pc = _cfg_hoosh_prompt_cache; var sv_cache = _hoosh_cache_refused; var sv_m = session_model();
+    _cfg_hoosh_url = "http://127.0.0.1:9"; _cfg_hoosh_tools = 0; _cfg_hoosh_prompt_cache = 1;
+    session_set_model(0);
+    var sv_hold = _stream_hold_ms; _stream_hold_ms = clock_now_ms() + 3600000;
+    _rf_reqs = vec_new();
+    _nt_arm(0);
+    net_do_set(&_rf_fake);
+    test_again_cache();
+    test_again_length();
+    test_again_memory();
+    test_again_stands();
+    test_again_ends();
+    test_again_recap();
+    test_again_reason();
+    test_again_acp();
+    test_again_compact();
+    _nt_disarm();
+    _stream_hold_ms = sv_hold;
+    _cfg_hoosh_url = sv_url; _cfg_hoosh_stream = sv_stream; _cfg_hoosh_history = sv_hist; _cfg_hoosh_tools = sv_tools;
+    _cfg_hoosh_prompt_cache = sv_pc; _hoosh_cache_refused = sv_cache;
+    session_reset(); session_history_clear(); _conv_store = 0;
+    _ctx_model = 0; _ctx_learned = 0; _hoosh_plain_fixed = 0; session_set_model(sv_m);
+    _ag_err_reset(); _hoosh_acc_reset(); _hoosh_health = sv_h;
+    out_mode_set(sv_mode); feed_init();
+    return 0;
+}

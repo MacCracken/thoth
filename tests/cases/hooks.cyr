@@ -1,0 +1,263 @@
+# tests/cases/hooks.cyr — what a hook says and when (0.63.2, src/hooks.cyr): the failing hook on every surface, a stop that comes before the
+# command it is meant for, and the session_start hook of `thoth acp`. The TUI's is in turnkeys.cyr, the window's in gui.cyr.
+
+#ifndef CYRIUS_TARGET_WIN
+#ifndef CYRIUS_TARGET_AGNOS
+# --- what reaches stderr where there is no screen ---
+var _hk_said = 0;
+# _hk_err: call `fp` under OUT_NULL and keep what it put on stderr in _hk_said.
+fn _hk_err(fp) {
+    var path = "/tmp/thoth_t_hooks_stderr.txt";
+    if (_hk_said == 0) { _hk_said = alloc(16384); }
+    store8(_hk_said, 0);
+    var fd = file_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0x180);
+    if (fd < 0) { return 0 - 1; }
+    if (sys_dup2(2, 201) != 201) { file_close(fd); return 0 - 1; }
+    sys_dup2(fd, 2);
+    var om = out_mode();
+    out_mode_set(OUT_NULL);
+    var r = fncall0(fp);
+    out_mode_set(om);
+    sys_dup2(201, 2);
+    file_close(201); file_close(fd);
+    var n = file_read_all(path, _hk_said, 16383);
+    if (n < 0) { n = 0; }
+    store8(_hk_said + n, 0);
+    xunlink(path);
+    return r;
+}
+fn _hk_pre() { return hooks_pre_tool("list_dir", "{}"); }
+fn _hk_post() { return hooks_post_tool("list_dir", "{}"); }
+# _hk_ring: call `fp` with the feed as the sink, as the TUI and the window's cards do.
+fn _hk_ring(fp) {
+    feed_init(); out_mode_set(OUT_RING);
+    var r = fncall0(fp);
+    feed_flush_pending(); out_mode_set(OUT_FD1);
+    return r;
+}
+
+fn test_hook_said() {
+    test_group("a hook that fails says so on every surface (hooks.cyr, 0.63.2)");
+    var sv_t = _cfg_hook_timeout_ms;
+    exec_wait_poll_set(0);
+    _cfg_hook_timeout_ms = 5000;
+    # stderr, where there is no screen
+    _cfg_hook_session_start = "echo no database; exit 3";
+    _hk_err(&hooks_session_start);
+    assert_streq(_hk_said, "  [hook session_start] no database\n  [hook session_start] exited 3 (continuing)\n", "a session_start that fails: what it said, and the code");
+    _cfg_hook_session_start = "echo all is well";
+    _hk_err(&hooks_session_start);
+    assert_streq(_hk_said, "", "one that did its work stays quiet there");
+    _cfg_hook_session_start = "echo no database; sleep 5";
+    _cfg_hook_timeout_ms = 200;
+    _hk_err(&hooks_session_start);
+    assert_streq(_hk_said, "  [hook session_start] timed out\n", "one that ran out of time says that");
+    _cfg_hook_timeout_ms = 5000;
+    _cfg_hook_post_tool = "echo lint says no; exit 9";
+    _hk_err(&_hk_post);
+    assert_streq(_hk_said, "  [hook post_tool] lint says no\n  [hook post_tool] exited 9 (continuing)\n", "a post_tool that fails");
+    _cfg_hook_session_end = "echo not saved; exit 4";
+    assert_eq(_hk_err(&hooks_session_end), 4, "a session_end that fails returns its code");
+    assert_streq(_hk_said, "  [hook session_end] not saved\n  [hook session_end] exited 4\n", "...and says it, with nothing left to continue");
+    _cfg_hook_pre_tool = "echo not on this branch; exit 3";
+    assert_eq(_hk_err(&_hk_pre), 0, "a pre_tool that denies");
+    assert_streq(_hk_said, "  [hook pre_tool] not on this branch\n  [hook pre_tool] BLOCKED list_dir (exit 3)\n", "...says why and what: only `list_dir)` was left of it");
+    _cfg_hook_pre_tool = "sleep 5";
+    _cfg_hook_timeout_ms = 200;
+    _hk_err(&_hk_pre);
+    assert_streq(_hk_said, "  [hook pre_tool] timed out\n  [hook pre_tool] BLOCKED list_dir (the hook timed out — degrading closed)\n", "...as does one that gave no answer");
+    _cfg_hook_timeout_ms = 5000;
+
+    # a screen: the two that said nothing
+    _hk_ring(&_hk_post);
+    assert_eq(_t_feed_has("[hook post_tool] exited 9 (continuing)"), 1, "a post_tool's exit code is on the screen too");
+    _cfg_hook_post_tool = "exit 0";
+    _hk_ring(&_hk_post);
+    assert_eq(feed_count(), 0, "...and a clean one still prints nothing");
+    _hk_ring(&hooks_session_end);
+    assert_eq(_t_feed_has("[hook session_end] exited 4"), 1, "a session_end's exit code");
+    assert_eq(feed_count(), 2, "...in two rows with its report");
+    # the report's own line end
+    _cfg_hook_session_start = "echo one; echo; echo two; echo; echo";
+    _hk_ring(&hooks_session_start);
+    assert_eq(feed_count(), 3, "a report ends at its last word, and keeps the blank row inside it");
+    _cfg_hook_session_start = "echo; echo";
+    _hk_ring(&hooks_session_start);
+    assert_eq(feed_count(), 0, "one that is only blank rows is none");
+    _cfg_hook_session_start = "i=0; while [ $i -lt 600 ]; do echo 1234567; i=$((i+1)); done";
+    _hk_ring(&hooks_session_start);
+    assert_eq(_t_feed_has("(the first 4096 of 4800 bytes)"), 1, "one that was cut says how much of it is there");
+    _cfg_hook_session_start = "i=0; while [ $i -lt 512 ]; do echo 1234567; i=$((i+1)); done";
+    _hk_ring(&hooks_session_start);
+    assert_eq(_t_feed_has("(the first"), 0, "...and one of exactly 4096 bytes is whole, its last line end taken or not");
+    # a session that never began: thoth ended in the background, before its first frame, or an editor that sent nothing
+    _cfg_hook_session_end = "exit 4";
+    _hook_start_due = 1;
+    assert_eq(hooks_session_end(), 0, "ended before session_start ran, there is nothing for session_end to take down");
+    _hk_ring(&hooks_session_start);
+    assert_eq(hooks_session_end(), 4, "...and once it has, there is");
+    _hook_start_due = 1;
+    _cfg_hook_session_start = 0;
+    assert_eq(hooks_session_end(), 4, "...as there is where none was asked for");
+    _hook_start_due = 1;
+    hooks_session_start_set();                               # a surface begins without one
+    _cfg_hook_session_start = "exit 0";                      # and a /reload brings it
+    assert_eq(hooks_session_end(), 4, "...whatever a reload brought since");
+    # who may ask for one
+    assert_eq(hooks_session_start_set(), 1, "a surface asks whether there is one");
+    _cfg_hook_session_start = "";
+    assert_eq(hooks_session_start_set(), 0, "...an empty one is none");
+    _cfg_hook_session_start = 0;
+    assert_eq(hooks_session_start_set(), 0, "...and so is none");
+    _cfg_hook_post_tool = 0; _cfg_hook_pre_tool = 0; _cfg_hook_session_end = 0;
+    _cfg_hook_timeout_ms = sv_t;
+    feed_init();
+    return 0;
+}
+
+# --- a stop that comes before the command ---
+var _hk_polls = 0;
+var _hk_raise_at = 0;
+fn _hk_poll() { _hk_polls = _hk_polls + 1; if (_hk_polls == _hk_raise_at) { intr_signal(); } return intr_seq(); }
+fn _hk_poll_arm(at) { _hk_polls = 0; _hk_raise_at = at; intr_reset(); exec_wait_poll_set(&_hk_poll); return 0; }
+var HK_RAN = "/tmp/thoth_t_hooks_ran";
+fn _hk_run() { return _cmd_run_captured("echo ran > /tmp/thoth_t_hooks_ran; sleep 5"); }
+fn _hk_ran() { var fd = file_open(HK_RAN, O_RDONLY, 0); if (fd < 0) { return 0; } file_close(fd); xunlink(HK_RAN); return 1; }
+
+fn test_stop_before_command() {
+    test_group("a stop found by the first look is one for this command (exec.cyr, 0.63.2)");
+    var buf = alloc(4097);
+    var st[16];
+    xunlink(HK_RAN);
+    # the key waited in the terminal, and the look that gives the generation is the one that reads it
+    _hk_poll_arm(1);
+    var t0 = clock_now_ms();
+    assert_eq(exec_shell_capture("echo ran > /tmp/thoth_t_hooks_ran; sleep 5", buf, 4096, 5000, &st), 0, "nothing is captured");
+    assert(clock_now_ms() - t0 < 1000, "...at once");
+    assert_eq(load64(&st), 0 - 4, "...as a stop");
+    assert_eq(load64(&st + 8), 0, "...and no deadline");
+    assert_eq(exec_capture_unbegun(), 1, "...of a command that never began");
+    assert_eq(_hk_ran(), 0, "...which is so");
+    # the second look: it had begun
+    _hk_poll_arm(2);
+    exec_shell_capture("echo ran > /tmp/thoth_t_hooks_ran; sleep 5", buf, 4096, 5000, &st);
+    assert_eq(load64(&st), 0 - 4, "one that comes later stops it");
+    assert_eq(exec_capture_unbegun(), 0, "...and it had begun");
+    _hk_ran();
+    # a stop that was already up is another line's
+    _hk_poll_arm(0);
+    intr_signal();
+    var n = exec_shell_capture("echo hi", buf, 4096, 5000, &st);
+    assert_eq(load64(&st), 0, "one asked for before the look does not stop it");
+    assert_eq(n, 3, "...and it ran");
+    # the words
+    _hk_poll_arm(1);
+    _hk_ring(&_hk_run);
+    assert_eq(_t_feed_has("interrupted — before the command started; nothing ran"), 1, "/run says that nothing ran");
+    assert_eq(_t_feed_has("process group"), 0, "...and not that it was killed");
+    assert_eq(_hk_ran(), 0, "...which is so");
+    _hk_poll_arm(2);
+    _hk_ring(&_hk_run);
+    assert_eq(_t_feed_has("interrupted — stopped by the operator (the process group was killed)"), 1, "...as it does of one that ran");
+    _hk_ran();
+    var sv_pol = _gate_tron;
+    _gate_tron = 0;
+    _cfg_shell_enabled = 1;
+    grants_clear();
+    _grant_add("run shell", "echo ran > /tmp/thoth_t_hooks_ran");
+    _hk_poll_arm(1);
+    assert_streq(shell_run_tool("{\"command\":\"echo ran > /tmp/thoth_t_hooks_ran\"}"), "(no output; interrupted by the operator before it started - nothing ran)", "the model is told so too");
+    assert_eq(shell_last_ok(), 0, "...and it is no success");
+    assert_eq(_hk_ran(), 0, "...and it did not run");
+    grants_clear();
+    _cfg_shell_enabled = 0;
+    _gate_tron = sv_pol;
+    # a hook: no verdict, and not one that fired
+    _cfg_hook_pre_tool = "echo ran > /tmp/thoth_t_hooks_ran";
+    hooks_reset();
+    _hk_poll_arm(1);
+    assert_eq(_hk_ring(&_hk_pre), 0, "a pre_tool hook that never began denies: it gave no answer");
+    assert_eq(hooks_fired(), 0, "...and is not counted as run");
+    assert_eq(hooks_blocked(), 1, "...but as a block");
+    assert_eq(_hk_ran(), 0, "...and it did not run");
+    _cfg_hook_pre_tool = 0;
+    hooks_reset();
+    # the wait for a job
+    if (job_supported() == 1) {
+        exec_wait_poll_set(0);
+        var j = job_find(job_start("sleep 5"));
+        _hk_poll_arm(1);
+        t0 = clock_now_ms();
+        assert_eq(job_wait(j, 3000), 2, "a wait for a job is stopped by the first look too");
+        assert(clock_now_ms() - t0 < 1000, "...at once");
+        job_stop_all();
+    }
+    exec_wait_poll_set(0);
+    intr_reset();
+    feed_init();
+    return 0;
+}
+
+# --- /state ---
+fn _hk_state_on() { return _state_hooks_row(1); }
+fn _hk_state_off() { return _state_hooks_row(0); }
+fn test_state_hooks() {
+    test_group("/state says when no hook can run (commands.cyr, 0.63.2)");
+    _cfg_hook_session_start = "a"; _cfg_hook_pre_tool = "b"; _cfg_hook_post_tool = "c"; _cfg_hook_session_end = "d";
+    hooks_reset();
+    _hk_ring(&_hk_state_on);
+    assert_eq(_t_feed_has("session_start "), 1, "the hooks are named");
+    assert_eq(_t_feed_has("pre_tool(blocking) "), 1, "...the one that can deny as such");
+    assert_eq(_t_feed_has("post_tool session_end "), 1, "...and the rest");
+    assert_eq(_t_feed_has("NOT RUNNING"), 0, "...as what runs");
+    _hk_ring(&_hk_state_off);
+    assert_eq(_t_feed_has("session_start pre_tool post_tool session_end "), 1, "with no shell they are named too");
+    assert_eq(_t_feed_has("— NOT RUNNING: no shell on this target"), 1, "...and that none of them runs");
+    assert_eq(_t_feed_has("(blocking)"), 0, "...so none blocks");
+    _cfg_hook_pre_tool = 0;
+    _hk_ring(&_hk_state_off);
+    assert_eq(_t_feed_has("NOT RUNNING"), 1, "...also when pre_tool, which alone said it, is not one of them");
+    _cfg_hook_session_start = 0; _cfg_hook_post_tool = 0; _cfg_hook_session_end = 0;
+    feed_init();
+    return 0;
+}
+
+# --- thoth acp ---
+var _hk_acp_answered = 0;
+fn _hk_acp_poll() { if (_at_has("\"protocolVersion\":1") == 1) { _hk_acp_answered = 1; } return intr_seq(); }
+fn test_acp_session_start() {
+    test_group("thoth acp answers its client, then runs the session_start hook (acp.cyr, 0.63.2)");
+    var sv_poll = _exec_wait_poll;
+    var om = out_mode();
+    out_mode_set(OUT_NULL);
+    _at_reset();
+    xunlink(HK_RAN);
+    hooks_reset();
+    _cfg_hook_session_start = "echo x >> /tmp/thoth_t_hooks_ran";
+    _hk_acp_answered = 0;
+    exec_wait_poll_set(&_hk_acp_poll);
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+    assert_eq(hooks_fired(), 0, "an initialize that is refused starts nothing");
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+    assert_eq(hooks_fired(), 1, "the first one that is answered runs the hook");
+    assert_eq(_hk_acp_answered, 1, "...with the answer out before it began: a client waits for that one, and gives up");
+    acp_test_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+    assert_eq(hooks_fired(), 1, "...once, whatever a client asks again");
+    _cfg_hook_session_start = 0;
+    _hk_ran();
+    hooks_reset();
+    exec_wait_poll_set(sv_poll);
+    out_mode_set(om);
+    _at_reset();
+    return 0;
+}
+
+fn test_hooks() {
+    test_hook_said();
+    test_stop_before_command();
+    test_state_hooks();
+    test_acp_session_start();
+    return 0;
+}
+#endif
+#endif

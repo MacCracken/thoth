@@ -180,6 +180,15 @@ fn test_net_stop() {
     assert_eq(r2, 0, "a GET is left the same way");
     assert_eq(net_stopped(), 1, "...stopped");
     atomic_store(&_nt_release, 1);
+    # 0.63.2: a stop that the first look finds is one for this call, as it is for a command (hooks.cyr)
+    _nt_arm(1);
+    var t1 = thread_create(&_nt_releaser, 1500);
+    t0 = clock_now_ms();
+    r2 = net_get(0, "http://x/", h, 0);
+    el = clock_now_ms() - t0;
+    assert_eq(net_stopped(), 1, "an Esc that waited in the terminal leaves the call too");
+    assert(el < 1000, "...at the first tick");
+    if (t1 != 0) { thread_join(t1); }
     # after a stop the next call starts clean
     _nt_arm(0);
     net_do_set(&_nt_fake_fast);
@@ -320,7 +329,7 @@ fn test_net_stopped_callers() {
     _nt_arm(2);
     net_do_set(&_nt_fake_hold);
     var hh = sandhi_headers_new();
-    assert_eq(_hoosh_blocking_turn("http://x/", hh, 2, "m"), 0, "a stopped plain turn is rc 0 (no reply: hoosh_send pops the user turn)");
+    assert_eq(_hoosh_blocking_turn("http://x/", hh, 2), 0, "a stopped plain turn is rc 0 (no reply: hoosh_send pops the user turn)");
     atomic_store(&_nt_release, 1);
     # an MCP call the operator walked away from
     _cfg_daimon_url = "http://127.0.0.1:9";
@@ -396,6 +405,7 @@ fn _ntp_worker(arg) {
     while (atomic_load(&_ntp_hold) == 1) { sleep_ms(1); }
     return 0;
 }
+fn _ntp_later(arg) { sleep_ms(1000); atomic_store(&_ntp_hold, 0); return 0; }
 fn test_net_par_join() {
     test_group("the parallel batch's wait (agent.cyr, 0.54.0)");
     assert_eq(_par_alloc(), 1, "premise: the slots");
@@ -418,6 +428,14 @@ fn test_net_par_join() {
     var i = 0;
     while ((i < 2000) && (_par_busy() == 1)) { sleep_ms(1); i = i + 1; }
     assert_eq(_par_busy(), 0, "once it ends the slots are free");
+    atomic_store(&_ntp_hold, 1);
+    store64(_par_thread, thread_create(&_ntp_worker, 0));
+    _nt_arm(1);
+    var rel = thread_create(&_ntp_later, 0);
+    assert_eq(_par_join(1), 1, "a stop that the first look finds leaves the batch too (0.63.2)");
+    if (rel != 0) { thread_join(rel); }
+    i = 0;
+    while ((i < 2000) && (_par_busy() == 1)) { sleep_ms(1); i = i + 1; }
     # no surface: a plain join, and the floor's handles are consumed too
     net_poll_set(0);
     store64(_par_thread, thread_create(&_ntp_worker, 0));
@@ -762,6 +780,11 @@ fn test_net_stall() {
     assert_eq(sr, 0, "...with no result to read, as a job left on a stop has none");
     assert_eq(_nt_ev_n, 1, "...and what had arrived was handed over");
     assert(el < 450, "...before the deadline");
+    _nt_arm(1);
+    _nts_go(1, 60, 200);
+    sr = _nts_stream(url, h, opts);
+    _nts_end();
+    assert_eq(net_stopped(), 1, "...and so does one that the first look finds (0.63.2)");
     # with no deadline there is no stall, and the stop is the only way out
     var forever = sandhi_http_options_new();
     sandhi_http_options_read_ms(forever, 0);

@@ -280,40 +280,6 @@ fn _agent_work_clear(back, want) {
     _agent_work_len = ctx_clear(_agent_work, n, upto, want);
     return was - _agent_work_bytes();
 }
-# _agent_ctx_refused: the round was refused. When that was for its length, what thoth took for the model's window was wrong: the limit becomes less than what was
-# sent, and 1 says the round is worth asking again.
-fn _agent_ctx_refused() {
-    var sent = _ctx_sent;
-    if ((agent_err_seen() == 0) || (sent <= CTX_BODY_MIN)) { return 0; }
-    if (ctx_too_long(agent_err_code(), agent_err_msg()) == 0) { return 0; }
-    _ctx_learned = sent * 2 / 3;
-    ui_emit(ROLE_FAINT, "  [longer than this model takes: leaving older work out and asking again]"); oprintln("");
-    log_begin("context_refused"); log_kv_int("sent", sent); log_kv_int("limit", _ctx_learned); log_commit(SK_WARN);
-    return 1;
-}
-# _agent_think_refused (0.63.1): the round was refused because the model's thinking did not come back with it, or, later, because it did: a gateway can send a
-# name somewhere else, and a refusal can be misread. 1 says ask again, with it or without. Each once for a model: a second such refusal stands.
-fn _agent_think_refused() {
-    if (agent_err_seen() == 0) { return 0; }
-    var back = ctx_think_asked(agent_err_msg());
-    if (back == 1) {
-        if (ctx_think_on() == 0) { return 0; }
-        ui_emit(ROLE_FAINT, "  [this model wants its own thinking back: asking again with it]"); oprintln("");
-    } else {
-        if (ctx_think_refused(agent_err_msg()) == 0) { return 0; }
-        if (ctx_think_off() == 0) { return 0; }
-        ui_emit(ROLE_FAINT, "  [this model no longer takes its own thinking back: asking again without it]"); oprintln("");
-    }
-    log_begin("think_back"); log_kv_int("send", back); log_kv_int("status", agent_err_code()); log_commit(SK_INFO);
-    return 1;
-}
-# _agent_ask_again (0.63.1): what the refusal just read is worth. 1: ask the round again, without the cache field, or with the model's thinking, or without it. 2:
-# again, with less in it, which `too_long` counts: twice, each time a third smaller. 0: it stands.
-fn _agent_ask_again(too_long) {
-    if ((hoosh_cache_refuse() == 1) || (_agent_think_refused() == 1)) { return 1; }
-    if (too_long < 2) { if (_agent_ctx_refused() == 1) { return 2; } }
-    return 0;
-}
 # _agent_round_close: every call of the round gets a result. An Esc between two calls leaves the rest unanswered, and a provider refuses a conversation that
 # holds a call with no result, now that it is sent again.
 fn _agent_round_close() {
@@ -1687,7 +1653,7 @@ fn _par_join(batch) {
         }
         return 0;
     }
-    var gen0 = net_poll_now();
+    var gen0 = net_poll_first();
     while (_par_reap() > 0) {
         if (net_poll_now() != gen0) {
             s = 0;
@@ -2390,11 +2356,7 @@ fn _agent_set_refused(status, said) {
     _agent_round_kind = 3;
     return 0;
 }
-fn _agent_refused_say() {
-    emit("  hoosh returned HTTP "); ofmt_int(_agent_round_status); oprintln("");
-    if (_agent_round_said != 0) { emit("  "); _hoosh_print_str(_agent_round_said); }
-    return 0;
-}
+fn _agent_refused_say() { return hoosh_http_say(_agent_round_status, _agent_round_said); }
 
 # _agent_round_broke (0.63.1): 1, with the round's outcome set, when it brought the provider's error or broke off. A round that broke off, at the
 # gateway or behind it, runs none of its `calls`, also one that arrived whole. `sr` is the stream's result, or 0 for a whole response.
@@ -2875,7 +2837,7 @@ fn agent_turn(prompt) {
         _agent_round_health(k);
         _agent_round_cost(priced);
         if ((k == 3) || (_agent_empty_stream == 1)) {
-            var again = _agent_ask_again(too_long);
+            var again = ctx_ask_again(_ctx_sent, 0, too_long, 1);
             if (again == 2) { too_long = too_long + 1; }
             if (again > 0) { k = 5; }
         }

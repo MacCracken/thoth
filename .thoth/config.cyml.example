@@ -71,16 +71,22 @@
 # ⚠ The legacy `./thoth.cyml` is still read, and is now the LOCAL layer (so it overrides the global per
 # key like any local file). A legacy load is ANNOUNCED — in the greeting, in `/state`, and by `/reload`.
 #
-# An array that is never closed would take the lines below it with it, and a string its own setting, your
-# guards among them, so thoth names the file and the line. If thoth starts on a damaged global file, it is
+# An array that is never closed would take the lines below it with it, a missing comma makes one pattern of
+# two, and a line with no `=` sets nothing: your guards may be among what is lost. So a file that lacks a
+# quote, a bracket, a comma, an `=` or a line break where one belongs, has a list in braces, or a no-break
+# space beside a quote, is damaged, and thoth names the file and the line. If thoth starts on a damaged global file, it is
 # unconfigured until you repair the file and start thoth again; of a repository's file it uses what can be
-# read. On /reload, a damaged global file leaves everything as it was, and a repository's file leaves what it
-# held before in use, while the global one is read as ever.
+# read. On /reload, a damaged global file leaves everything as it was, and a repository's file leaves what
+# it held before in use, while the global one is read as ever. A repository's file that you may not read is
+# named and ignored, and one in a directory above it is not used in its place.
+#
+# Text that sets nothing, a setting set twice, one below a `---` and an on/off setting that is neither true nor
+# false are named with the keys thoth does not know, and thoth goes on.
 #
 # This is NOT the build manifest (that is cyrius.cyml). It is thoth's own
 # runtime config, read at startup and re-read on /reload (hot keys only — /reload
 # prints which). It is a CYML file: TOML above an
-# optional `---`, markdown below (the body, if any, is ignored).
+# optional `---`, markdown below (the body, if any, is ignored: a setting there is not read).
 #
 # The [hoosh] table wires the hoosh seam (M3). Declaring a `url` is what flips
 # the seam from absent -> remote-client: thoth POSTs OpenAI-compatible chat
@@ -158,7 +164,8 @@ model = "claude-haiku-5-5"
 # the last compaction (0.40.0; it counts from the last one since 0.56.2).
 # Off by default. Summarizes the older turns into a recap and stops sending them,
 # announcing when it acts. A long stretch takes one small model call per 24 KB. A TOKEN threshold, deliberately: context_tokens
-# is about what fits in one request, this is about what the session has COST.
+# is about what fits in one request, this is about what the session has COST. Replies
+# that came with no token count do not count toward it; /context says how many.
 # compact_at = 150000
 
 # [guard] — scan untrusted PROSE for prompt-injection attempts (0.41.0). DEFAULT
@@ -207,16 +214,16 @@ model = "claude-haiku-5-5"
 #   still does. xhigh and max are the levels Claude 4.7 and later take (xhigh is
 #   the recommended agentic-coding level there); hoosh >= 2.8.0 turns a level into
 #   the nearest one the serving model has.
-#   hoosh passes it to Claude, Gemini (2.5 and later), OpenAI, Grok, DeepSeek and
-#   Groq's gpt-oss. Another model is told only if its [[models]] block in hoosh's own
-#   config says `reasoning = true`, and one from an Ollama on plain http is never told.
-#   OpenAI's models from gpt-5.4 on do not think while they are offered tools
-#   ([hoosh].tools), whatever the level. gpt-6-astra, gpt-6.1-sol, gpt-6.2-sol,
-#   gpt-6.2-astra and gpt-6.3-astra take no tools at all: use them with tools = false.
+#   hoosh passes it to Claude, Gemini (2.5 and later), OpenAI, Grok, DeepSeek,
+#   Groq's gpt-oss and the models on Ollama that think. Another model is told only if
+#   its [[models]] block in hoosh's own config says `reasoning = true`.
+#   OpenAI's models from gpt-5.6 on, and Ollama's that think, do so unasked, beside
+#   tools too. OpenAI bills that as output.
 #   What a model thought shows in the window (Ctrl+R or F5 folds it), in an editor
 #   and in /save. Claude and Gemini show it only when a level is set, OpenAI never.
-#   All of this needs hoosh 2.13.2. Before it, Gemini was not told and showed
-#   nothing, nor did a reply that is not streamed ([hoosh].stream = false).
+#   All of this needs hoosh 2.14.2. Before 2.14.1 OpenAI's models from gpt-5.4 on did
+#   not think beside tools, and gpt-6-astra, 6.1-sol, 6.2-sol, 6.2-astra and 6.3-astra
+#   took no tools at all. Before 2.14.0 Ollama's were not told.
 #   A higher level asks for a higher output ceiling with it (16K up to high, 32K
 #   at xhigh, 64,000 at max — within every current Claude model's ceiling) — see
 #   max_tokens below. A repository's .thoth/config.cyml may only LOWER the level
@@ -429,10 +436,15 @@ model = "claude-haiku-5-5"
 
 # [hooks] — run your own commands at agent events (0.41.0). All unset by default.
 #
-#   session_start   once, before the first turn
+#   session_start   once, before the first turn, and before thoth asks whether
+#                   the gateway is up: a hook may start it. The TUI and the
+#                   window are up by then, and what you enter waits for it
 #   pre_tool        before EVERY tool — a NON-ZERO EXIT BLOCKS THE CALL
 #   post_tool       after a tool ran (cannot block)
-#   session_end     once, at exit
+#   session_end     once, at exit: also when thoth is told to end by SIGTERM or
+#                   SIGHUP, or its terminal closes (0.63.2). Not in a one-shot
+#                   run a signal ends, nor when a second SIGTERM comes more than
+#                   a second after the first
 #
 # Event facts arrive in the ENVIRONMENT — THOTH_EVENT, THOTH_TOOL, THOTH_ARGS —
 # never spliced into your command, because a tool name is text the MODEL chose.
@@ -447,10 +459,18 @@ model = "claude-haiku-5-5"
 # with. It can only ever DENY: it runs alongside the t-ron gate, so the strictest
 # verdict wins and a hook can never widen authority.
 #
+# What a hook prints is shown to YOU, the first 4 KB of it. The model never sees
+# it: to tell the model something, write a file it reads (0.63.2). A hook that
+# exits non-zero says so, and thoth goes on, except that pre_tool blocks. With no
+# screen (`thoth -p`, `thoth acp`) a hook that failed is reported on stderr, and
+# one that did its work is not.
+#
 # ⚠ A hook runs unsandboxed as you, same footing as /run.
-# Esc stops a running hook (0.52.0) — in the TUI during a turn's tool phase, in the window at any time
-# (the window's close does too). Its process group is killed as timeout_ms kills it, and a pre_tool hook
-# stopped this way gave no verdict, so it DENIES — "interrupted", never an allow.
+# Esc stops a running hook in the TUI and the window (0.52.0; session_start in the
+# TUI since 0.63.2), Ctrl-C in the line REPL too. Its process group is killed as
+# timeout_ms kills it, and a pre_tool hook stopped this way gave no verdict, so it
+# DENIES — "interrupted", never an allow.
+# On AGNOS there is no shell to run one with: /state says NOT RUNNING.
 # ⚠ QUOTING. Use a DOUBLE-quoted TOML string and escape any inner double quotes
 # (\"). A single-quoted TOML literal string works ONLY if it contains no double
 # quote — the config parser truncates a literal string at the first one, which for
@@ -835,6 +855,7 @@ model = "claude-haiku-5-5"
 # must match one). These are a COARSE convenience speed-bump against obvious footguns, NOT a sandbox —
 # a shell can cd / chain / base64-decode around a string glob. Real containment is: default-off, your
 # trust decision to enable, the t-ron policy, and running thoth itself under OS-level confinement.
+# A list holds 64 patterns; thoth says so when there are more.
 # Output is captured through a pipe (0.53.3); no file is written. A command that exceeds the timeout is killed by PROCESS
 # GROUP (0.20.1: kill(-pgid, SIGKILL)), so a backgrounded child dies with the shell.
 # 0.60.0: `timeout_ms` is what a call gets when it asks for nothing; the model may ask for more, up to `max_timeout_ms`

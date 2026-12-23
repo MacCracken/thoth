@@ -219,6 +219,16 @@ fn _greet_pins_row() {
     return 0;
 }
 var GREET_PROBING = 2;     # 0.54.0 (M-9): `up` while the probe is out: the first frame does not wait for it
+var GREET_HOOK = 3;        # 0.63.2: and before it is asked: the session_start hook runs first, as it may be what starts the gateway
+var _greet_hook = 0;
+fn greet_hook_set(on) { _greet_hook = on; return 0; }     # the surface's to say: this file runs in one that has no hooks
+# greet_up: `up` as it stands.
+fn greet_up() {
+    if (_greet_hook == 1) { return GREET_HOOK; }
+    if (hoosh_health_pending() == 1) { return GREET_PROBING; }
+    if (hoosh_health() == HOOSH_HEALTH_UP) { return 1; }
+    return 0;
+}
 fn greet_build(up) {
     _greet_ensure();
     _greet_rows = 0; _greet_spans = 0; _greet_tlen = 0;
@@ -245,6 +255,10 @@ fn greet_build(up) {
             _greet_span(ROLE_GREEN, "hoosh @ "); _greet_span_clean(ROLE_GREEN, config_hoosh_url());
         } elif (up == GREET_PROBING) {
             _greet_span(ROLE_MUTED, "checking hoosh");
+            _greet_row();
+            _greet_span(ROLE_MUTED, "hoosh @ "); _greet_span_clean(ROLE_MUTED, config_hoosh_url());
+        } elif (up == GREET_HOOK) {
+            _greet_span(ROLE_MUTED, "running the session_start hook");
             _greet_row();
             _greet_span(ROLE_MUTED, "hoosh @ "); _greet_span_clean(ROLE_MUTED, config_hoosh_url());
         } else {

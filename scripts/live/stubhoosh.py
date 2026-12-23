@@ -16,7 +16,8 @@ GET /v1/models (one model: stub-model) and GET /v1/health. The LAST user message
   round: <json>  one round of tool calls, [["edit", {"path": "a.txt", ...}], ...], then "done" once their results come back (all are logged)
   loop: <n> <path> n rounds, each one `read_file` call on <path>, then "done": a long turn
   slowcall: <tool> the same as call:, sent after a 2 s pause (a turn to type ahead into)
-  stall: <n>     one content delta, then only `: keep-alive` comments for n seconds: hoosh with a provider gone quiet
+  stall: <n>     one content delta, then only `: keep-alive` comments for n seconds: hoosh with a provider gone quiet. With an absolute path in
+                 place of n, until that file is there, or for a minute
   hush: <n>      one content delta, then nothing at all for n seconds: a provider gone quiet, for a run with a real hoosh in front
   md             a markdown reply (heading, bold, inline code, a list, a fenced block, a table, a quote)
   cut: <x>       content "partial answer about <x>", then finish_reason "length" (the output ceiling)
@@ -43,8 +44,10 @@ request that asks for the cache has in common with the one before it as cached t
 STUB_THINK is a comma-separated list of models whose provider wants their thinking back, as DeepSeek's does: a request of one of them that has tools is
 refused unless every message of the assistant's has a reasoning_content that is not blank, each reply of theirs has a thought ("thought 7."),
 and what came back is logged as `THOUGHTS <json list>`. Every other model's provider refuses the field, as Mistral's does.
+STUB_STRICT is a JSON object of models whose provider has rules of its own: {"m": {"window": tokens, "no_cache": true}}, a window as STUB_WINDOW is and
+whether it refuses cache_control. Their refusals come as hoosh hands on a provider's: an error in the stream, and unstreamed a 502.
 STUB_CATALOG names a JSON file, read at each request while it is there: {"data": [...], "providers": [...], "wait": seconds, "status": code}, what
-GET /v1/models/catalog and /v1/health/providers say. Every chat request is also logged as `SIZE <bytes>` and `AS <model> | <the first 200 characters of its system message>`.
+GET /v1/models/catalog and /v1/health/providers say. Every chat request is also logged as `SIZE <bytes>` and `AS <model> | <the first 200 characters of its system message>`, and every GET as `GET <path>`.
 """
 import http.server
 import json
@@ -66,6 +69,7 @@ def bigtext(n):
 
 
 ERROR = {"type": "upstream_error", "code": 529, "message": "Overloaded, try later"}
+STRICT = json.loads(os.environ.get("STUB_STRICT", "{}"))
 THINK = set(filter(None, os.environ.get("STUB_THINK", "").split(",")))
 THOUGHTS = [0]
 LOOPS = {}
@@ -89,7 +93,10 @@ def refuse(body, size):
         return "Too many messages: %d (max 256)" % len(msgs)
     if size > 1048576:
         return "request body over 1 MB: %d" % size
-    window = int(os.environ.get("STUB_WINDOW", "0"))
+    rules = STRICT.get(body.get("model"), {})
+    if rules.get("no_cache") and "cache_control" in json.dumps(body):
+        return "cache_control: Extra inputs are not permitted"
+    window = rules.get("window") or int(os.environ.get("STUB_WINDOW", "0"))
     if window and size // 3 > window:
         return "prompt is too long: %d tokens > %d maximum" % (size // 3, window)
     wants = body.get("model") in THINK
@@ -205,6 +212,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        print("GET", self.path, flush=True)
         say = os.environ.get("STUB_CATALOG", "")
         if say and os.path.exists(say):
             cat = json.load(open(say))
@@ -229,6 +237,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         why = refuse(body, len(raw_body))
         if why:
             print("REFUSE", why, flush=True)
+            if body.get("model") in STRICT and not body.get("stream"):
+                return self._json(502, {"error": {"message": "upstream provider returned HTTP 400: " + why, "type": "upstream_error"}})
+            if body.get("model") in STRICT:
+                said = [{"error": {"type": "upstream_error", "code": 400, "message": why}, "choices": [{"index": 0, "delta": {}, "finish_reason": "error"}]},
+                        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}]
+                raw = b"".join(b"data: " + json.dumps(c).encode() + b"\n\n" for c in said) + b"data: [DONE]\n\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                return self.wfile.write(raw)
             return self._json(400, {"error": {"message": why, "type": "invalid_request_error"}})
         msgs = body.get("messages", [])
         stream = bool(body.get("stream"))
@@ -316,7 +335,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 event({}, "tool_calls")
             elif kind == "stall":
                 event({"role": "assistant", "content": "stalled "})
-                for k in range(int(float(arg) * 2)):
+                for k in range(120 if arg[:1] == "/" else int(float(arg) * 2)):
+                    if arg[:1] == "/" and os.path.exists(arg):
+                        break
                     time.sleep(0.5)
                     send(b": keep-alive\n\n")
                     self.wfile.flush()

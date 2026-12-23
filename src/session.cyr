@@ -431,6 +431,10 @@ fn session_reset() {
 fn session_tokens() { return _sess_tokens; }
 fn session_tokens_seen() { return _sess_tokens_seen; }
 fn session_uncounted() { return _sess_uncounted; }
+# session_tokens_whole / session_cost_whole (0.63.2): 1 when every reply is in the sum. One that came with no count, or no price, makes it a part, and a
+# part is not told as the whole: a script's field is left out, and the bars mark theirs.
+fn session_tokens_whole() { if ((_sess_tokens_seen == 1) && (_sess_uncounted == 0)) { return 1; } return 0; }
+fn session_cost_whole() { if ((_sess_cost_seen == 1) && ((_sess_cost_unpriced + _sess_uncounted) == 0)) { return 1; } return 0; }
 fn session_add_tokens(n) {
     if (n < 0) { return 0; }
     _sess_tokens = _sat_add(_sess_tokens, n);             # 0.52.6 (audit E8): saturates, never wraps below a ceiling
@@ -693,6 +697,7 @@ fn session_history_reason_last_set(text, len) {
     var n = len;
     if (n > (MSG_REASON_CAP - 1)) { n = MSG_REASON_CAP - 1; }
     var ra = alloc(8 + n + 1);
+    if (ra == 0) { store64(m + 48, 0); return 0; }       # 0.63.2: no memory for it: a reply without its thinking
     store64(ra, n);
     memcpy(ra + 8, text, n);
     store8(ra + 8 + n, 0);
@@ -796,18 +801,30 @@ fn session_history_append(role, content, clen) {
     var model = 0;
     # 0.63.1: by name also when it is the configured one, which may be another when the conversation is next read
     if (streq(role, "assistant") == 1) { model = hoosh_model_or(session_model()); }   # attribute the reply to its producing model
-    return _session_history_append_ex(role, content, clen, model);
+    if (_session_history_append_ex(role, content, clen, model) == 0) { return 0; }
+    var what = "message";
+    if (streq(role, "assistant") == 1) { what = "reply"; }
+    note_emit_role(ROLE_RED, "  out of memory"); note_emit(": this "); note_emit(what); note_println(" is not kept in the conversation. Start thoth again to free some.");
+    log_begin("message_not_kept"); log_kv_str("role", role); log_kv_int("bytes", clen); log_commit(SK_ERROR);
+    return 0 - 1;
 }
 
 # _session_history_append_ex: the append worker. `model` (a cstr, or 0) is COPIED to stable per-message storage —
 # never aliased, because session._model_buf (what session_model() returns) is one shared buffer a mid-session
 # switch overwrites; a raw alias would retroactively rewrite every earlier reply's model.
+# 0.63.2: 0, or -1 when there was no memory for the text, and SESS_NO_ROOM stands for it: a long reply was copied to address 0. A store being
+# loaded counts as not read whole then, so that line is never saved over the message.
+var SESS_NO_ROOM = "[This message was not kept: thoth had no memory left for it.]";
 fn _session_history_append_ex(role, content, clen, model) {
     var m = alloc(MSG_SZ);
     store64(m, role);
+    var rc = 0;
     var c = alloc(clen + 1);
-    if (clen > 0) { memcpy(c, content, clen); }
-    store8(c + clen, 0);
+    if (c == 0) { c = SESS_NO_ROOM; rc = 0 - 1; _sess_load_bad = SESS_BAD_READ; }
+    else {
+        if (clen > 0) { memcpy(c, content, clen); }
+        store8(c + clen, 0);
+    }
     store64(m + 8, c);
     store64(m + 16, session_turns());       # 0.30.19: tag the message with the current turn (for per-turn tool cards)
     var mv = 0;
@@ -840,7 +857,7 @@ fn _session_history_append_ex(role, content, clen, model) {
     # 0.33.1: auto-title an untitled conversation from its first USER message.
     if (conv_title(_conv_active) == 0) { if (streq(role, "user") == 1) { conv_set_title(_conv_active, _conv_autotitle(content, clen)); } }
     conv_touch(_conv_active);                # 0.33.0: bump the active conversation's updated-at
-    return 0;
+    return rc;
 }
 
 # session_history_pop_last: drop the most recent message — used to roll back the
@@ -904,6 +921,8 @@ fn session_rewind_to_last_user() {
     # 0.36.4: the recap may describe messages this rewind just un-said. 0.56.2: only then, and the floor goes with it: cleared alone it left
     # the messages under the floor unsent and unsummarized, so /retry after /compact lost them.
     if (idx < session_recap_covers()) { session_recap_clear(); hoosh_compact_floor_clear(); }
+    # 0.63.2: nor may the floor hold back the question that is asked again: a big one that got no answer leaves it past the last message, with tools
+    if (hoosh_compact_floor() > idx) { hoosh_compact_floor_set(idx); }
     conv_touch(_conv_active);                # the active conversation mutated — bump its updated-at
     return content;
 }
@@ -1953,8 +1972,14 @@ fn sess_persist_save() {
     return 0;
 }
 
-# sess_persist_finish: at the end of a run, the save another thoth's lock put off. A no-op when the last one went through.
-fn sess_persist_finish() { if (_sess_busy == 1) { sess_persist_save(); } return 0; }
+# sess_persist_finish: at the end of a run, the save another thoth's lock put off. A no-op when the last one went through. 0.63.2: what is not saved
+# by now is gone, and is said: the turn that was stopped for the end is among it, and the feed that could have told of it is no longer there.
+fn sess_persist_finish() {
+    if (_sess_busy == 1) { sess_persist_save(); }
+    if (_sess_busy == 1) { emit_err("thoth: another thoth held the session file: what was said since the last save is lost\n"); }
+    elif (_sess_broke == 1) { emit_err("thoth: the session file could not be written: what was said since the last save is lost\n"); }
+    return 0;
+}
 fn sess_persist_active() { if (_sess_path != 0) { return 1; } return 0; }
 fn sess_persist_path() { return _sess_path; }                       # the bound file, or 0 (0.48.0: the greeting's session row)
 fn sess_persist_init_failed() { return _sess_init_failed; }

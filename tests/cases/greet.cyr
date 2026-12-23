@@ -63,6 +63,17 @@ fn test_greet_probing() {
     assert_eq(chk, 1, "the status row says it is checking");
     assert_eq(ready, 0, "...and not READY");
     assert_eq(bad, 0, "...and not unreachable");
+    greet_build(GREET_HOOK);
+    r = 0; chk = 0; ready = 0; var hk = 0; var at = 0;
+    while (r < greet_rows()) {
+        if (_tg_row_has(r, "running the session_start hook") == 1) { hk = 1; }
+        if (_tg_row_has(r, "hoosh @ ") == 1) { at = 1; }
+        if ((_tg_row_has(r, "checking hoosh") == 1) || (_tg_row_has(r, "hoosh unreachable") == 1) || (_tg_row_has(r, "READY") == 1)) { chk = 1; }
+        r = r + 1;
+    }
+    assert_eq(hk, 1, "before the probe is sent it says what runs (0.63.2)");
+    assert_eq(at, 1, "...and where hoosh is");
+    assert_eq(chk, 0, "...and claims none of the three");
     greet_build(0);
     r = 0; chk = 0; bad = 0;
     while (r < greet_rows()) {
@@ -98,6 +109,30 @@ fn _tgp_land() {
     atomic_store(&_tgp_release, 0);
     return 0;
 }
+# _tgp_rows: how many rows hold `needle`; _tgp_last: the row number of the last that does, or -1.
+fn _tgp_rows(needle) {
+    var n = 0;
+    var i = 0;
+    while (i < feed_count()) { if (_t_count_sub(feed_line_ptr(i), feed_line_len(i), needle, strlen(needle)) > 0) { n = n + 1; } i = i + 1; }
+    return n;
+}
+fn _tgp_last(needle) {
+    var at = 0 - 1;
+    var i = 0;
+    while (i < feed_count()) { if (_t_count_sub(feed_line_ptr(i), feed_line_len(i), needle, strlen(needle)) > 0) { at = i; } i = i + 1; }
+    return at;
+}
+fn _tgp_say(s) { out_mode_set(OUT_RING); ui_emit(ROLE_MUTED, s); feed_flush_pending(); out_mode_set(OUT_FD1); return 0; }
+# _tgp_start: a start with the probe out: the greeting, then `s` under it when there is one, as tui_loop's own notices stand there.
+fn _tgp_start(s) {
+    feed_init();
+    var r = hoosh_health_begin();
+    out_mode_set(OUT_RING);
+    _tui_greet_show();
+    out_mode_set(OUT_FD1);
+    if (s != 0) { _tgp_say(s); _tui_start_rows = feed_count(); }
+    return r;
+}
 fn test_tui_probe_land() {
     test_group("a slow probe lands on the greeting (tui.cyr, 0.54.0)");
     var sv = _cfg_hoosh_url;
@@ -116,6 +151,8 @@ fn test_tui_probe_land() {
     _tgp_land();
     assert_eq(_tgp_feed_has("checking hoosh"), 0, "the answer rewrites it");
     assert_eq(_tgp_feed_has("hoosh unreachable"), 1, "...to the answer");
+    assert_eq(_tgp_feed_has("hoosh: unreachable"), 0, "...which is said once");
+    assert_eq(feed_top(), 0, "...and the greeting is done");
     feed_init();
     assert_eq(hoosh_health_begin(), 0, "premise: a second probe is out");
     out_mode_set(OUT_RING);
@@ -124,8 +161,97 @@ fn test_tui_probe_land() {
     feed_flush_pending();
     out_mode_set(sv_mode);
     _tgp_land();
+    assert_eq(_tgp_feed_has("checking hoosh"), 0, "a line under it does not leave the greeting checking for ever (0.63.2)");
+    assert_eq(_tgp_feed_has("hoosh unreachable"), 1, "...it has the answer");
     assert_eq(_tgp_feed_has("a conversation line"), 1, "a feed holding more than the greeting is not cleared");
     assert_eq(_tgp_feed_has("hoosh: unreachable"), 1, "...and the failure is a line of its own");
+    assert(_tgp_last("hoosh: unreachable") > _tgp_last("a conversation line"), "...the last one, where the operator looks");
+    # 0.63.2: what the start itself said under the greeting (a hook's report, a notice)
+    assert_eq(_tgp_start("  [hook session_start] ready"), 0, "premise: a third is out");
+    _tgp_land();
+    assert_eq(_tgp_rows("[hook session_start] ready"), 1, "a line of the start stays, once");
+    assert(_tgp_last("hoosh unreachable") < _tgp_last("[hook session_start] ready"), "...under the greeting that has the answer");
+    assert_eq(_tgp_feed_has("checking hoosh"), 0, "...and no longer checks");
+    assert_eq(_tgp_feed_has("hoosh: unreachable"), 0, "...so the failure needs no line of its own");
+    _tgp_start("  [hook session_start] ready");
+    var sv_w = _tui_cols;
+    var had = feed_count();
+    _tui_cols = 40;                                            # another width: the greeting has another height
+    _tgp_land();
+    _tui_cols = sv_w;
+    assert(feed_count() != had, "premise: the feed has another height");
+    assert_eq(_tgp_feed_has("hoosh: unreachable"), 0, "...at any width: a greeting that got taller is no line of the operator's");
+    # cleared meanwhile, and as many rows written: they are not the greeting's
+    _tgp_start(0);
+    var was = feed_count();
+    feed_clear();
+    var fi = 0;
+    while (fi < was) { _tgp_say("theirs"); fi = fi + 1; }
+    _tgp_land();
+    assert_eq(_tgp_rows("theirs"), was, "a feed that was cleared is not written over");
+    assert_eq(_tgp_feed_has("hoosh: unreachable"), 1, "...and the failure is a line");
+    # asked again meanwhile
+    _tgp_start(0);
+    _tui_reprobing = 1;
+    _tgp_land();
+    assert_eq(_tgp_feed_has("checking hoosh"), 0, "a Ctrl-R's answer goes into a greeting that still checks");
+    assert_eq(_tgp_feed_has("hoosh: unreachable"), 1, "...and is the line it asked for");
+    assert_eq(_tui_reprobing, 0, "...once");
+    # a feed with no room for it
+    _tgp_start(0);
+    while ((feed_count() + TUI_GREET_ROOM) <= FEED_ROWS) { _tgp_say("much"); }
+    was = feed_count();
+    _tgp_land();
+    assert_eq(_tgp_feed_has("checking hoosh"), 1, "a feed with no room to write it in keeps the old one");
+    assert_eq(feed_count(), was + 1, "...and gets the line");
+    assert_eq(_tgp_feed_has("hoosh: unreachable"), 1, "...that says it");
+    # an open search counts by row
+    _tgp_start("needle");
+    _fsearch_active = 1; fsearch_set_query("needle", 6); fsearch_rescan();
+    var row0 = fsearch_cur_line();
+    var sv_cols = _tui_cols;
+    _tui_cols = 40;
+    _tgp_land();
+    assert(_tgp_last("needle") != row0, "premise: its row has moved");
+    assert_eq(fsearch_cur_line(), _tgp_last("needle"), "an open search follows it");
+    # ...and stays where the user stepped back to, on a line that holds it twice
+    _tui_cols = sv_cols;
+    _tgp_start(0);
+    _tgp_say("needle one"); _tgp_say("needle two, needle three"); _tgp_say("needle four");
+    fsearch_rescan(); fsearch_prev(); fsearch_prev();
+    var off0 = fsearch_cur_off();
+    row0 = fsearch_cur_line();
+    _tui_cols = 40;
+    _tgp_land();
+    _tui_cols = sv_cols;
+    assert(_tgp_last("needle two") != row0, "premise: the rows have moved again");
+    assert_eq(fsearch_count(), 4, "premise: and hold what they held");
+    assert((fsearch_cur() == 1) && (fsearch_cur_line() == _tgp_last("needle two")) && (fsearch_cur_off() == off0), "a search that was stepped back stays at its match");
+    # ...one the answer took away: the gateway's name stood twice in the greeting
+    _tgp_start("hoosh, said the hook");
+    fsearch_set_query("hoosh", 5); fsearch_rescan();
+    var hits = fsearch_count();
+    while (fsearch_cur() > 0) { fsearch_prev(); }
+    _hoosh_health = HOOSH_HEALTH_UP;
+    _tgp_land();
+    assert_eq(fsearch_count(), hits - 1, "premise: the greeting says it once less");
+    assert_eq(fsearch_cur(), 0, "...leaves the search at the nearest, and does not send it to the end");
+    # ...one that had found nothing
+    _tgp_start(0);
+    fsearch_set_query("READY", 5);
+    assert_eq(fsearch_rescan(), 0, "premise: no gateway is ready yet");
+    _hoosh_health = HOOSH_HEALTH_UP;
+    _tgp_land();
+    assert((fsearch_count() == 1) && (fsearch_cur() == 0), "...finds what the answer wrote");
+    fsearch_reset();
+    _fsearch_active = 0;
+    # and the good news
+    _tgp_start("  [hook session_start] ready");
+    _hoosh_health = HOOSH_HEALTH_UP;                           # as a turn that was served leaves it
+    _tgp_land();
+    assert_eq(_tgp_feed_has("checking hoosh"), 0, "an answer that is a yes");
+    assert_eq(_tgp_feed_has("hoosh: ready"), 0, "...is told by the greeting alone");
+    assert_eq(_tgp_rows("[hook session_start] ready"), 1, "...with what the start said still under it");
     _t_fd1_restore();
     net_poll_set(0); net_do_set(0);
     _cfg_hoosh_url = sv;
@@ -134,33 +260,69 @@ fn test_tui_probe_land() {
     return 0;
 }
 
-# test_tui_term_signal (0.54.1, S-11): a signal read from the fd ends the session through the stop. SIGUSR1 stands in: a test that took
-# SIGTERM for real and then failed would leave the suite dead.
+# test_tui_term_signal (0.54.1, S-11; 0.63.2: with the real signals, in a child, forked.cyr): one that comes ends the session through the stop. A case answers
+# 0, or the number of the step that failed.
+#ifdef CYRIUS_TARGET_LINUX
+fn _tts_ends(sig) {
+    term_end_hold();
+    _tui_running = 1;
+    var seq0 = intr_seq();
+    if ((_tui_term_seen() != 0) || (_tui_running != 1)) { return 1; }             # nothing came: the loop runs
+    sys_kill(sys_getpid(), sig);
+    if (_tui_term_seen() != 1) { return 2; }
+    if (term_end_seen() != sig) { return 3; }                                     # by number: main exits 128 + it
+    if (_tui_running != 0) { return 4; }
+    var s1 = intr_seq();
+    if (s1 == seq0) { return 5; }                                                 # a turn or a command in the way is stopped
+    if ((_tui_term_seen() != 1) || (intr_seq() == s1)) { return 6; }              # ...and so is one that began after that look (0.63.2)
+    if (_tui_read_wait() != 1) { return 7; }                                      # a cooked prompt does not read past it
+    return 0;
+}
+# what wakes the loop at rest: a key, a new size, a signal. The kernel's epoll_event has another layout on aarch64 (0.63.2).
+fn _tts_wakes() {
+    var p[16];
+    store64(&p, 0);
+    sys_pipe(&p);
+    sys_dup2(load32(&p), 0);
+    term_end_hold();
+    if (tui_events_init() != 1) { return 1; }
+    sys_kill(sys_getpid(), 28);                                                     # SIGWINCH
+    if (tui_wait_event() != EV_WINCH) { return 2; }
+    tui_drain_winch();
+    sys_write(load32(&p + 4), "k", 1);
+    if (tui_wait_event() != EV_KEY) { return 3; }
+    sys_kill(sys_getpid(), 15);
+    if (tui_wait_event() != EV_TERM) { return 4; }                                # before the key that waits
+    return 0;
+}
+# stopped and continued (0.63.2): the wait is cut off with no key behind it, and a read for one saw no signal
+fn _tts_stopped() {
+    var p[16];
+    store64(&p, 0);
+    sys_pipe(&p);
+    sys_dup2(load32(&p), 0);
+    term_end_hold();
+    if (tui_events_init() != 1) { return 1; }
+    var me = sys_getpid();
+    var c = sys_fork();
+    if (c == 0) { sleep_ms(200); sys_kill(me, SIGSTOP); sleep_ms(200); sys_kill(me, SIGCONT); sleep_ms(200); sys_kill(me, 15); sys_exit(0); }
+    if (tui_wait_event() != EV_TICK) { return 2; }
+    if (tui_wait_event() != EV_TERM) { return 3; }
+    return 0;
+}
+fn _tts_term() { return _tts_ends(15); }
+fn _tts_hup() { return _tts_ends(1); }
+#endif
 fn test_tui_term_signal() {
     #ifndef CYRIUS_TARGET_LINUX
-    return 0;                                    # the signalfd is the Linux TUI's, and no other target has a TUI to leave
+    return 0;                                    # the loop that waits on them is the Linux TUI's
     #endif
     #ifdef CYRIUS_TARGET_LINUX
     test_group("a signal asks the session to end (tui.cyr, 0.54.1)");
-    var sv_run = _tui_running;
-    var mask = 512;                              # bit 9: signal 10
-    _sigterm_fd = term_open_signalfd(mask);
-    assert(_sigterm_fd >= 0, "premise: the signalfd");
-    _tui_term_sig = 0; _tui_running = 1;
-    var seq0 = intr_seq();
-    assert_eq(_tui_term_seen(), 0, "nothing pending: nothing seen");
-    assert_eq(_tui_running, 1, "...and the loop runs");
-    sys_kill(sys_getpid(), 10);
-    assert_eq(_tui_term_seen(), 1, "a blocked signal is read from the fd");
-    assert_eq(tui_term_sig(), 10, "...by number: main exits 128 + it");
-    assert_eq(_tui_running, 0, "the loop ends");
-    assert(intr_seq() != seq0, "...and a turn or a command in the way is stopped");
-    assert_eq(_tui_term_seen(), 1, "it stays seen");
-    assert_eq(_tui_read_wait(), 1, "a cooked prompt does not read past it (a confirm's no answer refuses)");
-    term_close_signalfd(_sigterm_fd, mask);
-    _sigterm_fd = 0 - 1;
-    _tui_term_sig = 0; _tui_running = sv_run;
-    intr_reset();
+    assert_eq(_end_of(&_tts_term), 0, "SIGTERM ends the loop, stops what is in the way at every look, and answers a cooked prompt");
+    assert_eq(_end_of(&_tts_hup), 0, "...and SIGHUP");
+    assert_eq(_end_of(&_tts_wakes), 0, "at rest the loop wakes for a new size, a key and a signal, and knows which it was");
+    assert_eq(_end_of(&_tts_stopped), 0, "...and one that was stopped goes back to it");
     return 0;
     #endif
 }

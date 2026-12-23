@@ -355,20 +355,23 @@ fn oneshot_print_help() {
     emit_raw("cleanly); progress is suppressed and an action needing authorization is denied\n");
     emit_raw("(configure [tron].policy or run interactively). A task is sent as it is: slash\n");
     emit_raw("commands and [alias] macros are for a session. Config: .thoth/config.cyml.\n");
-    emit_raw("Exit status: 0 an answer, 1 none, 2 a command line thoth could not follow.\n\n");
+    emit_raw("Exit status: 0 an answer, 1 none, 2 a command line thoth could not follow.\n");
+    emit_raw("A session that a signal ended: 128 and its number, so 143 for SIGTERM.\n\n");
     emit_raw("--events streams one JSON object per line AS THE TURN RUNS: turn_start, then\n");
     emit_raw("a tool_call and a tool_result per tool (calls that run together are all announced\n");
     emit_raw("first, and the results keep their order), then response or error, then\n");
     emit_raw("turn_end LAST. A tool_pinned or tool_withheld line can come after turn_start. When no\n");
     emit_raw("turn starts (no gateway set, a [budget] already met) error is the only line. response\n");
     emit_raw("and error carry finish_reason when the provider gave one; response carries reply_cut\n");
-    emit_raw("when thoth kept part.\n");
+    emit_raw("when thoth kept part. turn_end has tokens, cached_tokens and uncounted, as --json does.\n");
     emit_raw("Unlike --json (one object at the END) it lets a caller show progress or act on tool\n");
     emit_raw("use while an agentic turn is still going. stdout is PURE NDJSON: the answer arrives\n");
     emit_raw("as the response event, not as bare text (-o still receives the plain reply).\n");
-    emit_raw("--json (or -j) prints {response, model, turns, tokens?, cost?, finish_reason?,\n");
-    emit_raw("reply_cut?, elapsed_ms} per turn instead of the plain answer; the ones marked ? appear\n");
-    emit_raw("only when known; finish_reason \"length\": the answer hit its output ceiling, or the\n");
+    emit_raw("--json (or -j) prints {response, model, turns, tokens?, cached_tokens?, cost?,\n");
+    emit_raw("uncounted?, finish_reason?, reply_cut?, elapsed_ms} per turn instead of the plain\n");
+    emit_raw("answer; the ones marked ? appear only when known. tokens and cost are left out when\n");
+    emit_raw("they would be only a part: uncounted is how many replies, a delegate's included, came\n");
+    emit_raw("with no token count. finish_reason \"length\": the answer hit its output ceiling, or the\n");
     emit_raw("context window was full. A turn thoth stopped itself (a [budget] ceiling, the\n");
     emit_raw("iteration cap, a full working set) prints the object too, with stopped and\n");
     emit_raw("stopped_why, and exits nonzero. On any other failure nothing goes to stdout\n");
@@ -503,10 +506,11 @@ fn _oneshot_report_error(rc) {
 
 # oneshot_json_envelope: serialize one turn's result as a single JSON object into dst (cap
 # bounded, NUL-terminated), returning the byte length:
-#   {"response":<reply>,"model":<id>,"turns":N[,"tokens":N][,"cached_tokens":N][,"cost":"$d.cc"][,"stopped":<word>,"stopped_why":<why>],"elapsed_ms":N}
+#   {"response":<reply>,"model":<id>,"turns":N[,"tokens":N][,"cached_tokens":N][,"cost":"$d.cc"][,"uncounted":N][,"stopped":<word>,"stopped_why":<why>],"elapsed_ms":N}
 # `reply`/`reply_len` is the model's text (held BY LENGTH — escaped with the length-bounded
 # escaper so an embedded NUL survives). `tokens`/`cost` follow ADR-0010 omit-until-present
-# (shown only once hoosh reports usage / a [pricing] rate prices it — never a faked 0/$0).
+# (shown only once hoosh reports usage / a [pricing] rate prices it — never a faked 0/$0), and
+# 0.63.2: only as the whole. `uncounted` is how many replies, a delegate's too, came with no count.
 # `elapsed_ms` is passed in (one_shot_run measures it) so this stays a pure, testable function.
 var _oneshot_stopped = 0;                  # 1 while the envelope speaks for a turn thoth stopped itself
 fn oneshot_json_envelope(dst, cap, reply, reply_len, elapsed_ms) {
@@ -523,20 +527,24 @@ fn oneshot_json_envelope(dst, cap, reply, reply_len, elapsed_ms) {
     # the -o writer, so adjacent heap bytes were PRINTED. Exactly the 0.39.0 A-6 defect, in the one
     # builder that never got the _cap treatment.
     off = _append_int_cap(dst, off, cap, session_turns());
-    if (session_tokens_seen() == 1) {
+    if (session_tokens_whole() == 1) {
         off = _append_cstr_cap(dst, off, cap, ",\"tokens\":");
         off = _append_int_cap(dst, off, cap, session_tokens());
     }
-    if (session_cached_tokens() > 0) {                     # 0.59.0: of them, read from the provider's prompt cache
+    if ((session_tokens_whole() == 1) && (session_cached_tokens() > 0)) {     # 0.59.0: of them, read from the provider's prompt cache
         off = _append_cstr_cap(dst, off, cap, ",\"cached_tokens\":");
         off = _append_int_cap(dst, off, cap, session_cached_tokens());
     }
-    if (session_cost_seen() == 1) {
+    if (session_cost_whole() == 1) {
         var cb[24];
         cost_fmt(&cb, session_cost_micro());
         off = _append_cstr_cap(dst, off, cap, ",\"cost\":\"");
         off = _json_escape_into_cap(dst, off, cap, &cb);
         off = _append_cstr_cap(dst, off, cap, "\"");
+    }
+    if (session_uncounted() > 0) {
+        off = _append_cstr_cap(dst, off, cap, ",\"uncounted\":");
+        off = _append_int_cap(dst, off, cap, session_uncounted());
     }
     if (hoosh_finish_known() != 0) {                       # 0.52.8 (audit A2): a cut reply is not a complete one
         off = _append_cstr_cap(dst, off, cap, ",\"finish_reason\":\"");

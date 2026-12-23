@@ -81,6 +81,7 @@ fn feed_init_ensure() {
 # feed_clear: empty the ring (head/count/scroll/pending) WITHOUT freeing the backing
 # store. Backs the /clear command and the per-session reset.
 var _feed_evicted = 0;      # 0.52.6 (audit C3): lines the full ring evicted since the last clear
+var _feed_top = 0;          # how many rows the top is (below), 0 for none
 fn feed_evicted() { return _feed_evicted; }
 fn feed_clear() {
     _feed_head = 0;
@@ -88,6 +89,34 @@ fn feed_clear() {
     _feed_evicted = 0;
     _feed_scroll = 0;
     _feed_pending_len = 0;
+    _feed_top = 0;
+    return 0;
+}
+
+# --- the top (0.63.2) ----------------------------------------------------------------------------------------------------
+# The first rows of the feed, while they may still be written again: the greeting, until hoosh has answered. None once the feed was
+# cleared or has lost its oldest row. A rewrite is written at the end as any line is, then feed_top_replace puts it in the old one's
+# place. Nothing between the two moves: the ring's head does.
+fn feed_top() { return _feed_top; }
+fn feed_top_set(n) { _feed_top = n; return 0; }
+# feed_top_replace(m): the rows from m on are the new top. The caller has seen to it that no row was evicted, and that the ring has as many free
+# rows as the new top is taller than the old one.
+fn feed_top_replace(m) {
+    var k = _feed_count - m;
+    var by = k - _feed_top;                                   # may be negative: a top that is shorter now
+    var head = (_feed_head - by + FEED_ROWS) % FEED_ROWS;
+    var i = 0;
+    while (i < k) {
+        var from = _feed_row_slot(m + i);
+        var to = (head + i) % FEED_ROWS;
+        memcpy(_feed_base + to * FEED_LINE_CAP, _feed_base + from * FEED_LINE_CAP, load64(_feed_len + from * 8));
+        store64(_feed_len + to * 8, load64(_feed_len + from * 8));
+        store64(_feed_vis + to * 8, load64(_feed_vis + from * 8));
+        i = i + 1;
+    }
+    _feed_head = head;
+    _feed_count = m + by;
+    _feed_top = k;
     return 0;
 }
 
@@ -606,7 +635,7 @@ fn _feed_seal_pending() {
     store64(_feed_len + slot * 8, copied);
     store64(_feed_vis + slot * 8, feed_visible_cols(dst, copied));
     if (_feed_count < FEED_ROWS) { _feed_count = _feed_count + 1; }
-    else { _feed_head = (_feed_head + 1) % FEED_ROWS; _feed_evicted = _feed_evicted + 1; }   # ring full -> evict oldest (counted, 0.52.6)
+    else { _feed_head = (_feed_head + 1) % FEED_ROWS; _feed_evicted = _feed_evicted + 1; _feed_top = 0; }   # ring full -> evict oldest (counted, 0.52.6)
     _feed_pending_len = 0;
     return 0;
 }

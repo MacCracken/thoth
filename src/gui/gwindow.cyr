@@ -113,6 +113,7 @@ enum JlwWlAbi {
     GWL_EV_BUFFER_RELEASE = 0;
     GWL_OP_SEAT_GET_KEYBOARD = 1;
     GWL_EV_SEAT_CAPS = 0;            # wl_seat.capabilities; POINTER bit = 1, KEYBOARD bit = 2
+    GWL_EV_KBD_ENTER = 1;          # wl_keyboard.enter (serial, surface, keys) — this window has the focus
     GWL_EV_KBD_KEY = 3;             # wl_keyboard.key (serial,time,key,state)
     GWL_EV_KBD_MODS = 4;           # wl_keyboard.modifiers (serial,depressed,...)
     GWL_EV_KBD_LEAVE = 2;          # wl_keyboard.leave (serial, surface) — focus gone: a held key stops repeating
@@ -201,6 +202,9 @@ var gwl_wl_rep_delay = 600;
 var gwl_wl_rep_code = 0;        # the key held down (0 = none)
 var gwl_wl_rep_next = 0;        # the clock (ms) of its next repeat
 var GWL_REP_CATCHUP = 8;        # repeats one late tick may queue — a stalled loop never floods the composer after it
+
+# gwl_win_foc (0.63.2): 1 while this window has the keyboard's focus, 0 while it has not, -1 while nothing has said. Both backends set it.
+var gwl_win_foc = 0 - 1;
 
 # xkb 'depressed' bitmask -> puka MOD_* mask (values fixed at 1/4/2/8 here to keep
 # client.cyr independent of input.cyr — the probe includes neither).
@@ -399,8 +403,10 @@ fn gwl_wl__is_modifier(code): i64 {
 }
 # gwl_wl__key_event (0.52.3): fold one wl_keyboard.key at clock `now` — a press is queued and (unless a modifier) becomes
 # the held key; a release queues nothing and ends that key's repeat. PURE over the ring + the repeat state.
+# 0.63.2: only the window with the focus gets a press, so one says so, also after a lost record. A release may come late.
 fn gwl_wl__key_event(key, state, now): i64 {
     if (state == 1) {
+        gwl_win_foc = 1;
         gwl_wl__push_key(key, 1, gwl_wl_mods);
         if (gwl_wl__is_modifier(key) == 0) { gwl_wl_rep_code = key; gwl_wl_rep_next = now + gwl_wl_rep_delay; }
         return 0;
@@ -435,10 +441,10 @@ fn gwl_wl__repeat_due_in(now): i64 {
 
 # wl_keyboard events. modifiers updates the live mask; key folds through gwl_wl__key_event (a press queued as an
 # (evdev_keycode, value, mods) record the app drains via gwl_win_next_key; 0.52.3: the held key's repeat);
-# repeat_info sets the repeat rate/delay (0.52.3) and leave ends a repeat. wl_keyboard.key delivers the RAW evdev
-# keycode (NOT evdev+8 — that offset is only for feeding libxkbcommon, which a sovereign client doesn't use), so it goes
-# straight to evdev__keymap. keymap and enter are ignored (US-layout; the keymap fd is discarded by the plain read() in
-# gwl_wl_pump). Each read is size-checked by the caller against the declared message size.
+# repeat_info sets the repeat rate/delay (0.52.3); enter and leave move the focus (0.63.2), and leave ends a repeat.
+# wl_keyboard.key delivers the RAW evdev keycode (NOT evdev+8 — that offset is only for feeding libxkbcommon, which a
+# sovereign client doesn't use), so it goes straight to evdev__keymap. keymap is ignored (US-layout; its fd is discarded by
+# the plain read() in gwl_wl_pump). Each read is size-checked against the declared message size; enter and leave read nothing.
 fn gwl_wl__kbd(o, op): i64 {
     var size = gwl_wire_msg_size(&gwl_wl_rbuf + o);
     if (op == GWL_EV_KBD_MODS) { if (size >= 16) { gwl_wl_mods = gwl_wl__derive_mods(load32(&gwl_wl_rbuf + o + 12)); } return 0; }
@@ -455,7 +461,8 @@ fn gwl_wl__kbd(o, op): i64 {
         if ((delay >= 0) && (delay <= 10000)) { gwl_wl_rep_delay = delay; }
         return 0;
     }
-    if (op == GWL_EV_KBD_LEAVE) { gwl_wl_rep_code = 0; return 0; }
+    if (op == GWL_EV_KBD_ENTER) { gwl_win_foc = 1; return 0; }
+    if (op == GWL_EV_KBD_LEAVE) { gwl_win_foc = 0; gwl_wl_rep_code = 0; return 0; }
     return 0;
 }
 
@@ -754,6 +761,7 @@ fn gwl_wl__handle(o): i64 {
                 if (gwl_wl_kbd_oid == 0) {
                     gwl_wl_kbd_oid = gwl_wl_alloc_id();
                     gwl_wl__req1(gwl_wl_seat_oid, GWL_OP_SEAT_GET_KEYBOARD, gwl_wl_kbd_oid);
+                    gwl_win_foc = 0;                           # 0.63.2: whoever has a keyboard to give says when the focus comes
                 }
             }
             if ((caps & 1) != 0) {                             # POINTER capability (0.49.0)
@@ -1135,6 +1143,12 @@ fn gwl_win_resize_apply(win): i64 {
     gwl_win_h = gwl_wl_cfg_h;
     if (gwl_shm_resize(gwl_win_w, gwl_win_h) == 0) { return 0 - 1; }
     return 0;
+}
+
+# gwl_win_focused (0.63.2): 0 while another window has the keyboard. A desktop that says nothing of the focus counts as giving it.
+fn gwl_win_focused(win): i64 {
+    if (gwl_win_foc == 0) { return 0; }
+    return 1;
 }
 
 # Drain one key record: out24[+0]=evdev keycode, [+8]=value(1=press), [+16]=mods.

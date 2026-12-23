@@ -15,7 +15,7 @@
 #     stuck worker keeps its thread and socket until thoth exits: that setting asks for exactly this.
 #   - A job owns everything the worker reads. The url and body are copied, because the caller's buffers are rewritten by the
 #     next round; the worker may still be sending when that happens, and two requests must not mix on the wire.
-#   - With no surface bound (one-shot, the line REPL, a test), or if a worker cannot start, the call is the plain call.
+#   - With no surface bound (one-shot, a test), or if a worker cannot start, the call is the plain call.
 #
 # Which thread may touch what is the invariant here: _net_on_event and _net_on_idle run on the worker and touch only the
 # job. Everything else in this file runs on the main thread.
@@ -81,6 +81,14 @@ var _net_spare[4];                 # arenas a left job gave back (module scope: 
 fn net_poll_set(fp) { _net_poll = fp; git_wait_poll_set(fp); return 0; }   # 0.54.1: the git walk's wait is the same wait
 fn net_poll_bound() { if (_net_poll != 0) { return 1; } return 0; }
 fn net_poll_now() { if (_net_poll != 0) { return fncall0(_net_poll); } return 0; }
+# net_poll_first: the stop generation as a wait begins. A stop that this look itself finds is one for this wait, as before a command
+# (0.63.2, src/exec.cyr): -1, which no later look answers, so the wait is left at its first tick.
+fn net_poll_first() {
+    var raised = intr_seq();
+    var gen = net_poll_now();
+    if (intr_seq() != raised) { return 0 - 1; }
+    return gen;
+}
 fn net_stopped() { return _net_stopped; }
 fn net_stopped_clear() { _net_stopped = 0; _net_stalled = 0; return 0; }
 fn net_stalled() { return _net_stalled; }
@@ -333,7 +341,7 @@ fn _net_leave(j, slot) {
 fn _net_wait(j, slot) {
     var armed = 0;
     if (intr_armed() == 0) { intr_arm_tty(); armed = intr_armed(); }
-    var gen0 = net_poll_now();
+    var gen0 = net_poll_first();
     var rd = load64(j + NJ_WAKE_R);
     var last = clock_now_ms();
     var saw_done = 0;
@@ -410,7 +418,7 @@ fn net_stream(slot, url, h, body, len, cb, ctx, opts) {
     _net_pl_cb = cb;
     _net_pl_ctx = ctx;
     _net_pl_read = ms;
-    _net_pl_gen = net_poll_now();
+    _net_pl_gen = net_poll_first();
     _net_pl_frame = clock_now_ms();
     var r = sandhi_http_stream_opts_a(a, url, "POST", h, body, len, &_net_plain_event, 0, o);
     if (armed == 1) { intr_disarm(); }

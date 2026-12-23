@@ -1,0 +1,212 @@
+# tests/cases/partsum.cyr: 0.63.2, a sum that lacks a reply. The tokens and the cost of a session told the counted part as the whole wherever they asked
+# "was any reply counted" and not "were all". A script gets the whole or no field, and a person gets the part, marked.
+
+# _ps_spent: `counted` replies of 100 tokens, of which `priced` cost $0.018, then `not` with no count, each settled as a turn settles its own.
+fn _ps_spent(counted, priced, not) {
+    session_reset(); session_set_model("m"); session_bump_turn();
+    while (counted > 0) {
+        session_add_tokens(100);
+        if (priced > 0) { session_add_cost(18000); } else { session_note_unpriced(); }
+        priced = priced - 1; counted = counted - 1;
+    }
+    while (not > 0) { hoosh_cost_settle(conv_cost_count(conv_active()), 5); not = not - 1; }
+    return 0;
+}
+
+# _ps_json: the whole --json object, whose fields between `turns` and `elapsed_ms` are `mid`.
+fn _ps_json(mid, what) {
+    var got = alloc(1024); var want = alloc(1024);
+    var n = oneshot_json_envelope(got, 1024, "hi", 2, 42);
+    var o = _append_cstr_cap(want, 0, 1024, "{\"response\":\"hi\",\"model\":\"m\",\"turns\":1");
+    o = _append_cstr_cap(want, o, 1024, mid);
+    o = _append_cstr_cap(want, o, 1024, ",\"elapsed_ms\":42}");
+    store8(got + n, 0); store8(want + o, 0);
+    assert_streq(got, want, what);
+    return 0;
+}
+fn test_part_json() {
+    test_group("--json: tokens and cost are the whole or not there (oneshot.cyr, 0.63.2)");
+    _hoosh_finish = HOOSH_FIN_NONE;
+    _ps_spent(0, 0, 0); _ps_json("", "no reply yet: no figure, and nothing missing");
+    _ps_spent(2, 2, 0); _ps_json(",\"tokens\":200,\"cost\":\"$0.03\"", "every reply counted and priced: both, as ever");
+    _ps_spent(2, 0, 0); _ps_json(",\"tokens\":200", "none priced: the tokens are whole, and the cost is not there, as ever");
+    _ps_spent(2, 1, 0); _ps_json(",\"tokens\":200", "one of two not priced: the cost of the other is no cost");
+    _ps_spent(1, 1, 1); _ps_json(",\"uncounted\":1", "one of two not counted: neither figure, and how many it lacks");
+    session_add_tokens(100); session_add_cost(18000);
+    _ps_json(",\"uncounted\":1", "...which a reply counted later does not mend");
+    _ps_spent(2, 1, 3); _ps_json(",\"uncounted\":3", "some with no price and some with no count");
+    _ps_spent(0, 0, 2); _ps_json(",\"uncounted\":2", "none counted: the reason, where there was only a missing field");
+    _ps_spent(1, 1, 0); _ps_json(",\"tokens\":100,\"cost\":\"$0.01\"", "/reset starts again");
+    hoosh_cost_settle(conv_cost_count(conv_active()), 0);
+    _ps_json(",\"tokens\":100,\"cost\":\"$0.01\"", "a request that brought nothing is no reply");
+    session_note_input(100, 90, 0);
+    _ps_json(",\"tokens\":100,\"cached_tokens\":90,\"cost\":\"$0.01\"", "what came from the cache is beside the tokens");
+    hoosh_cost_settle(conv_cost_count(conv_active()), 1);
+    _ps_json(",\"uncounted\":1", "...and goes with them, being a part of them");
+    _oneshot_stopped = 1; agent_stop_set("iterations", "the cap");
+    _ps_json(",\"uncounted\":1,\"stopped\":\"iterations\",\"stopped_why\":\"the cap\"", "a turn thoth stopped is held to the same");
+    _ps_spent(1, 1, 0);
+    _ps_json(",\"tokens\":100,\"cost\":\"$0.01\",\"stopped\":\"iterations\",\"stopped_why\":\"the cap\"", "...and has both when both are whole");
+    _oneshot_stopped = 0; agent_stop_why_clear();
+    session_reset(); session_set_model(0);
+    return 0;
+}
+
+# _ps_end: the turn_end line, whose fields between `ok` and `elapsed_ms` are `mid`. The line stays in its buffer after it went out.
+fn _ps_end(ok, mid, what) {
+    var want = alloc(512);
+    var o = _append_cstr_cap(want, 0, 512, "{\"event\":\"turn_end\",\"turn\":1,\"ok\":");
+    if (ok == 1) { o = _append_cstr_cap(want, o, 512, "true"); } else { o = _append_cstr_cap(want, o, 512, "false"); }
+    o = _append_cstr_cap(want, o, 512, mid);
+    o = _append_cstr_cap(want, o, 512, ",\"elapsed_ms\":7}\n");
+    store8(want + o, 0);
+    _t_fd1_to("build/.thoth_part_ev.tmp");
+    events_turn_end(1, ok, 7);
+    _t_fd1_restore();
+    assert_streq(_ev_buf, want, what);
+    return 0;
+}
+fn test_part_events() {
+    test_group("...and so are turn_end's in --events (events.cyr, 0.63.2)");
+    var was = events_enabled(); var n = events_count();
+    events_enable();
+    _ps_spent(0, 0, 0); _ps_end(0, "", "no reply: no figure");
+    _ps_spent(2, 1, 0); _ps_end(1, ",\"tokens\":200", "every reply counted: the tokens, priced or not");
+    session_note_input(200, 90, 0);
+    _ps_end(1, ",\"tokens\":200,\"cached_tokens\":90", "...and what of them the cache had");
+    hoosh_cost_settle(conv_cost_count(conv_active()), 5);
+    _ps_end(1, ",\"uncounted\":1", "one that was not: neither, and how many");
+    _ps_spent(0, 0, 1); _ps_end(0, ",\"uncounted\":1", "a turn that broke off says so too");
+    if (was == 0) { events_disable(); }
+    _ev_n = n; xunlink("build/.thoth_part_ev.tmp");
+    session_reset(); session_set_model(0);
+    return 0;
+}
+
+# _ps_bar: how often the TUI's bar holds `want`, as it is read, or as it is sent when `raw` is 1.
+fn _ps_bar(want, raw) {
+    feed_init(); out_mode_set(OUT_RING);
+    tui_status_emit();
+    feed_flush_pending(); out_mode_set(OUT_FD1);
+    if (raw == 1) { return _t_count_sub(feed_line_ptr(0), feed_line_len(0), want, strlen(want)); }
+    return _mid_feed_plain_count(want);
+}
+fn test_part_bar() {
+    test_group("the TUI's bar marks a figure that lacks a reply (tui.cyr, surface.cyr, 0.63.2)");
+    var t = ui_tier(); var d = ui_color_depth();
+    ui_force(PT_PLAIN, CD_NONE);
+    grants_clear();
+    _ps_spent(2, 2, 0); assert_eq(_ps_bar("  tok 200  $0.03  surface ", 0), 1, "every reply counted and priced: as ever");
+    _ps_spent(1, 1, 1); assert_eq(_ps_bar("  tok 100+  $0.01+  surface ", 0), 1, "one not counted: both are at least this");
+    _ps_spent(2, 1, 0); assert_eq(_ps_bar("  tok 200  $0.01+  surface ", 0), 1, "one not priced: the tokens are whole");
+    _ps_spent(2, 0, 1); assert_eq(_ps_bar("  tok 200+  surface ", 0), 1, "no price at all: no cost to mark");
+    _ps_spent(0, 0, 1); assert_eq(_ps_bar(" tok ", 0) + _ps_bar("$", 0) + _ps_bar("+  surface", 0), 0, "none counted: no figure, and no mark without one");
+    _ps_spent(0, 0, 0); assert_eq(_ps_bar(" tok ", 0) + _ps_bar("$", 0), 0, "no reply yet: the same");
+    ui_force(PT_RICH, CD_TRUE);
+    _ps_spent(1, 1, 1); assert_eq(_ps_bar("100+", 1) + _ps_bar("$0.01+", 1), 2, "the mark has its figure's colour");
+    ui_force(t, d);
+    feed_init(); session_reset(); session_set_model(0);
+    return 0;
+}
+
+# _ps_row: 1 when some line of the feed reads exactly `text`.
+fn _ps_row(text) {
+    var r = 0;
+    while (r < feed_count()) { if (_mid_feed_plain_is(r, text) == 1) { return 1; } r = r + 1; }
+    return 0;
+}
+fn _ps_say(cmd) {
+    feed_init(); out_mode_set(OUT_RING);
+    if (cmd == 0) { cmd_context(); } else { cmd_state(); }
+    feed_flush_pending(); out_mode_set(OUT_FD1);
+    return 0;
+}
+fn test_part_rows() {
+    test_group("/context and /state say what was not counted (commands.cyr, 0.63.2)");
+    var s_ca = _cfg_hoosh_compact_at; var s_pc = _cfg_hoosh_prompt_cache; var s_pn = _price_n; var s_t = ui_tier(); var s_d = ui_color_depth();
+    ui_force(PT_PLAIN, CD_NONE);
+    _cfg_hoosh_compact_at = 50; _cfg_hoosh_prompt_cache = 1;
+    _ps_spent(0, 0, 0); _ps_say(0);
+    assert_eq(_ps_row("  tokens  : 0 this session — auto-compact at 50"), 1, "no reply yet: 0, as ever");
+    assert_eq(_ps_row("  cache   : nothing sent yet"), 1, "...and nothing sent");
+    _ps_spent(1, 1, 0); session_note_input(80, 40, 0); _ps_say(0);
+    assert_eq(_ps_row("  tokens  : 100 this session — auto-compact at 50"), 1, "every reply counted: as ever");
+    assert_eq(_mid_feed_plain_count("% of 80 input tokens read from the provider's cache (40 of 80 in the last request)"), 1, "...and the cache row");
+    hoosh_cost_settle(conv_cost_count(conv_active()), 5); _ps_say(0);
+    assert_eq(_ps_row("  tokens  : 100 this session — 1 uncounted response(s) omitted — auto-compact at 50, which they do not count toward"), 1, "one that was not is said, and that the threshold does not see it");
+    assert_eq(_mid_feed_plain_count("% of 80 input tokens read from the provider's cache (40 of 80 in the last one counted)"), 1, "...nor does the cache row know the last request");
+    _ps_spent(0, 0, 2); _ps_say(0);
+    assert_eq(_ps_row("  tokens  : none counted this session — 2 uncounted response(s) omitted — auto-compact at 50, which they do not count toward"), 1, "none counted is not 0 spent");
+    assert_eq(_ps_row("  cache   : no reply so far came with a count of its input"), 1, "...and not nothing sent");
+    _cfg_hoosh_compact_at = 0 - 1; _cfg_hoosh_prompt_cache = 0; _ps_say(0);
+    assert_eq(_ps_row("  tokens  : none counted this session — 2 uncounted response(s) omitted — [hoosh].compact_at to auto-compact, which they do not count toward"), 1, "with no threshold set, setting one would not help");
+    assert_eq(_ps_row("  cache   : not asked for ([hoosh].prompt_cache = false)"), 1, "a cache nobody asked for is that first");
+    _cfg_hoosh_prompt_cache = 1;
+    _ps_spent(0, 0, 0); _tgc_usage("{\"usage\":{\"total_tokens\":100}}"); _ps_say(0);
+    assert_eq(_ps_row("  tokens  : 100 this session — [hoosh].compact_at to auto-compact"), 1, "a gateway that gives the sum alone is counted");
+    assert_eq(_ps_row("  cache   : no reply so far came with a count of its input"), 1, "...though not what was sent");
+
+    # /state's cost row does not advise what is done
+    var none = "  cost    : (none yet)";
+    var add = "  cost    : (none yet — add [pricing.<model>] in .thoth/config.cyml to price usage)";
+    _price_n = 0;
+    _price_load(_lay_parse("[pricing.m]\ninput = 3000\noutput = 15000\n[pricing.half]\ninput = 10\n[pricing.other-half]\noutput = 10\n[pricing.free]\ninput = 0\noutput = 0\n"));
+    _ps_spent(0, 0, 0); _ps_say(1);
+    assert_eq(_ps_row(none), 1, "a model with its price, and no reply yet");
+    _ps_spent(0, 0, 1); _ps_say(1);
+    assert_eq(_ps_row("  cost    : (none yet) — 1 uncounted response(s) omitted"), 1, "...or none that was counted: that is the reason");
+    _ps_spent(2, 0, 0); _ps_say(1);
+    assert_eq(_ps_row("  cost    : (none yet) — 2 unpriced response(s) omitted"), 1, "...or those from before it had its price");
+    session_set_model("half"); _ps_say(1);
+    assert_eq(_ps_row("  cost    : (unpriced — add [pricing.<model>] for the active model in .thoth/config.cyml)"), 1, "half a price is none: the advice stands");
+    session_reset(); session_set_model("half"); _ps_say(1);
+    assert_eq(_ps_row(add), 1, "...before the first reply too");
+    session_set_model("other-half"); _ps_say(1);
+    assert_eq(_ps_row(add), 1, "...whichever half it is");
+    session_set_model("free"); _ps_say(1);
+    assert_eq(_ps_row(none), 1, "a price of nothing is a price");
+    _ps_spent(2, 1, 1); _ps_say(1);
+    assert_eq(_ps_row("  cost    : $0.01 total ([pricing], this session) — 1 unpriced response(s) omitted — 1 uncounted response(s) omitted"), 1, "a part is told with all it lacks, as ever");
+    _price_n = s_pn; _cfg_hoosh_compact_at = s_ca; _cfg_hoosh_prompt_cache = s_pc;
+    ui_force(s_t, s_d); feed_init(); session_reset(); session_set_model(0);
+    return 0;
+}
+
+# _ps_compact: what the auto-compact says after `n` more tokens. Its recap is refused with no dial, so a second one has the same turns to act on.
+fn _ps_compact(n) {
+    session_add_tokens(n);
+    feed_init(); out_mode_set(OUT_RING);
+    hoosh_compact_auto();
+    feed_flush_pending(); out_mode_set(OUT_FD1);
+    return 0;
+}
+fn test_part_compact() {
+    test_group("the auto-compact names the number it held to the threshold (hoosh.cyr, 0.63.2)");
+    var s_ca = _cfg_hoosh_compact_at; var s_hh = _cfg_hoosh_history; var s_url = _cfg_hoosh_url; var s_ep = _hoosh_endpoint; var s_bt = _cfg_budget_tokens;
+    var s_bc = _cfg_budget_cost_micro; var s_t = ui_tier(); var s_d = ui_color_depth();
+    ui_force(PT_PLAIN, CD_NONE);
+    session_reset(); session_history_clear();
+    var i = 0;
+    while (i < 10) { session_history_append("user", "remember this", 13); i = i + 1; }
+    _cfg_hoosh_history = 1; _cfg_hoosh_compact_at = 50; _cfg_hoosh_url = "notaurl"; _hoosh_endpoint = 0; _cfg_budget_tokens = 0 - 1; _cfg_budget_cost_micro = 0 - 1;
+    _ps_compact(49);
+    assert_eq(feed_count(), 0, "one short of it: nothing");
+    _ps_compact(26);
+    assert_eq(_ps_row("  [auto-compact: 75 tokens this session, [hoosh].compact_at is 50 — summarizing older turns]"), 1, "the first time it is the session's total");
+    _ps_compact(49);
+    assert_eq(feed_count(), 0, "it counts from there");
+    _ps_compact(1);
+    assert_eq(_ps_row("  [auto-compact: 50 tokens since the last one, [hoosh].compact_at is 50 — summarizing older turns]"), 1, "...and says what it counted, not the 125 of the session");
+    _cfg_hoosh_compact_at = s_ca; _cfg_hoosh_history = s_hh; _cfg_hoosh_url = s_url; _hoosh_endpoint = s_ep; _cfg_budget_tokens = s_bt; _cfg_budget_cost_micro = s_bc;
+    ui_force(s_t, s_d); feed_init(); session_reset(); session_history_clear();
+    return 0;
+}
+
+fn test_partsum() {
+    test_part_json();
+    test_part_events();
+    test_part_bar();
+    test_part_rows();
+    test_part_compact();
+    return 0;
+}

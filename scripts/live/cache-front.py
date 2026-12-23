@@ -7,7 +7,7 @@ request may have four breakpoints, and nothing under 512 tokens is kept.
 
 No key, no cost, no network. Each conversation has its own HOME and project under /var/tmp, removed at the end. Exit 1 when a check failed.
 The model does as the last question says: `read: <path>`, `make: <path>` (a new file, so another project map), `wide: <n> <path>` (n calls in one
-round), and otherwise it answers. hoosh streams from Anthropic over TLS alone, so thoth asks for whole replies here. The models named deep-* are of
+round), and otherwise it answers. thoth asks for whole replies here: before 2.13.4, hoosh streams from Anthropic over TLS alone. The models named deep-* are of
 another provider, one that thinks, streams, and refuses a call that comes back without the thinking before it: asked for that, thoth moves the front once.
 """
 import argparse, concurrent.futures as cf, http.server, json, os, shutil, socket, socketserver, subprocess, sys, tempfile, threading, time, urllib.request

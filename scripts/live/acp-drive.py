@@ -2,8 +2,9 @@
 """acp-drive.py — a hostile editor for `thoth acp`: real pipes, a real process, stubhoosh behind it.
 
 Usage: acp-drive.py /abs/path/to/thoth [NAME-FILTER]
-Env:   THOTH_ACP_LAB      where the throwaway HOME and projects go (default /var/tmp/thoth-acp-lab)
-       THOTH_ACP_PORT     the stub gateway's port (default 18771)
+Env:   THOTH_ACP_LAB      where the throwaway HOME and projects go (default: a /var/tmp/thoth-acp-drive.XXXXXXXX of this run's own). One named here is kept;
+                          the other is removed when every step passed, and is named at the end when one failed
+       THOTH_ACP_PORT     the stub gateway's port, and the next one is the daimon's (default: two free ones)
        THOTH_ACP_DAIMON   a daimon binary: also drives a tool that comes from the spine
        THOTH_ACP_SCHEMA   ACP's published schema.json: every frame is then validated against it as well (read as data, by the checker here)
 
@@ -11,17 +12,20 @@ Every byte thoth writes to stdout is held to the protocol: one strict JSON-RPC o
 shape ACP v1 gives it. thoth is launched from a directory that is not the session's, so a file that only the session's directory holds proves
 the cwd was honoured. Exit: 0 when every step passed, 1 otherwise.
 """
-import json, os, re, select, shutil, signal, subprocess, sys, time
+import json, os, re, select, signal, subprocess, sys, time
 
 if len(sys.argv) < 2:
     sys.exit(__doc__)
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from lab import free_port, make, tidy
+
 BIN = sys.argv[1]
 FILTER = sys.argv[2] if len(sys.argv) > 2 else ''
-LAB = os.environ.get('THOTH_ACP_LAB', '/var/tmp/thoth-acp-lab')
-PORT = int(os.environ.get('THOTH_ACP_PORT', '18771'))
+LAB = ''                                                 # lab() makes it
+PORT = int(os.environ.get('THOTH_ACP_PORT') or free_port())
 DAIMON = os.environ.get('THOTH_ACP_DAIMON', '')
-DPORT = PORT + 1
-HERE = os.path.dirname(os.path.abspath(__file__))
+DPORT = PORT + 1 if os.environ.get('THOTH_ACP_PORT') else free_port()
 
 results = []
 def check(name, ok, detail=''):
@@ -215,6 +219,7 @@ class Client:
         self.violations = []
         self.sent = {}
         self.forms = False
+        self.deaf = False                                                # True: stderr is not read
         os.set_blocking(self.p.stdout.fileno(), False)
         os.set_blocking(self.p.stderr.fileno(), False)
 
@@ -238,7 +243,7 @@ class Client:
             t = end - time.time()
             if t < 0:
                 t = 0
-            r, _, _ = select.select([self.p.stdout, self.p.stderr], [], [], t)
+            r, _, _ = select.select([self.p.stdout] + [self.p.stderr] * (not self.deaf), [], [], t)
             if self.p.stderr in r:
                 try:
                     d = os.read(self.p.stderr.fileno(), 65536)
@@ -420,7 +425,8 @@ def stop_of(r):
     return r and r.get('result', {}).get('stopReason')
 
 def lab():
-    shutil.rmtree(LAB, ignore_errors=True)
+    global LAB
+    LAB = make('acp-drive', 'THOTH_ACP_LAB')
     for d in ('home/.thoth', 'launch', 'one/sub', 'two'):
         os.makedirs(os.path.join(LAB, d))
     daimon = ''
@@ -461,15 +467,15 @@ def main():
     if DAIMON:
         os.makedirs(LAB + '/d', exist_ok=True)
         daimonp = subprocess.Popen([DAIMON, 'serve', str(DPORT), '--data-dir', LAB + '/d'], stdout=open(LAB + '/daimon.log', 'w'), stderr=subprocess.STDOUT, env=env)
-        time.sleep(1.5)
     import socket
     t0 = time.time()
-    while time.time() - t0 < 20:                  # a cold Python on a small host loses a fixed sleep
-        try:
-            socket.create_connection(('127.0.0.1', PORT), 1).close()
-            break
-        except OSError:
-            time.sleep(0.1)
+    for port in [PORT] + [DPORT] * bool(DAIMON):
+        while time.time() - t0 < 20:              # a cold Python on a small host loses a fixed sleep
+            try:
+                socket.create_connection(('127.0.0.1', port), 1).close()
+                break
+            except OSError:
+                time.sleep(0.1)
     try:
         run(env)
     finally:
@@ -480,12 +486,24 @@ def main():
         check('frames were validated against the published schema', Client.schema_ok > 100, Client.schema_ok)
         print('schema-checked frames:', Client.schema_ok)
     bad = [n for n, ok in results if not ok]
+    tidy(LAB, 'THOTH_ACP_LAB', not bad)
     print('%d steps, %d failed' % (len(results), len(bad)))
     return 1 if bad else 0
 
 def run(env):
     one = LAB + '/one'
     two = LAB + '/two'
+    nap = str(70000 + os.getpid() % 20000)                                 # a `sleep` that is this run's own
+
+    def running():
+        return subprocess.run(['pgrep', '-xf', 'sleep ' + nap], capture_output=True).stdout != b''
+
+    def begun(c):
+        """Wait until that sleep runs."""
+        t = time.time()
+        while not running() and time.time() - t < 10:
+            c.pump(0.05)
+        return running()
 
     # --- the handshake and a session -----------------------------------------------------------------------------------------------
     c = Client(env, LAB + '/launch')
@@ -608,14 +626,14 @@ def run(env):
     check('and the next prompt runs as usual', 'hello from stub' in text_of(up) and stop_of(rsp) == 'end_turn', rsp)
 
     mark = len(c.frames)
-    rid = c.prompt_async(sid, 'run: sleep 30')
+    rid = c.prompt_async(sid, 'run: sleep ' + nap)
     p = c.wait(lambda f: f.get('method') == 'session/request_permission', 15, mark)
     c.send({'jsonrpc': '2.0', 'id': p['id'], 'result': {'outcome': {'outcome': 'selected', 'optionId': 'once'}}})
-    time.sleep(0.6)
+    up = begun(c)
     t0 = time.time()
     c.send({'jsonrpc': '2.0', 'method': 'session/cancel', 'params': {'sessionId': sid}})
     r = c.wait(lambda f: f.get('id') == rid and 'method' not in f, 15)
-    check('session/cancel stops a running command', stop_of(r) == 'cancelled', r)
+    check('session/cancel stops a running command', up and stop_of(r) == 'cancelled' and not running(), (up, r))
     check('...without waiting it out', time.time() - t0 < 6, time.time() - t0)
 
     mark = len(c.frames)
@@ -874,7 +892,48 @@ def run(env):
     check('...which is still in use where it belongs', stop_of(rsp) == 'end_turn' and text_of(up) == 'hello from stub', (rsp, text_of(up)))
     put(LAB + '/guarded/.thoth/config.cyml', '[shell]\ndeny = ["*marker-guarded*"\n[ui]\nbell = true\n')
     check('...and a project whose own file is the damaged one is refused by that name', why_of(enter(c, LAB + '/guarded')) == '.thoth/config.cyml, line 2: the [ is never closed', c.frames[-1])
+    # 0.63.2: a comma lost in a deny list, a file that may not be read, and a line that sets nothing
+    put(LAB + '/guarded/.thoth/config.cyml', '[shell]\ndeny = ["*marker-guarded*" "*b*"]\n')
+    check('...also when it only lacks a comma', why_of(enter(c, LAB + '/guarded')) == '.thoth/config.cyml, line 2: a comma is missing in the list', c.frames[-1])
+    if os.geteuid() != 0:
+        os.chmod(LAB + '/guarded/.thoth/config.cyml', 0)
+        check('...or may not be read', why_of(enter(c, LAB + '/guarded')) == '.thoth/config.cyml could not be read', c.frames[-1])
+        os.chmod(LAB + '/guarded/.thoth/config.cyml', 0o600)
     check('...in clean JSON-RPC, to the end', c.violations == [] and c.close() == 0, c.violations[:3])
+    if os.geteuid() != 0:                    # a `.thoth` that may not be entered, below a project's config
+        os.makedirs(LAB + '/layered/sub/.thoth')
+        os.chmod(LAB + '/layered/sub/.thoth', 0)
+        put(mine, good)
+        c = Client(e8, LAB + '/launch')
+        c.request('initialize', {'protocolVersion': 1})
+        s = c.new_session(LAB + '/layered/sub')
+        rsp, up, _ = c.turn(s, 'run: touch marker-layered', answer='once')
+        shut = '.thoth/config.cyml could not be read; the next config found is used'
+        check("a closed .thoth is told of in the conversation, and the project's config above it holds", stop_of(rsp) == 'end_turn' and text_of(up).startswith('(' + shut + '.)\n\n') and not os.path.exists(LAB + '/layered/sub/marker-layered'), text_of(up))
+        rsp, up, _ = c.turn(s, 'hello')
+        check('...once', text_of(up) == 'hello from stub', text_of(up))
+        check('...and on stderr', c.err.decode() == 'thoth: ' + shut + '\n', c.err)
+        check('...in clean JSON-RPC, to the end', c.violations == [] and c.close() == 0, c.violations[:3])
+        os.chmod(LAB + '/layered/sub/.thoth', 0o700)
+    told = '~/.thoth/config.cyml, line 6: a comma is missing in the list'
+    put(mine, good + 'deny = ["*a*" "*b*"]\n')
+    c = Client(e8, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    s = c.new_session(LAB + '/plain')
+    rsp, up, _ = c.turn(s, 'run: touch marker-plain', answer='once')
+    check("a comma lost in one's own deny list: no turn, and the line in the conversation", 'error' in rsp and told in text_of(up) and not os.path.exists(LAB + '/plain/marker-plain'), (rsp, text_of(up)))
+    check('...in clean JSON-RPC, to the end', c.violations == [] and c.close() == 0, c.violations[:3])
+    put(mine, good.replace('[shell]', 'remember the model\n[shell]') + 'enabled = yes\n')
+    c = Client(e8, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    c.pump(0.2)
+    check('what sets nothing is on stderr, with its line', c.err.decode() == 'thoth: ignoring unrecognised config key(s): ~/.thoth/config.cyml, line 4 (not a setting), '
+          'shell.enabled (set twice; only the last is read), shell.enabled (neither true nor false; taken as false)\n', c.err)
+    s = c.new_session(LAB + '/plain')
+    rsp, up, _ = c.turn(s, 'hello')
+    check('...and the conversation goes on without a word of it', stop_of(rsp) == 'end_turn' and text_of(up) == 'hello from stub', (rsp, text_of(up)))
+    check('...in clean JSON-RPC, to the end', c.violations == [] and c.close() == 0, c.violations[:3])
+    put(mine, good)
 
     # --- a gateway that does not stream ---------------------------------------------------------------------------------------------
     os.makedirs(LAB + '/home2/.thoth', exist_ok=True)
@@ -888,13 +947,13 @@ def run(env):
     rsp, up, _ = c.turn(s, 'broke: tides')
     check('...and a gateway that answers with an error gives its status and reason', why_of(rsp) == 'hoosh returned an error (HTTP 502): Overloaded, try later', rsp)
     c.close()
-    open(LAB + '/home2/.thoth/config.cyml', 'w').write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "stub-model"\ntimeout_ms = 1500\n---\n' % PORT)
+    open(LAB + '/home2/.thoth/config.cyml', 'w').write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "stub-model"\ntimeout_ms = 3000\n---\n' % PORT)
     c = Client(dict(HOME=LAB + '/home2', PATH='/usr/bin:/bin', PWD=LAB + '/launch'), LAB + '/launch')
     c.request('initialize', {'protocolVersion': 1})
     s = c.new_session(one)
-    rsp, up, _ = c.turn(s, 'stall: 6')
+    rsp, up, _ = c.turn(s, 'stall: 12')
     check('a provider gone quiet is told as that', 'the provider has stalled' in (why_of(rsp) or ''), rsp)
-    rsp, up, _ = c.turn(s, 'hush: 4')
+    rsp, up, _ = c.turn(s, 'hush: 10')
     check('...and a gateway gone quiet as that', why_of(rsp) == 'the reply was cut off: the gateway went silent', rsp)
     c.close()
 
@@ -1224,6 +1283,8 @@ def run(env):
     rsp, up, _ = c.turn(s4, 'uncounted')
     got = usages(up)
     check('...nor does anyone know it after an answer that came with no counts', len(got) == 1 and 'cost' in got[0] and got[0]['cost'] is None, got)
+    rsp, up, _ = c.turn(s4, '/context')
+    check('...and /context says its tokens lack one', ' this session — 1 uncounted response(s) omitted' in text_of(up), text_of(up)[-400:])
     # 0.63.1: a round that came with no counts is a part of the cost nobody knows, wherever in the turn it was
     s5 = c.new_session(one)
     rsp, up, _ = c.turn(s5, 'uncounted round: [["read_file", {"path": "only-in-one.txt"}]]')
@@ -1261,6 +1322,152 @@ def run(env):
     check('...and one it was not kept for has a cost nobody knows', len(got) == 1 and 'cost' in got[0] and got[0]['cost'] is None, got)
     check('...in clean JSON-RPC, to the end', c.close() == 0 and c.violations == [], c.violations[:3])
     os.unlink(LAB + '/catalog.json')
+
+    # --- told to end (0.63.2) -------------------------------------------------------------------------------------------------------------
+    os.makedirs(LAB + '/home8/.thoth', exist_ok=True)
+    env8 = dict(HOME=LAB + '/home8', PATH='/usr/bin:/bin', PWD=LAB + '/launch')
+    ended, store = LAB + '/ended', LAB + '/home8/store'
+    open(LAB + '/home8/.thoth/config.cyml', 'w').write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "stub-model"\n[shell]\nenabled = true\n[session]\nfile = "%s"\n'
+                                                       '[hooks]\nsession_end = "sleep 0.5; echo >> %s"\n' % (PORT, store, ended))
+
+    def told(name, sig, prompt, until, again=None):
+        """`prompt` runs until a frame satisfies `until`; then the signal, and once more after `again` seconds."""
+        for f in (ended, store):
+            if os.path.exists(f):
+                os.unlink(f)
+        c = Client(env8, LAB + '/launch')
+        c.request('initialize', {'protocolVersion': 1})
+        s = c.new_session(one)
+        c.turn(s, 'the first words')
+        mark = len(c.frames)
+        rid = c.prompt_async(s, prompt) if prompt else None
+        if prompt:
+            c.wait(until, 10, mark)
+            c.pump(0.3)
+        t = time.time()
+        c.p.send_signal(sig)
+        if again is not None:
+            time.sleep(again)
+            c.p.send_signal(sig)
+        while c.alive() and time.time() - t < 10:                         # the reply takes 30 s, and the command never ends
+            c.pump(0.02)
+        took = time.time() - t
+        c.pump(0.05)
+        rc = c.close()
+        kept = open(store, 'rb').read().decode('utf8', 'replace') if os.path.exists(store) else ''
+        check('%s, %s: exits %d, its hook run to the end' % (sig.name, name, 128 + sig), rc == 128 + sig and took < 8 and os.path.exists(ended), (rc, took, os.path.exists(ended)))
+        if prompt:
+            got = [f for f in c.frames if f.get('id') == rid and 'method' not in f]
+            check('...the prompt answered as cancelled, and kept', len(got) == 1 and stop_of(got[0]) == 'cancelled' and prompt in kept, (got, len(kept)))
+        check('...in clean JSON-RPC, and nothing left running', c.violations == [] and not running(), c.violations[:3])
+
+    said = lambda f: f.get('params', {}).get('update', {}).get('sessionUpdate') == 'agent_message_chunk'
+    asks = lambda f: f.get('method') == 'session/request_permission'
+    told('at rest', signal.SIGTERM, None, None)
+    told('at rest', signal.SIGHUP, None, None)
+    told('in a reply', signal.SIGTERM, 'slow: tides', said)
+    told('in a reply, twice as `timeout` sends it', signal.SIGTERM, 'slow: tides', said, 0.0005)
+    told('with a question in front of the operator', signal.SIGHUP, 'run: sleep ' + nap, asks)
+    # an editor that hangs: it reads nothing more, and closes nothing
+    os.unlink(ended)
+    c = Client(env8, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    s = c.new_session(one)
+    c.prompt_async(s, 'big: 400000')
+    time.sleep(1.5)
+    c.p.send_signal(signal.SIGTERM)
+    try:
+        rc = c.p.wait(10)
+    except subprocess.TimeoutExpired:
+        rc = None
+    check('SIGTERM while the editor reads nothing: exits 143, its hook run', rc == 143 and os.path.exists(ended), (rc, os.path.exists(ended)))
+    c.close()
+    # and in a command: the question is answered first
+    c = Client(env8, LAB + '/launch')
+    c.request('initialize', {'protocolVersion': 1})
+    s = c.new_session(one)
+    rid = c.prompt_async(s, 'run: sleep %s; true' % nap)
+    q = c.wait(asks, 10)
+    c.send({'jsonrpc': '2.0', 'id': q['id'], 'result': {'outcome': {'outcome': 'selected', 'optionId': 'once'}}})
+    up = begun(c)
+    t = time.time()
+    c.p.send_signal(signal.SIGTERM)
+    while c.alive() and time.time() - t < 10:
+        c.pump(0.02)
+    got = c.wait(lambda f: f.get('id') == rid and 'method' not in f, 1)
+    check('SIGTERM in a command: it is stopped with all it started, and the prompt cancelled', up and not running() and stop_of(got) == 'cancelled' and c.close() == 143, (up, running(), got))
+
+    # At rest thoth looks for a signal every 200 ms. It is sent right behind an answer, so that a longer wait would be seen whole; the best of five, as a busy
+    # machine can make any of them late.
+    open(LAB + '/home8/.thoth/config.cyml', 'w').write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "stub-model"\n' % PORT)
+    best = 9
+    for _ in range(5):
+        c = Client(env8, LAB + '/launch')
+        c.request('initialize', {'protocolVersion': 1})
+        t = time.time()
+        c.p.send_signal(signal.SIGTERM)
+        while c.alive() and time.time() - t < 5:
+            time.sleep(0.002)
+        best = min(best, time.time() - t)
+        c.close()
+        if best < 0.5:
+            break
+    check('SIGTERM at rest is seen in a fifth of a second', best < 0.5, best)
+
+    # --- the session_start hook: a client that starts an agent waits for its first answer, and gives up on one that does not come (0.63.2) ---
+    ran = LAB + '/ran'
+    def hooked(cmd):
+        open(LAB + '/home8/.thoth/config.cyml', 'w').write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "stub-model"\n[hooks]\ntimeout_ms = 60000\nsession_start = "%s"\n' % (PORT, cmd))
+        return Client(env8, LAB + '/launch')
+    c = hooked('sh %s/hold %s/go; echo x >> %s; echo no database; exit 3' % (LAB, LAB, ran))
+    r = c.request('initialize', {'protocolVersion': 1})
+    check('initialize is answered before a slow session_start hook is over', (r or {}).get('result', {}).get('protocolVersion') == 1 and not os.path.exists(ran), r)
+    c.next += 1
+    rid = c.next
+    c.send({'jsonrpc': '2.0', 'id': rid, 'method': 'session/new', 'params': {'cwd': one, 'mcpServers': []}})
+    early = c.wait(lambda f: f.get('id') == rid, 0.7)
+    open(LAB + '/go', 'w').write('\n')
+    s = (c.wait(lambda f: f.get('id') == rid, 20) or {}).get('result', {}).get('sessionId')
+    rsp, up, _ = c.turn(s, 'hello')
+    check('...which is over before anything else is done', early is None and stop_of(rsp) == 'end_turn' and os.path.exists(ran), (early, rsp))
+    c.request('initialize', {'protocolVersion': 1})
+    c.new_session(one)
+    check('...and runs once, whatever a client asks again', open(ran).read() == 'x\n', open(ran).read())
+    check('...and says on stderr that it failed, and why', b'[hook session_start] no database' in c.err and b'[hook session_start] exited 3 (continuing)' in c.err, c.err[-300:])
+    check('...in clean JSON-RPC', c.close() == 0 and c.violations == [], c.violations[:3])
+    c = hooked('sleep %s' % nap)
+    c.request('initialize', {'protocolVersion': 1})
+    up = begun(c)
+    t = time.time()
+    c.p.send_signal(signal.SIGTERM)
+    while c.alive() and time.time() - t < 8:
+        c.pump(0.02)
+    check('SIGTERM while it runs stops it, and thoth', up and not running() and c.close() == 143, (up, running(), time.time() - t))
+
+    # --- a client that never reads stderr, and a hook that complains at every call: 64 KB of it are soon full (0.63.2) ---
+    open(LAB + '/home8/.thoth/config.cyml', 'w').write('[hoosh]\nurl = "http://127.0.0.1:%d"\nmodel = "stub-model"\n[log]\nlevel = "debug"\n'
+                                                       '[hooks]\npost_tool = "yes no-lint | head -c 4000; exit 1"\n' % PORT)
+    calls = 'round: ' + json.dumps([['read_file', {'path': 'only-in-one.txt'}]] * 8)
+    took = []
+    for deaf in (False, True):                                             # one that reads it says how long the six take on this machine
+        c = Client(env8, LAB + '/launch')
+        c.deaf = deaf
+        c.request('initialize', {'protocolVersion': 1})
+        s = c.new_session(one)
+        t = time.time()
+        done = 0
+        while done < 6 and stop_of(c.turn(s, calls, secs=20)[0]) == 'end_turn':
+            done += 1
+        took.append(time.time() - t)
+        if not deaf:
+            c.close()
+    check('stderr nobody reads, 190 KB of it, holds no turn up', done == 6 and took[1] < took[0] * 2 + 3, (done, took))
+    c.deaf = False
+    c.pump(0.2)
+    seen = len(c.err)
+    c.turn(s, calls)
+    check('...and once it is read, it is written again', 0 < seen <= 65536 and c.err[seen:].count(b'[hook post_tool] exited 1') > 0, (seen, len(c.err)))
+    check('...in clean JSON-RPC', c.close() == 0 and c.violations == [], c.violations[:3])
 
     if DAIMON:
         c = Client(env, LAB + '/launch')

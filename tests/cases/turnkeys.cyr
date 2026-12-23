@@ -62,7 +62,7 @@ fn test_turn_keys() {
     assert_eq(intr_pending(), 1, "...through the interrupt seam the turn reads");
     var seq = intr_seq();
     _tui_turn_key(KEY_CTRLC);
-    assert_eq(intr_seq(), seq, "a second stop key raises nothing more");
+    assert(intr_seq() != seq, "...and so does a second one: the first may have been read before the wait that it was meant for (0.63.2)");
     _tk_reset();
     _tui_turn_key(KEY_CTRLC);
     assert_eq(_tui_turn_stopped, 1, "Ctrl-C stops a turn too: a byte in raw mode, where it was a SIGINT nothing read");
@@ -212,11 +212,145 @@ fn test_turn_indicator() {
     return 0;
 }
 
+# --- the session_start hook, run with the frame up (0.63.2) ------------------------------------------------------------------------
+# Each case is a start of its own in a child of the suite (forked.cyr), on a pty, with the gateway's answer held back. It returns 0, or the
+# number of the step that failed.
+#ifdef CYRIUS_TARGET_LINUX
+var _tss_m = 0;                 # the pty's other end: what is typed goes in here
+var _tss_n = 0;
+var _tss_keys = 0;              # typed at the hook's second look
+var _tss_sig = 0;               # ...or a signal
+var _tss_bad = 0;               # what was wrong while the hook ran
+fn _tss_poll() {
+    _tss_n = _tss_n + 1;
+    if (_tss_n == 2) {
+        if (hoosh_health_pending() == 1) { _tss_bad = 1; }                        # hoosh is asked after the hook
+        if (_tgp_feed_has("running the session_start hook") == 0) { _tss_bad = 2; }
+        if (_tui_turn_live == 0) { _tss_bad = 3; }
+        if (streq(_spin_label_buf, "[hook session_start]") == 0) { _tss_bad = 4; }
+        if (_tss_keys != 0) { sys_write(_tss_m, _tss_keys, strlen(_tss_keys)); sleep_ms(20); }
+        if (_tss_sig != 0) { sys_kill(sys_getpid(), _tss_sig); sleep_ms(5); }
+    }
+    return tui_wait_poll();
+}
+var TSS_GONE = 1;
+# _tss_run: a start with `hook`. `before` was typed at a terminal that showed nothing yet, or TSS_GONE: it has closed. The milliseconds it took.
+fn _tss_run(hook, before) {
+    _tss_m = _tt_pty_fd1(30, 100);
+    sys_dup2(1, 0);
+    var dn = sys_open("/dev/null", 2, 0);
+    sys_dup2(dn, 1);
+    if (term_raw(0) < 0) { return 0 - 1; }
+    _tui_rows = 30; _tui_cols = 100; _events_ok = 1;
+    led_reset(); steer_reset(); intr_reset(); feed_init(); hooks_reset();
+    exec_wait_poll_set(&_tss_poll);
+    net_poll_set(&_tgp_poll); net_do_set(&_tgp_hold);
+    atomic_store(&_tgp_release, 0);
+    _cfg_hoosh_url = "http://127.0.0.1:9";
+    _cfg_hook_timeout_ms = 10000;
+    _cfg_hook_session_start = hook;
+    if (before == TSS_GONE) { file_close(_tss_m); }
+    elif (before != 0) { sys_write(_tss_m, before, strlen(before)); sleep_ms(20); }
+    greet_hook_set(hooks_session_start_set());
+    out_mode_set(OUT_RING); _tui_greet_show(); out_mode_set(OUT_FD1);
+    _tui_running = 1;
+    var t0 = clock_now_ms();
+    _tui_session_start();
+    return clock_now_ms() - t0;
+}
+fn _tss_order() {
+    if (_tss_run("sleep 0.3; echo a policy", 0) < 0) { return 1; }
+    if (_tss_bad != 0) { return 10 + _tss_bad; }
+    if (_tgp_rows("[hook session_start] a policy") != 1) { return 2; }
+    if (_tgp_feed_has("running the session_start hook") == 1) { return 3; }
+    if ((hoosh_health_pending() != 1) || (_tgp_feed_has("checking hoosh") == 0)) { return 4; }     # asked now, and the greeting says so
+    if (_tgp_last("checking hoosh") > _tgp_last("a policy")) { return 5; }
+    if (_tui_start_rows != feed_count()) { return 6; }
+    if ((_tui_turn_live != 0) || (out_mode() != OUT_FD1) || (_intr_check_fn != 0)) { return 7; }
+    if (_tui_running != 1) { return 8; }
+    _tgp_land();
+    if (_tgp_feed_has("checking hoosh") == 1) { return 9; }
+    if (_tgp_feed_has("hoosh: unreachable") == 1) { return 10; }                  # the greeting says it, with the report under it
+    return 0;
+}
+fn _tss_queued() {
+    _tss_keys = "/grants\r";
+    if (_tss_run("sleep 0.5; echo a policy", 0) < 0) { return 1; }
+    if (_tss_bad != 0) { return 10 + _tss_bad; }
+    if (_tgp_rows("{(o> /grants") != 1) { return 2; }                               # the queued line ran
+    if (_tgp_last("{(o> /grants") < _tgp_last("a policy")) { return 3; }            # ...after the hook
+    if ((steer_count() != 0) || (_tui_running != 1)) { return 4; }
+    if (feed_count() == _tui_start_rows) { return 5; }                            # and its rows are the operator's
+    return 0;
+}
+fn _tss_quit() {
+    _tss_keys = "/quit\r";
+    if (_tss_run("sleep 0.5", 0) < 0) { return 1; }
+    if (_tui_running != 0) { return 2; }
+    return 0;
+}
+fn _tss_esc() {
+    _tss_keys = "/grants\r\x1b";
+    var ms = _tss_run("sleep 5; echo a policy", 0);
+    if ((ms < 0) || (ms > 2500)) { return 1; }
+    if (_tgp_feed_has("[hook session_start] interrupted") == 0) { return 2; }
+    if (_tgp_feed_has("{(o> /grants") == 1) { return 3; }                           # not run
+    if ((streq(led_buf(), "/grants") == 0) || (steer_count() != 0)) { return 4; }   # given back
+    if ((_tui_running != 1) || (hoosh_health_pending() != 1)) { return 5; }       # and the start goes on
+    return 0;
+}
+fn _tss_before() {
+    if (_tss_run("sleep 0.3; echo a policy", "abc\x1b") < 0) { return 1; }
+    if (_tgp_feed_has("[hook session_start] a policy") == 0) { return 2; }        # an Esc at a terminal that showed nothing stops nothing
+    if (streq(led_buf(), "abc") == 0) { return 3; }
+    if (_tui_turn_stopped != 0) { return 4; }
+    return 0;
+}
+fn _tss_term() {
+    term_end_hold();
+    _tss_keys = "/grants\r";
+    _tss_sig = 15;
+    var ms = _tss_run("sleep 5; echo a policy", 0);
+    if ((ms < 0) || (ms > 2500)) { return 1; }
+    if (_tui_running != 0) { return 2; }
+    if (_tgp_feed_has("{(o> /grants") == 1) { return 3; }
+    if (hoosh_health_pending() == 1) { return 4; }                                # nothing is begun on the way out
+    return 0;
+}
+fn _tss_term_first() {
+    term_end_hold();
+    sys_kill(sys_getpid(), 15);
+    if (_tss_run("sleep 5", 0) < 0) { return 1; }
+    if ((_tui_running != 0) || (hooks_fired() != 0)) { return 2; }
+    return 0;
+}
+fn _tss_gone() {
+    if (_tss_run("echo a policy", TSS_GONE) < 0) { return 1; }
+    if ((_tui_running != 0) || (hooks_fired() != 0)) { return 2; }
+    return 0;
+}
+#endif
+fn test_tui_session_start() {
+    #ifdef CYRIUS_TARGET_LINUX
+    test_group("the session_start hook runs with the frame up (tui.cyr, 0.63.2)");
+    assert_eq(_end_of(&_tss_order), 0, "its report lands under the greeting, and hoosh is asked after it");
+    assert_eq(_end_of(&_tss_queued), 0, "a line entered while it runs waits, and runs after it");
+    assert_eq(_end_of(&_tss_quit), 0, "...also one that says to quit");
+    assert_eq(_end_of(&_tss_esc), 0, "Esc stops it, and gives the line back");
+    assert_eq(_end_of(&_tss_before), 0, "what was typed before it began is kept, and an Esc among it is no stop");
+    assert_eq(_end_of(&_tss_term), 0, "told to end while it runs, thoth stops it, runs nothing more and leaves");
+    assert_eq(_end_of(&_tss_term_first), 0, "...and told to before it began, does not run it");
+    assert_eq(_end_of(&_tss_gone), 0, "...nor with a terminal that is gone");
+    #endif
+    return 0;
+}
+
 fn test_turnkeys() {
     test_turn_keys();
     test_turn_queue_back();
     test_tui_ctrlc_prompt();
     test_turn_placeholder();
     test_turn_indicator();
+    test_tui_session_start();
     return 0;
 }

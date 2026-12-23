@@ -115,6 +115,19 @@ fn test_gsu_keys() {
     _tsu_take(SETU_INPUT_FOCUS, 7, 0, 0);
     assert_eq(gwl_wl_mods, 0, "the focus moving lets every key go");
     assert_eq(gwl_wl__repeat_tick(5000), 0, "...the held one too");
+    # 0.63.2: and says who has it
+    assert_eq(gwl_win_focused(1), 0, "a focus that goes is gone");
+    _tsu_take(SETU_INPUT_FOCUS, 8, 1, 0);
+    assert_eq(gwl_win_focused(1), 0, "...another surface's is not this window's");
+    _tsu_take(SETU_INPUT_FOCUS, 7, 1, 0);
+    assert_eq(gwl_win_focused(1), 1, "...and this one's is");
+    _tsu_take(SETU_INPUT_FOCUS, 8, 0, 0);
+    assert_eq(gwl_win_focused(1), 1, "...whatever the other one loses");
+    _tsu_take(SETU_INPUT_FOCUS, 7, 0, 0);
+    gsu_key(4, 0, 5010);
+    assert_eq(gwl_win_focused(1), 0, "a release that comes late does not bring it back");
+    gsu_key(4, 1, 5020);
+    assert_eq(gwl_win_focused(1), 1, "...a press does: the record that said so was lost, as the oldest of a full channel is");
     gwl_wl_rep_delay = sd;
     gwl_wl_rep_rate = sr;
     _tsu_clear();

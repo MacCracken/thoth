@@ -273,7 +273,7 @@ fn events_error(turn, rc, seam_absent, up_code, up_msg) {
     if ((_ev_finish != 0) && (rc <= 0)) { if (streq(_ev_finish, "error") == 0) { off = _ev_str_field(off, "finish_reason", _ev_finish, 32); } }
     if (rc > 0) { off = _ev_int_field(off, "http", rc); }
     if (up_code > 0) { off = _ev_int_field(off, "upstream_http", up_code); }
-    if (up_msg != 0) { off = _ev_str_field(off, "upstream_message", up_msg, 512); }
+    if (up_msg != 0) { off = _ev_str_field(off, "upstream_message", up_msg, 768); }
     return _ev_end(off);
 }
 
@@ -338,8 +338,11 @@ fn events_turn_end(turn, ok, elapsed_ms) {
     if (_ev_on == 0) { return 0; }
     var off = _ev_begin("turn_end", turn);
     off = _ev_bool_field(off, "ok", ok);
-    if (session_tokens_seen() == 1) { off = _ev_int_field(off, "tokens", session_tokens()); }   # omit-until-present
-    if (session_cached_tokens() > 0) { off = _ev_int_field(off, "cached_tokens", session_cached_tokens()); }   # 0.59.0
+    if (session_tokens_whole() == 1) {               # omit-until-present; 0.63.2: and never a part, as in --json
+        off = _ev_int_field(off, "tokens", session_tokens());
+        if (session_cached_tokens() > 0) { off = _ev_int_field(off, "cached_tokens", session_cached_tokens()); }   # 0.59.0
+    }
+    if (session_uncounted() > 0) { off = _ev_int_field(off, "uncounted", session_uncounted()); }
     off = _ev_int_field(off, "elapsed_ms", elapsed_ms);
     return _ev_end(off);
 }

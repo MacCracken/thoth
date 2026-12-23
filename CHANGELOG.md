@@ -4,6 +4,86 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.63.2] - 2026-12-23
+
+**A config that lost a comma no longer loses your deny list with it, and closing the terminal no longer loses the turn.** This is repair batch 24, checked against hoosh 2.14.2.
+
+**What changes for you:**
+
+- **A missing comma, `=`, bracket or line break in a config no longer loses a guard in silence.** Two `deny` patterns with no comma between them were one that matched nothing. The same goes for a `;` in the comma's place, or a `.` or `:` with a blank behind it, a list in braces, `{"*a*", "*b*"}`, typographic quotes, a no-break space beside a quote or a bracket, a setting behind a `;`, and an `[[entries]]` above your settings. Such a file is damaged now, like one with a quote left open: thoth names the line. Your own file is not used until you have repaired it and started thoth again, so a config that seemed to work with, say, a leftover `"*x*",` on a line of its own is refused now. Of a project's file, what can be read is used: a pattern that is lost there still does not count, but you are told.
+- **A project's config that thoth may not read** is named, in an editor's conversation too. It was passed over, and `/state` said there was none. A config in a directory above it is no longer used in its place, nor is the `deny` list there. When its `.thoth` may not even be entered, as after `sudo thoth`, the one above is used, as before.
+- **More than 64 patterns in your `deny` or `allow` list** are told. The rest were dropped without a word, and still do not count.
+- **What sets nothing is told, and thoth goes on:** a line that is no setting, text behind a value, a setting that is there twice, one below a `---` or an `[[entries]]`, where thoth reads nothing, and an on/off setting that is neither `true` nor `false`, with the value it is taken as. Your own file's come first, and up to 48 are named, not 16.
+- **Closing the terminal, or a `kill`, no longer loses the turn.** In the line REPL and in an editor's session thoth died on the spot. Now the turn is stopped and saved, background jobs and a `/run` with all it started are ended, and the `session_end` hook runs. The exit status is 143 for SIGTERM and 129 for SIGHUP. A second SIGTERM, a second or more after the first, ends thoth at once.
+- **The line REPL in the shell's background waits for its terminal** and is not stopped by it. `kill %1` ends it in order, and it ends when its shell goes. The full screen started with `&` waits too, and starts at `fg`.
+- **A `session_start` hook is seen, and can be stopped.** In the TUI its report was hidden until you left, and a slow one held a blank screen that no key could end. The greeting is up now while it runs, Esc stops it, and what you enter meanwhile is sent after it. The window looks for the gateway after the hook now, as the TUI did, so a hook may start it.
+- **A hook that fails says so, with its exit code,** `post_tool` and `session_end` too. A one-shot run and an editor said nothing of any hook: it is on stderr there now, and so is a call that `pre_tool` blocks in a one-shot run.
+- **Esc right after Enter stops what you just sent or approved.** It was lost, and a command then ran to its end whatever you pressed.
+- **Tokens and cost are the whole, or marked as a part.** When a reply comes with no token count, `--json` leaves out `tokens` and `cost` instead of giving you the sum of the others, and `uncounted` says how many are missing, a delegate's included. In the status bars such a figure ends in `+`: at least this much.
+- **With `[hoosh].tools = false`, a conversation no longer gets stuck.** When a provider refused a question because the conversation had grown too long, or because of the prompt-cache field, every question after it was refused as well. thoth now leaves older messages out, or the field, asks again and says so in one line.
+- **OpenAI's current models have their tools and their thinking together, with hoosh 2.14.2.** gpt-6-astra and the 6.1-sol to 6.3-astra models take tools at last. From gpt-5.6 up a turn with tools now thinks, which costs more, also when you set no `[hoosh].reasoning`; gpt-5.4 and 5.5 do when you set it. The setting reaches the models on Ollama that think, too.
+- **`thoth acp` on AGNOS sleeps while it waits for the editor.** It looked at its pipe 100 times a second for as long as it was open, and beside another program that polls, such as daimon, that took about 40 % of a CPU. This needs agnos 1.58.0: on an older kernel, and typed at the console, it looks as before.
+- **The owl's eye beats only while its window has the focus.** Behind another window it stays open and still, and nothing is drawn. An idle window there took 0.35 % of a core here on a setu desktop and 2.4 % on a Raspberry Pi 4. It takes 0.01 % now, 0.03 % on the Pi.
+
+### Fixed
+
+- **A tool call from an OpenAI model that thought for long ended the reply.** hoosh 2.14.1 sends the model's sealed thinking with the call, and thoth gave up on a stream at any one piece over 256 KB, saying that the gateway had closed it. A piece may be as long as a whole reply now.
+- **A config saved with a byte order mark** lost its first table. It is read whole.
+- **`timeout N thoth`, and a terminal closed over a shell,** cut the `session_end` hook off in the TUI, and `timeout` did in the window.
+- **On a Raspberry Pi and other aarch64 Linux,** the TUI at its prompt did not notice a new terminal size, a SIGTERM or a SIGHUP until a key was pressed.
+- **A hook or a request that began after thoth was told to end** ran its whole time in the TUI.
+- **`nohup thoth`** stays through a hang-up in the TUI, as it did in the line REPL. **Ctrl-C in the line REPL** did nothing while a line had been begun in a pipe. It drops that line and asks before it leaves.
+- **"checking hoosh" stayed in the greeting** when you sent a line before a slow gateway answered.
+- **When `thoth gui`'s window is small,** a hook's report was cut at the bottom, its exit code first. A longer one pushed out the greeting, where thoth says that a policy, a log or a project's keys are not in force. Both are there now, and the window scrolls.
+- **The model picker stays on the screen** when a slow gateway's or git's answer arrives while it is open. The list was painted over until the next key.
+- **In an editor,** `initialize` is answered before the `session_start` hook runs: a slow hook could make the editor give up.
+- **On AGNOS `/state` says that no hook runs there,** not only `pre_tool`.
+- **`/context` said "0 this session" and "nothing sent yet"** when replies came with no token count. It says how many there are, and that `[hoosh].compact_at` does not see them. `/state` advised a price that was already in your config, and the auto-compact's line gave the session's total as what had passed the threshold.
+- **With `[hoosh].tools = false`,** a question of over 32 KB that the model refused cost you the conversation before it, and `/context` and the status bar counted messages that are no longer sent.
+- **`/compact` says why it failed,** in the provider's words, and of a provider's reason you see up to 767 bytes, not 511: DeepSeek and others say what is wrong last.
+- **`/compact` no longer leaves messages out of both the summary and the request.** After a question that was too long, what had been left out to make room for it was in neither, while thoth said that the newest 6 were kept. It is summarized now, and thoth says how many messages are really kept. A `/compact` after one that kept fewer no longer loses the summary.
+- **`/retry` and `/edit` after a question that was too long** sent no question when tools were on, and the answer to nothing took the old one's place.
+- **A long reply there is no memory left for ended thoth.** The session goes on, says that the reply is not kept, and tells the model that a message is missing. A session file read with too little memory is not written over.
+- **A last save that fails** is said on stderr, in the TUI too: that the session file could not be written, or that another thoth held it.
+- **The TUI, stopped and continued,** saw a signal and a new size only at the next key.
+- **`/save`, `/write` and `/audit export`** refuse a pipe that nobody reads: they waited for ever. A `/reload` that waits for a config that is a pipe can be stopped.
+- **In the line REPL, Ctrl-D in the middle of an answer to a question and then Ctrl-C** lost the next line you typed.
+- **Your own config, when larger than 32 KB,** as a copy of the example is, was taken for the project's as well from a directory below your home.
+- **A project's `./thoth.cyml`, the old name,** was not read below your home once there was a `~/.thoth/config.cyml`, and its deny list was gone with it. It counts again, so a forgotten one does too: the TUI's greeting and `/state` name it. Move it to `.thoth/config.cyml`, or delete it.
+- **An editor that does not read thoth's stderr** no longer stops the session once it is full. Lines are lost, and the turn goes on, also with `[log].level` set and no file.
+- **While the pointer moved over the window, the owl's eye stood still,** and "Esc again closes the window" stayed past its three seconds.
+
+### Changed
+
+- **`--json` and `--events`:** `tokens` and `cached_tokens` are there only when every reply was counted, and `cost` only when every one was counted and has a price. `uncounted` is new. A script that holds `tokens` or `cost` to a limit should look at it first.
+- **What a hook prints is for you and is never sent to the model.** That was always so, and the config example now says it. In the line REPL the hook's report stands under the banner.
+- The eye is open while a line runs. It stood at whatever shade it had.
+- **Very long output takes longer in the line REPL,** about 0.2 s for each MB on a terminal, because thoth looks for a signal between the pieces.
+- **The live drivers:** `turn-drive.py` and `acp-drive.py` end sessions with signals and a closing terminal, `ptydrive.py` has the steps `signal`, `close` and `end`, `setu-drive.py` has checks for the hook and the focus, and `agnos-run.sh --hostile` checks that an idle `thoth acp` sleeps. Two runs at once no longer remove each other's lab or share a port, a busy machine no longer fails them, and `setu-drive.py`, `turn-drive.py` and `acp-drive.py` check five more things about how a session starts and ends. The guest programs are built with cyrius 6.7.24, as thoth is.
+
+### Known
+
+- **A bare list with no brackets,** `deny = *a*, *b*`, still keeps only its first pattern. It is told, and thoth goes on.
+- **Some damaged lists still lose a pattern without a word:** a list in a list, `[["*a*", "*b*"]]`, a `&` where the comma belongs, or a `.` or `:` with no blank behind it.
+- **Two thoths in one project share their checkpoints:** `/rewind` in one can write the other's file into its own. That was so before.
+- **A one-shot run that a signal ends** runs no `session_end` hook, and its `--events` have no `turn_end`.
+- **While its terminal takes no output** (Ctrl-S), the TUI sees a SIGTERM only when it does again.
+- **With tools, a question that is too long by itself** is sent up to three times, and the conversation before it is no longer sent after that. `/compact` then puts it in the summary.
+- **Not yet asked of the real OpenAI, DeepSeek or Ollama** with this hoosh: only of stand-ins that refuse as their documentation says.
+
+### Verified
+
+- 1256 (gui) + 4562 (agent) + 3703 (core) + 1210 (tui) + 190 (render) = 10,921 assertions, 0 failures, on Linux and on a Raspberry Pi. Copies that are no git checkout leave out four of them, and pass with stdin closed, with stdin open and under a parent that reaps nothing, on x86_64 and under `qemu-aarch64`; one check, of a file's owner, cannot pass in the sandbox those runs
+  use, and passes outside it. macOS passes natively (10,814). `cyrius test`, run as CI runs it, writes 69 KB and no line over 1,317 bytes.
+- **Config files:** 3,348 valid real ones, each also with CRLF and with a byte order mark, and over 40,000 made ones are neither refused nor named. Of more than 200,000 damaged or random ones none ended thoth.
+- **With the real hoosh** 2.14.2 and 2.15.2 in front of stand-in providers: replies that break off, are refused or are whole, and sealed thinking of up to 1 MB with a tool call.
+- **Signals, a closing terminal, a pipe nobody reads and the shell's background:** `turn-drive.py` and `acp-drive.py` (267 steps), here, on the Raspberry Pi and, for the line REPL, on the Mac.
+- **The window:** `setu-drive.py`, 25 checks, here and on the Raspberry Pi; and on Hyprland, a slow `session_start` hook, a line typed under it, and the close button.
+- **On AGNOS** (1.58.2, under QEMU): ring 3, `--turn`, `--hostile` (0 flagged, and an idle `thoth acp` asleep in 50 looks of 50), `--tui` and `--gui` pass.
+- `hostile-wire.py`, `preview-drive.py` and `cache-front.py` pass here, and the first two on the Mac.
+- **The new code was broken on purpose in about 300 ways.** The tests catch all but a few, most of which change nothing that thoth does.
+- **Not run:** the real providers, iron, and a real editor.
+
 ## [0.63.1] - 2026-12-22
 
 **A reply that broke off no longer passes for a finished one, and a config with a list or a quote left open no longer loses your guards without a word.** This is repair batch 23, checked against hoosh 2.13.2 and aethersafha 0.18.3.

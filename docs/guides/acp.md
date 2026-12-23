@@ -17,15 +17,15 @@ Point your editor's custom-agent setting at the binary. In Zed:
 ```
 
 thoth reads the same `~/.thoth/config.cyml` as everywhere else, so `[hoosh]`, `[daimon]` and `[tron]` need no editor settings. A project's
-`.thoth/config.cyml` is read from the session's directory and may only tighten. Its stderr is the editor's log.
+`.thoth/config.cyml` is read from the session's directory and may only tighten. Its stderr is the editor's log. An editor that lets it fill unread loses lines of it, and nothing else.
 
 `[hoosh].url` is taken once, when the editor starts thoth, and before any session names its directory: set it in `~/.thoth/config.cyml`. Without one
 every prompt ends in an error that says so.
 
-A config file with a string or an array that is never closed is named in the conversation at the next prompt, with the line, and so is one of your
-own that thoth may not read. What thoth had loaded before stays in use; of a project's file that was damaged from the first, what can be read is
-used. If your own file is damaged when thoth starts, no prompt can run until you have repaired it and started thoth again: restart the agent in the
-editor.
+A config file that is damaged (a quote or a bracket that is never closed, a missing comma, `=` or line break) is named in the conversation at the
+next prompt, with the line, and so is one that thoth may not read. What thoth had loaded before stays in use; of a project's file that was damaged
+from the first, what can be read is used. If your own file is damaged when thoth starts, no prompt can run until you have repaired it and started
+thoth again: restart the agent in the editor. What does no harm (a line that sets nothing, a key thoth does not know) is on stderr only.
 
 A session in another directory is refused, and the error says why, when the settings in use are not the ones for that directory:
 
@@ -125,6 +125,13 @@ that was cut stays in the session.
 - One prompt runs at a time per process. Another request during a turn, except a choice of model or persona, is refused with `-32603` until you cancel the turn or it ends.
 
 The roadmap's F13 lists the cuts still to come.
+
+## How a session starts and ends
+
+The `session_start` hook runs once, right after thoth has answered the editor's `initialize`. What the editor asks for next waits until it is over. A hook that fails says so on stderr, which most editors keep in a log.
+
+The editor closes thoth's stdin, or sends it SIGTERM or SIGHUP. A prompt under way is stopped and answered `cancelled`, what it did is kept with the session, commands and background jobs are ended, and
+the `session_end` hook runs. thoth then exits 0 for a closed stdin, 143 for SIGTERM and 129 for SIGHUP. A second SIGTERM, a second or more after the first, ends it at once.
 
 ## Where it runs
 

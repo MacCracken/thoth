@@ -315,6 +315,17 @@ fn _log_open_safe(path) {
     file_close(fd);
     return 0;
 }
+# _log_stderr (0.63.2): sakshi's line for stderr, as sakshi writes it, through thoth's own way out. sakshi's write looks for no signal and for no room: with a level
+# and no file, `thoth acp` stood still for good once its client had left 64 KB of it unread, and no signal ended that. As sakshi's hook it has the vendored
+# bundles' lines too, and only what passes the level.
+fn _log_stderr(ts, level, category, msg, n, span) {
+    var b[256];
+    var tag[8];
+    var tl[8];
+    _sk_level_str(level, &tag, &tl);
+    fd2_all(&b, _sk_fmt_span(&b, 256, ts, load64(&tag), load64(&tl), msg, n, span));
+    return 0;
+}
 fn log_init() {
     # 0.44.2: `--logs` already bound the sink at the top of main. The flag is the operator's decision for
     # THIS run — re-binding to [log].file here would silently redirect a post-mortem capture into the very
@@ -331,6 +342,7 @@ fn log_init() {
         }
         return 1;
     }
+    sakshi_set_emit_hook(&_log_stderr);              # until a file is opened
     var file = config_log_file();
     var lvls = config_log_level();
     if ((file == 0) && (lvls == 0)) { return 0; }   # not configured -> stays off

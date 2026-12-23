@@ -5,6 +5,9 @@
 var _bk_play = 0;
 var _bk_streams = 0;               # streams asked for
 var _bk_posts = 0;                 # whole replies asked for
+var _bk_cap = 0;                   # the longest frame the last stream was given room for
+var BK_SEAL = 400000;              # bytes of sealed reasoning in BK_SEALED's frame
+var BK_BUF = 404096;               # one frame, and that
 var _bk_buf = 0;
 var _bk_o = 0;
 fn _bk_put(s) { _bk_o = _append_cstr(_bk_buf, _bk_o, s); return 0; }
@@ -62,6 +65,7 @@ var BK_SUMMARY = 18;               # unstreamed: an answer with no usage
 var BK_DOT = 19;                   # as BK_TEXT, in a sentence with its own full stop
 var BK_THENFAILS = 17;             # unstreamed: a counted round of tools, then an HTTP error with nothing in it
 var BK_THENREFUSED = 20;           # a round of tools, then the error and nothing else
+var BK_SEALED = 22;                # a call whose frame carries a model's sealed reasoning, longer than sandhi's default for a frame
 var BK_FRAMES = 21;                # the frames below, and then _bk_e
 # _bk_f: up to four frames as they stand, or 0. Unstreamed, the whole responses to the first four requests; one that is not there is _bk_e. _bk_e: how
 # the transport ends: SANDHI_OK for a line that closed, an error of its own, or -1 for a stream thoth ended on its stall clock.
@@ -72,6 +76,7 @@ fn _bk_fake(j) {
     if (a == 0) { a = default_alloc(); }
     if (load64(j + NJ_KIND) != NET_STREAM) { _bk_posts = _bk_posts + 1; return _bk_whole(a); }
     _bk_streams = _bk_streams + 1;
+    _bk_cap = sandhi_http_options_bytes(load64(j + NJ_OPTS));
     _bk_stop = 0;
     var p = _bk_play;
     var second = 0;
@@ -96,6 +101,12 @@ fn _bk_fake(j) {
     elif (p == BK_REFUSED) { _bk_err(j, "402", "your credits are depleted"); }
     elif (p == BK_DIED) { _bk_delta(j, "content", "half an ans"); }
     elif (p == BK_STOPPED) { _bk_delta(j, "content", "half an ans"); intr_signal(); while (atomic_load(&_nt_release) == 0) { sleep_ms(1); } }
+    elif (p == BK_SEALED) {
+        _bk_put("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"extra_content\":{\"openai\":{\"reasoning\":[\"");
+        memset(_bk_buf + _bk_o, 97, BK_SEAL); _bk_o = _bk_o + BK_SEAL;
+        _bk_put("\"]}},\"function\":{\"name\":\"list_dir\",\"arguments\":\"{\\\"path\\\":\\\"src\\\"}\"}}]},\"finish_reason\":null}]}");
+        _bk_go(j); _bk_fin(j, "tool_calls"); _bk_done(j);
+    }
     elif (p == BK_NOARGS) { _bk_call(j, "list_dir", ""); _bk_fin(j, "tool_calls"); _bk_done(j); }
     elif (p == BK_CEILING) { _bk_call(j, "list_dir", ""); _bk_fin(j, "length"); _bk_done(j); }
     elif (p == BK_EMPTY) { _bk_fin(j, "stop"); _bk_done(j); }
@@ -149,7 +160,7 @@ fn _bk_whole(a) {
 # _bk_start: a new conversation in front of script `p`, on a gateway last seen up.
 fn _bk_start(p) {
     _bk_play = p; _bk_streams = 0; _bk_posts = 0; _bk_o = 0;
-    session_reset(); session_history_clear(); _conv_store = 0; _conv_ensure();
+    session_reset(); session_history_clear(); roundlog_reset(); _conv_store = 0; _conv_ensure();
     agent_stop_why_clear(); feed_init(); hoosh_health_mark_up();
     session_bump_turn();
     return 0;
@@ -252,13 +263,34 @@ fn test_broken_agent() {
     assert_eq(_ui_contains(session_history_content(1), "broke off"), 0, "...not marked");
     rc = _bk_agent(BK_LONG);
     var m = agent_err_msg();
-    assert_eq(strlen(m), 510, "a long reason is clipped at what thoth keeps, before the letter that does not fit whole");
-    assert_eq(load8(m + 509) & 255, 0xa9, "...and after the last that does");
+    assert_eq(strlen(m), 766, "a long reason is clipped at what thoth keeps, before the letter that does not fit whole");
+    assert_eq(load8(m + 765) & 255, 0xa9, "...and after the last that does");
     var t = ev_error_text(rc, 0, 0);
-    assert_eq(memeq(t + strlen(t) - 510, m, 510), 1, "...and the sentence around it has room for all of that");
+    assert_eq(memeq(t + strlen(t) - 766, m, 766), 1, "...and the sentence around it has room for all of that");
     return 0;
 }
 
+# test_broken_sealed: 0.63.2. The stand-in hands thoth its frames without sandhi, so the room a stream is given is asked for by itself.
+fn test_broken_sealed() {
+    test_group("a tool call that carries its model's sealed reasoning (hoosh.cyr, 0.63.2)");
+    _bk_cap = 0;
+    var rc = _bk_agent(BK_SEALED);
+    assert_eq(rc, 0, "a turn goes on past a frame of 400 KB");
+    assert_eq(_bk_streams, 2, "...its call was run, and the round after it asked for");
+    assert_eq(_ui_contains(session_history_content(session_history_len() - 1), "went on"), 1, "...and answered");
+    assert_eq(_bk_cap, HOOSH_BLOCK_CAP, "a stream has room for one frame as long as a whole reply (sandhi's default is 256 KiB)");
+    _bk_cap = 0;
+    _bk_plain(BK_THOUGHT);
+    assert_eq(_bk_cap, HOOSH_BLOCK_CAP, "...with [hoosh].tools = false too");
+    var sv = _cfg_hoosh_timeout_ms;
+    _cfg_hoosh_timeout_ms = 1234;
+    assert_eq(sandhi_http_options_get_read_ms(hoosh_block_opts()), 1234, "the deadline is the one the config sets");
+    assert_eq(sandhi_http_options_get_connect_ms(hoosh_block_opts()), HOOSH_CONNECT_MS, "...with the connection's own");
+    _cfg_hoosh_timeout_ms = 0;
+    assert_eq(sandhi_http_options_get_read_ms(hoosh_block_opts()), 0, "...and none when that is 0");
+    assert_eq(sandhi_http_options_bytes(hoosh_block_opts()), HOOSH_BLOCK_CAP, "...with the same room");
+    _cfg_hoosh_timeout_ms = sv;
+}
 fn test_broken_plain() {
     test_group("...and with [hoosh].tools = false (hoosh.cyr, 0.63.1)");
     var rc = _bk_plain(BK_TEXT);
@@ -281,6 +313,7 @@ fn test_broken_plain() {
     rc = _bk_plain(BK_EMPTY);
     assert_eq(hoosh_health(), HOOSH_HEALTH_UP, "nor is a reply with nothing in it a dead gateway");
     assert_eq(_bk_said(rc, "no completion returned"), 1, "...to a script either");
+    assert_eq(_ntr_feed_has("refused") + _ntr_feed_has("before an answer"), 0, "...nor a refusal");
     rc = _bk_plain(BK_DIED);
     assert(rc < 0, "a stream the gateway cut is a failed turn");
     assert_eq(_bk_said(rc, "unreachable"), 0, "...of a gateway that had answered");
@@ -432,7 +465,10 @@ fn _bk_ends(plain) {
     # a refusal thoth answers with a second request, and that one never arrives
     var sv_cache = _hoosh_cache_refused; var sv_pc = _cfg_hoosh_prompt_cache;
     _hoosh_cache_refused = 0; _cfg_hoosh_prompt_cache = 1;
-    rc = _bk_play4(plain, SANDHI_ERR_CONNECT, "{\"error\":{\"code\":400,\"message\":\"cache_control: unknown field\"}}", 0, 0, 0);
+    _bk_frames(SANDHI_ERR_CONNECT, "{\"error\":{\"code\":400,\"message\":\"cache_control: unknown field\"}}", 0, 0, 0);
+    _bk_start(BK_FRAMES);
+    session_history_append("user", "before", 6); session_history_append("assistant", "yes", 3);      # with no tools a first question does not ask for the cache
+    if (plain == 1) { rc = hoosh_send("go"); } else { rc = agent_turn("go"); }
     assert_eq(_bk_posts, 2, _bk_nm(plain, "premise: a refusal of the cache field is asked again"));
     assert_eq(_bk_said(rc, "unreachable"), 1, _bk_nm(plain, "...and the second request found no gateway"));
     assert_eq(hoosh_health(), HOOSH_HEALTH_DOWN, _bk_nm(plain, "...which the first one's refusal does not hide"));
@@ -742,7 +778,7 @@ fn test_broken_budget() {
 }
 
 fn test_broken() {
-    if (_bk_buf == 0) { _bk_buf = alloc(4096); }
+    if (_bk_buf == 0) { _bk_buf = alloc(BK_BUF); }
     var sv_mode = out_mode(); out_mode_set(OUT_RING); feed_init();
     var sv_url = _cfg_hoosh_url; var sv_h = _hoosh_health; var sv_daimon = _cfg_daimon_url;
     var sv_ready = _agent_tools_ready; var sv_len = _agent_tools_len; var sv_stream = _cfg_hoosh_stream; var sv_hist = _cfg_hoosh_history;
@@ -755,6 +791,7 @@ fn test_broken() {
     _nt_arm(0);
     net_do_set(&_bk_fake);
     test_broken_agent();
+    test_broken_sealed();
     test_broken_plain();
     test_broken_ends();
     test_broken_args();

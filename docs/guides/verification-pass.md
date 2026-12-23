@@ -37,6 +37,7 @@ rsync -a --delete --exclude /build --exclude /.thoth/config.cyml ./ ecb:thoth-ve
 - **Hold stdin open with a FIFO, not `sleep N |`.** A stray `sleep` breaks `ptydrive.py`'s `gone sleep`. Kill strays by pid, never with `pkill -f` or `pkill -x`.
 - **A config file with `---` fences reads as no config at all,** so an A/B on it shows nothing.
 - **Two copies of one suite share files in `/tmp`,** by fixed names, and running them at once fails a few checks at random, or crashes one. Different suites can run side by side. For copies of the same one, give each its own `/tmp`: `bwrap --dev-bind / / --tmpfs /tmp build/t`. `root's are accepted` fails under it, because the sandbox shows root's files as nobody's.
+- **Two copies of a live driver can run at once.** Each takes free ports and makes a lab of its own, `/var/tmp/thoth-<driver>.XXXXXXXX`. A clean run removes it. A failed one prints `the lab is kept at …`, and the next run of that driver removes it, so look at it first. To choose the place, and keep the lab whatever the result, set `THOTH_TURN_LAB`, `THOTH_PREVIEW_LAB`, `THOTH_SETU_LAB` or `THOTH_ACP_LAB`; a second run is refused there while the first goes.
 
 ## V-1 — The real spine
 
@@ -238,6 +239,10 @@ and edits a file in a second project, which 0.62.1 refused. On AGNOS the `A` row
 The model's question (0.62.3): an editor with forms picks, types, declines, stops with the form up, answers too late and leaves; one without forms is sent none. The same steps
 fail twelve times on 0.62.2. On AGNOS the `A` row answers a form.
 On AGNOS, the `A` row's create waits for the diff in its permission request.
+The `session_start` hook (0.63.2): `initialize` is answered while a hook still runs, the hook is over before anything else is done, and SIGTERM stops it. At rest, SIGTERM is seen in a fifth of a second. On AGNOS, `--tui` has hooks
+in its config, and `/state` says that none of them runs.
+What the agent does while nobody asks it anything (0.63.2): the `A` row looks at its state fifty times. From agnos 1.58.0 it has to be asleep in nine looks of ten. On an older kernel, and in
+the row that leaves it at the console, it polls, and may use next to no CPU. The report has a line for each.
 
 Kept sessions (0.62.0): the driver's last section runs two processes on one `[session].file`. The first makes a session and prompts it, and the second lists, loads,
 prompts and resumes it, and a relative store is refused. Once a release, check the store across surfaces by hand, with `ptydrive.py` and two binaries. A TUI conversation, then an
@@ -273,14 +278,14 @@ Run it when anything is added to what the model is sent, or hoosh moves. V-11's 
 
 ## V-13 — A running turn within reach
 
-Whether what is typed during a turn reaches the model, whether every surface can stop one, whether a reply that broke off or was refused says so in the TUI and to a script, whether a provider that wants the
-model's thinking back gets it, and whether a background job is read, stopped and ended with the session. No key and no cost: the real TUI and line REPL in a pty, against `scripts/live/stubhoosh.py`.
+Whether what is typed during a turn reaches the model, whether every surface can stop one, whether a reply that broke off or was refused says so in the TUI and to a script, whether tokens and cost are told as
+the whole only when they are, whether a provider that wants the model's thinking back gets it, whether a turn without tools is asked again when its provider refuses the cache field or the length, whether a background job is read, stopped and ended with the session, whether a session ended by SIGTERM, SIGHUP or a closing terminal is saved, runs its hook and leaves nothing running, also as a job in the background, with an output nobody reads and with no descriptor left for the event loop, whether a `session_start` hook runs under the greeting, before the gateway is asked, can be stopped and is seen to fail, and whether a slow gateway's answer leaves an open search and an open model picker as they were. No key and no cost: the real TUI and line REPL in a pty, against `scripts/live/stubhoosh.py`.
 
 ```bash
 python3 -I scripts/live/turn-drive.py
 ```
 
-On the Mac, which has the line tier only, `--line` runs the REPL's Ctrl-C (kqueue there, a signalfd on Linux) and the jobs:
+On the Mac, which has the line tier only, `--line` runs the REPL's signals (kqueue there, a signalfd on Linux) and the jobs:
 
 ```bash
 ssh ecb 'cd thoth-verify && python3 -I scripts/live/turn-drive.py --line build/thoth'
@@ -289,7 +294,9 @@ ssh ecb 'cd thoth-verify && python3 -I scripts/live/turn-drive.py --line build/t
 The window by hand, with `scripts/gui-live.sh`: `slow: x`, then type and Enter while it streams (the composer's right end counts the queue), then `esc` (the line comes back before the draft). With `[shell].enabled`, a
 `round: [["shell", {"command": "sleep 3"}]]` and a line queued while it runs: the line is drawn under the tool's card and answered in the same turn. On AGNOS, `--tui` types into a silent stream through the console's own keys.
 
-`proc` and `gone` in a step script match any process of that name, and another program's `sleep` passes or blocks them. Wait on a distinct argument (`sleep 4321`), or on what the screen says.
+`proc` and `gone` in a step script match any process of that name, and another program's `sleep` passes or blocks them. Wait with `args` on a command line that is the run's own (`args sleep 70123 10`), with `there` on a file, or on what the screen says.
+
+A new check must not have to win a race against a sleep: it holds on an idle machine and fails on a busy one. Let the hook or the tool run `sh LAB/hold FILE` from `scripts/live/lab.py`, and write `FILE` once the check has looked. A step that times out fails the run by itself, under `every step came to what it waited for`. Try it beside three spinning processes a core.
 
 ## V-14 — A change seen before it is approved
 
@@ -313,7 +320,7 @@ home: an `edit` round draws its hunk in the question's card; a `create_file` of 
 
 Whether the window works on AGNOS's desktop, and whether it stands up to a compositor that does not behave. Two drives, one window.
 
-On Linux a script plays the compositor. It sends what a real one seldom does: a lost release, a size no buffer can hold, records for another surface, a socket that closes in the middle of a turn. It also reads once a frame, as the real one does, while an edge is dragged, sends the window the three signals that close it, and stops reading. Seventeen checks, as many at once as there are cores, in about 40 seconds:
+On Linux a script plays the compositor. It sends what a real one seldom does: a lost release, a size no buffer can hold, records for another surface, a socket that closes in the middle of a turn. It also reads once a frame, as the real one does, while an edge is dragged, sends the window the three signals that close it, and stops reading. It holds a hook open while a line and a `/quit` are entered, and keeps the gateway waiting. Twenty-five checks, as many at once as there are cores, in under a minute:
 
 ```bash
 python3 -I scripts/live/setu-drive.py
@@ -321,7 +328,9 @@ python3 -I scripts/live/setu-drive.py
 
 An aarch64 build runs under qemu through a one-line wrapper that calls `qemu-aarch64 BINARY "$@"`; name the wrapper instead of the binary.
 
-The `idle` check compares the cost of a beat of the owl's eye with the cost of a whole redraw on the same machine, so it holds on a slow one too.
+The `idle` check compares the cost of a beat of the owl's eye with the cost of a whole redraw on the same machine, so it holds on a slow one too. The `focus` check compares the window that has the focus with the same one without it: there, not one frame may come. Both print their figures.
+
+On Wayland, count the frames through the relay: `THOTH_LIVE_PROXY=1 scripts/gui-live.sh launch NAME`, then the lines `C->S obj=8 op=6` in `proxy.log`, one for each. An eye that beats costs the compositor more than it costs thoth, so read Hyprland's own share of a core too, some ten seconds after its start: its banner is dear.
 
 On AGNOS it is the real one. `--gui` boots two machines side by side, each with the aethersafha desktop, and drives them from QEMU's keyboard and mouse, in about two and a half minutes:
 
@@ -386,7 +395,7 @@ mkdir -p /var/tmp/agnos-1.57.17 && git -C ../agnos archive 1.57.17 | tar -x -C /
 AGNOS_REPO=/var/tmp/agnos-1.57.17 SIBLINGS_ROOT="$PWD/.." THOTH_HOSTILE_ONLY=jail ./scripts/agnos-run.sh --hostile
 ```
 
-The hostile pass boots once and works through the audit's attacks: the 151 wire scenarios, a gateway going silent at each stage, the jail, the capture, the stores and their modes on the disk, an editor's session, and real repositories read through sit. Each run gets its own `HOME` and `PWD` through `tests/agnos/hostile.cyr`, and the verdicts come from the wire, the exit status and the image read back after the run. The report is `/var/tmp/thoth-agnos-hostile/report.txt`. `THOTH_HOSTILE_ONLY=jail` runs one class, about a minute. Every store has a control that must write it: on the first pass the session control wrote nothing, so four "held" session attacks had proved nothing, and sessions now run in the line REPL on a scripted stdin. A scenario added to the kit needs an expectation in `EXPECT`, or a regression only scrolls past.
+The hostile pass boots once and works through the audit's attacks: the 152 wire scenarios, a gateway going silent at each stage, the jail, the capture, the stores and their modes on the disk, an editor's session, and real repositories read through sit. Each run gets its own `HOME` and `PWD` through `tests/agnos/hostile.cyr`, and the verdicts come from the wire, the exit status and the image read back after the run. The report is `/var/tmp/thoth-agnos-hostile/report.txt`. `THOTH_HOSTILE_ONLY=jail` runs one class, about a minute. Every store has a control that must write it: on the first pass the session control wrote nothing, so four "held" session attacks had proved nothing, and sessions now run in the line REPL on a scripted stdin. A scenario added to the kit needs an expectation in `EXPECT`, or a regression only scrolls past.
 
 Run it serially. The harness writes one log per name and overwrites it, so a parallel run can read another's failed boot as its own. To check that a pass means something, give it a wrong expect string and watch it fail.
 

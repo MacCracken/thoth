@@ -49,6 +49,8 @@ fn test_cfg_open_cases() {
     _co_good("[a.\"b ] c\"]\n\"k = [\" = 1\n'q \"' = 2\nd.\"e f\" = 3\n", 2003, "quoted names that hold the marks");
     _co_good("[a]\nx = it's\ny = 1\n", 1002, "a bare value with an apostrophe takes in nothing: bayan reads it as it stands");
     _co_good("[a]\nx = { p = 1\ny = 2\n", 1002, "an open brace ends with its line");
+    _co_good("[a]\nx = { \"p\" = \"a, b\" }\ny = {\"p\".q = 1, r = 2}\nz = {}\n", 1003, "a quoted name in an inline table is no item of a list");
+    _co_good("[alias]\nx = {\"json\"}\ny = (\"json\") please\nz = {\"a\", \"b\"}\n", 1003, "a macro's words may stand in braces or in parentheses");
     _co_bad("[a]\nx = @\"abc\ny = 1\n", "a string with no closing quote");
     _co_bad("[a]\nx = @'abc\ny = 'b'\n", "...a literal one: the next line's quote does not close it");
     _co_bad("[a]\nx = @\"abc\\\"\ny = 1\n", "...one whose last quote is escaped");
@@ -65,23 +67,292 @@ fn test_cfg_open_cases() {
     _co_bad("[a]\n@\"k = 1\nz = 2\n", "a quoted name");
     _co_bad("[@\"a]\nk = 1\n", "...a table's");
     _co_bad("k = 1\r\nx = @[\r\n  1\r\n[a]\r\ny = 1\r\n", "CRLF, no table before it");
-    assert_eq(_cfg_open_name, 0, "what never closes is told as that");
+    assert_eq(_cfg_open_kind, CFG_D_OPEN, "what never closes is told as that");
     # a string over lines with no end takes in everything up to the next one's opening quotes, whose own end is then left over
     var b = _co_bad("[a]\nx = \"\"\"\nmake\n[b]\ny = [\"g\"]\nz = \"\"\"\nexit 1\n  @\"\"\"\n[c]\nk = 1\n", "a string that ends at the next one's beginning: three quotes stand where a name belongs");
     assert_eq(_co_pairs(b, strlen(b)), 2002, "...and bayan has lost the settings between them");
-    assert_eq(_cfg_open_name, 1, "...which is told in its own words");
+    assert_eq(_cfg_open_kind, CFG_D_THREE, "...which is told in its own words");
     _co_bad("@'''\nx = 1\n", "...the literal kind too, on the first line");
     b = _co_bad("[a]\nx = @\"\"\"\nmake\n[b]\ny = [\"g\"]\nz = \"\"\"exit 1\"\"\"\n[c]\nk = 1\n", "...and when that next one is on one line, its text stands behind the end of the first");
     assert_eq(_co_pairs(b, strlen(b)), 2002, "...with the settings between them lost as well");
-    assert_eq(_cfg_open_name, 0, "...told as never closed");
+    assert_eq(_cfg_open_kind, CFG_D_OPEN, "...told as never closed");
     b = _co_bad("[a]\nx = \"\"\"v\n[b]\ny = [\"g\"]\nz = \"\"\"\nmake check\nmake lint@\"\"\"\n[c]\nk = 1\n", "...and when the next one ends behind its last words: three quotes in a line that sets nothing");
     assert_eq(_co_pairs(b, strlen(b)), 2002, "...with the settings between them lost as well");
-    assert_eq(_cfg_open_name, 1, "...told as three quotes where they do not belong");
+    assert_eq(_cfg_open_kind, CFG_D_THREE, "...told as three quotes where they do not belong");
     _co_bad("x = '''v\n[b]\ny = 1\nz = '''\nA=1 make lint@'''\n", "...in a line that looks like a setting");
     _co_bad("x = '''v\n[b]\ny = 1\nz = '''\n[ -f a ] && make@'''\n", "...like a table's name");
     _co_bad("x = '''v\n[b]\ny = 1\nz = '''\nlint@'''\n", "...and of one word");
     _co_good("[a] # \"\"\"\nx = 1 # '''\ny = [1] # \"\"\" \"\"\"\n# \"\"\"\nz = it's \"\"\n", 1003, "three quotes in a comment, and two in a bare value, are none");
     _co_good("[a]\nx = \"\"\"q\"\"\"\"\"  # c\ny = '''r'''\t\nz = \"\"\"s\"\"\"\r\nw = \"\"\"t\"\"\"", 1004, "behind the end of one that is closed: its own quotes, blanks, a comment, CRLF, the end of the file");
+    return 0;
+}
+
+# --- what else is lost without a word (0.63.2) --------------------------------------------------------------------------------
+# Three answers: damage, with its place and its kind; text that sets nothing, counted; and nothing at all for what bayan reads as it was
+# meant. Where a deny list is in it, bayan's own reading of the list stands beside the answer.
+
+# _co_denies: the patterns of `deny` as thoth has them from bayan, with a `|` between.
+fn _co_denies(b, n) {
+    var t = _cfg_parse_header(str_new(b, n));
+    _shell_globs_load(_cfg_section_pairs(t, "shell"), t);
+    var out = alloc(512);
+    var o = 0;
+    var i = 0;
+    while (i < config_shell_deny_count()) {
+        if (i > 0) { o = _append_cstr_cap(out, o, 512, "|"); }
+        o = _append_cstr_cap(out, o, 512, config_shell_deny_at(i));
+        i = i + 1;
+    }
+    store8(out + o, 0);
+    _shell_deny_n = 0;
+    return out;
+}
+fn _co_reads(b, denies, what) {
+    if (denies == 0) { return 0; }
+    var got = _co_denies(b, strlen(b));
+    if (streq(got, denies) == 0) { println(got); }
+    assert(streq(got, denies) == 1, what);
+    return 0;
+}
+fn _co_kind(s, kind, denies, what) {
+    var b = _co_bad(s, what);
+    assert_eq(_cfg_open_kind, kind, "...told as what it is");
+    _co_reads(b, denies, "...and bayan has not read what was meant");
+    return b;
+}
+fn _co_silent(s, denies, what) {
+    assert_eq(_co_at(s), 0 - 1, what);
+    assert_eq(_cfg_odd_n, 0, "...nor is there anything to say");
+    return _co_reads(s, denies, "...bayan reads it as it was meant");
+}
+# _co_said: like _co_bad, but the line at the `@` is only counted, as `kind`, with `n` in all.
+fn _co_said(s, n, kind, denies, what) {
+    var l = strlen(s);
+    var b = alloc(l + 1);
+    var at = strchr(s, 64);
+    memcpy(b, s, at);
+    memcpy(b + at, s + at + 1, l - at);
+    assert_eq(_co_at(b), 0 - 1, what);
+    assert_eq(_cfg_odd_n, n, "...but it is counted");
+    assert((_cfg_odd_at == at) && (_cfg_odd_what == kind), "...with the place and the sort of the first");
+    return _co_reads(b, denies, "...and no pattern goes with it");
+}
+fn test_cfg_drop_cases() {
+    test_group("a comma, an `=`, a bracket or a line break that is not there (config.cyr, 0.63.2)");
+    _co_kind("[shell]\ndeny = [\"*a*@\" \"*b*\"]\n", CFG_D_COMMA, "*a*\" \"*b*", "two items of a list and no comma: one pattern that matches nothing");
+    _co_kind("[shell]\ndeny = [\n  \"*a*\",\n  \"*b*@\"   # why ]\n\n  '*c*',\n]\n", CFG_D_COMMA, 0, "...over lines, a comment between: the item that lacks it is named");
+    _co_kind("[shell]\ndeny = [\"*a*@\"\"*b*\"]\n", CFG_D_COMMA, "*a*\"\"*b*", "...with nothing between them");
+    _co_kind("[shell]\ndeny = [\"*a*@\"; \"*b*\"]\n", CFG_D_COMMA, "*a*\"; \"*b*", "...with a `;`");
+    _co_kind("[shell]\ndeny = [\"*a*@\" and \"*b*\"]\n", CFG_D_COMMA, "*a*\" and \"*b*", "...with a word");
+    _co_kind("[shell]\ndeny = [\"*a*\"@x]\n", CFG_D_COMMA, "\"*a*\"x", "text behind an item: it keeps its quotes, and matches nothing");
+    _co_kind("[shell]\r\ndeny = [\r\n  *a@*\r\n  \"*b*\"\r\n]\r\n", CFG_D_COMMA, 0, "...behind an item with no quotes, on the line below");
+    _co_kind("[a]\nx = [[1, 2@] [3]]\n", CFG_D_COMMA, 0, "...in a list of lists");
+    _co_kind("[a]\nx = [{ p = 1 @} { p = 2 }]\n", CFG_D_COMMA, 0, "...or of tables");
+    _co_kind("[shell]\ndeny = [\"*a*@\". \"*b*\"]\n", CFG_D_COMMA, "*a*\". \"*b*", "...with the key beside it");
+    _co_kind("[shell]\ndeny = [\"*a*@\"< \"*b*\"]\n", CFG_D_COMMA, "*a*\"< \"*b*", "...with Shift held on from the quote");
+    _co_kind("[shell]\ndeny = ['*a*@'>\t'*b*']\n", CFG_D_COMMA, 0, "...and other marks");
+    _co_kind("[shell]\ndeny = [\"*a*@\"/  \"*b*\"]\n", CFG_D_COMMA, 0, "...");
+    _co_kind("[shell]\ndeny = [\"*a*@\": \"*b*\"]\n", CFG_D_COMMA, 0, "...");
+    _co_kind("[shell]\ndeny = [\"*a*@\"| \"*b*\"]\n", CFG_D_COMMA, 0, "...");
+    _co_silent("[shell]\ndeny = [\"*cat \"./x\" \"y\"*\", \"*b*\"]\n", "*cat \"./x\" \"y\"*|*b*", "one of them inside quotes, with no blank behind it");
+    _co_silent("[shell]\ndeny = [\"*echo \".\"*\", \"*b*\"]\n", "*echo \".\"*|*b*", "...and with a quote right there");
+    _co_silent("[shell]\ndeny = [\"*a*\"]\n", "*a*", "one item, no comma");
+    _co_silent("[shell]\ndeny = [\n  \"*a*\" , # x\n  \"*b*\"   # it's \"y\" ]\n  ,\n  '*c*',\n]\n", "*a*|*b*|*c*", "a comma behind blanks, behind a comment, on a line of its own, behind the last");
+    _co_silent("[shell]\ndeny = [\"*echo \"x\"*\", \"*b*\"]\n", "*echo \"x\"*|*b*", "quotes inside an item's own: not TOML, and read as they were meant");
+    _co_silent("[shell]\ndeny = [*a*, *b c*]\n", "*a*|*b c*", "items without quotes");
+    _co_silent("[shell]\ndeny = [\n  *a*\n]\n", "*a*", "...and one on its line");
+    _co_silent("[a]\nx = [{ p = [1,\n 2] }, [\"b\"], [ ]]\ny = [[1, 2], [\"]\" , '['],\n]\n", 0, "lists and tables in a list, with their commas");
+
+    _co_kind("[shell]\n@deny [\"*a*\"]\nenabled = true\n", CFG_D_EQ, "", "a setting with no `=` is not read at all");
+    _co_kind("[shell]\n@deny: [\"*a*\"]\n", CFG_D_EQ, "", "...with a colon for it");
+    _co_kind("[shell]\n  @\"deny\": [\"*a*\"],\n", CFG_D_EQ, "", "...as JSON has it");
+    _co_kind("[shell]\n@deny :[\"*a*\"]\n", CFG_D_EQ, "", "...or with a blank before that");
+    _co_kind("[shell]\n@enabled false\n", CFG_D_EQ, 0, "...an on/off one");
+    _co_kind("[budget]\n@max_tokens 1000\n", CFG_D_EQ, 0, "...a number");
+    _co_kind("[shell.deny]\n@curl '*curl*'\n", CFG_D_EQ, "", "...where the names are the user's own");
+    _co_kind("[pricing.m]\n@input 3\n", CFG_D_EQ, 0, "...a rate");
+    _co_said("[shell]\n@deny is a list of patterns\n", 1, 0, 0, "a sentence that begins like one is no setting");
+    _co_said("[shell]\n@model \"m\"\n", 1, 0, 0, "...nor is a name that this table does not have");
+
+    _co_kind("[hoosh]\nurl = \"x\"\n@shell]\ndeny = [\"*a*\"]\n", CFG_D_HEAD, "", "a table's name with no `[`: its settings go to the table above");
+    _co_kind("[hoosh]\n@pricing.\"claude-x\"]\ninput = 1\n", CFG_D_HEAD, 0, "...a price's");
+    _co_kind("[hoosh]\n @shell ]\n", CFG_D_HEAD, 0, "...with blanks around it");
+    _co_said("[hoosh]\n@nothing]\n", 1, 0, 0, "...one that thoth has no table for sets nothing");
+
+    _co_kind("[shell]\n@deny = \"*a*\", \"*b*\"]\n", CFG_D_LIST, "*a*", "a list with no `[`: only its first item is read");
+    _co_silent("[shell]\ndeny = \"*a*\"]\n", "*a*", "...which is all there is, when there is one");
+    _co_kind("[shell]\n@deny = \"*a*\" \"*b*\"]\n", CFG_D_LIST, 0, "...and no comma either");
+    _co_kind("[shell]\n@deny = (\"*a*\", \"*b*\")\n", CFG_D_LIST, 0, "...with round ones");
+    _co_kind("[shell]\n@deny = *a*, *b*]\n", CFG_D_LIST, "*a*", "...and no quotes");
+    return 0;
+}
+fn test_cfg_drop_rest() {
+    test_group("what stands behind a value, or on a line of its own (config.cyr, 0.63.2)");
+    _co_kind("[shell@] deny = [\"*a*\"]\n", CFG_D_TAIL, "", "a setting behind its table's name");
+    _co_kind("[shell]\ndeny = [\"*a*\"@], [\"*b*\"]\n", CFG_D_TAIL, "*a*", "a second list behind the first");
+    _co_kind("[shell]\ndeny = [\"*a*\"@], \"*b*\"]\n", CFG_D_TAIL, "*a*", "...an item behind it");
+    _co_kind("[shell]\ndeny = [\"*a*\"@]and[\"*b*\"]\n", CFG_D_TAIL, "*a*", "...right behind a word");
+    _co_kind("[shell]\nenabled = true@, deny = [\"*a*\"]\n", CFG_D_TAIL, "", "a setting behind a comma");
+    _co_kind("[hoosh]\nurl = \"http://x@\" model = \"m\"\n", CFG_D_TAIL, 0, "...behind a string");
+    _co_kind("[hoosh]\nurl = @\"\"\"http://x\"\"\" model = \"m\"\n", CFG_D_OPEN, 0, "...one of three quotes may have ended at a later one's: as before");
+    _co_kind("[verify]\ncommand = \"say @\"hi\" to\"\n", CFG_D_TAIL, 0, "a string that ends at the quote inside it");
+    _co_kind("[hoosh]\ntimeout_ms = 1000 @url = \"http://x\"\n", CFG_D_LINE, 0, "a setting in the bare value of the one before");
+    _co_kind("[shell]\nenabled = true;@deny = [\"*a*\"]\n", CFG_D_LINE, "", "...behind a `;`");
+    _co_kind("[shell @deny = [\"*a*\"]\nenabled = true\n", CFG_D_LINE, "", "...in a table's name that has no `]`");
+    _co_silent("[alias]\nx = run enabled = 1\n", 0, "...not where every word is a name");
+    _co_silent("[hoosh]\nmodel = m other = 1\n", 0, "...nor a word that is none");
+    _co_silent("[hoosh]\nmodel = m url here\n", 0, "...nor one with no `=`");
+    _co_said("[hoosh]\n@url = \"http://x\" and nothing else\n", 1, 1, 0, "words behind a value: nothing is lost");
+    _co_said("[hoosh]\n@url = \"http://x\" or \"http://y\" by hand\n", 1, 1, 0, "...with a quoted one among them");
+    _co_said("[hoosh]\n@url = \"http://x\"y\n", 1, 1, 0, "...right behind it");
+    _co_said("[hoosh]\n@url = \"http://x\"// or \"y\"\n", 1, 1, 0, "...a remark there");
+    _co_said("[hoosh]\n@url = \"http://x\" see [1]\n", 1, 1, 0, "...with a bracket at the end");
+    _co_said("[hoosh]\n@url = \"http://x\", and # [y]\n", 1, 1, 0, "...or in a comment");
+    _co_said("@[shell] is the table for commands\ndeny = [\"*a*\"]\n", 1, 2, "*a*", "words behind a table's name");
+    _co_said("@[shell] \"why\"\ndeny = [\"*a*\"]\n", 1, 2, "*a*", "...in quotes");
+    _co_said("@[shell } deny = 1\ndeny = [\"*a*\"]\n", 1, 2, "*a*", "...behind one that has no `]`");
+    _co_said("[shell]\n@deny = [\"*a*\"] // why\n", 1, 1, "*a*", "a remark as other languages have it");
+    _co_said("[shell]\n@deny = [\"*a*\"] ; why \"x\"\n", 1, 1, "*a*", "...and another");
+    _co_said("[hoosh]\n@url = \"http://x\"\"\"\n", 1, 1, 0, "quotes with nothing in them");
+    _co_silent("[shell]\ndeny = [\"*a*\"],\nallow = [\"*b*\"]];\n", "*a*", "a comma, a bracket, a `;` too many: nothing goes with them");
+    _co_silent("[hoosh]\nurl = \"http://x\")\n", 0, "...or a `)`");
+    _co_silent("[shell]\n,\n]\ndeny = [\"*a*\"]\n}\n", "*a*", "...on lines of their own");
+
+    _co_kind("[shell]\nallow = [\"b\"@]; deny = [\"*a*\"]\n", CFG_D_TAIL, "", "a setting behind a `;`");
+    _co_kind("[shell]\nallow = \"b@\" ;\"deny\"= [\"*a*\"]\n", CFG_D_TAIL, "", "...with blanks, and a quoted name");
+    _co_kind("[shell@]; deny = [\"*a*\"]\n", CFG_D_TAIL, "", "...behind the table's name");
+    _co_kind("[shell]\ndeny = [\"*a*\"]\n@]; allow = [\"b\"]\n", CFG_D_ITEM, "*a*", "...behind a `]` too many");
+    _co_said("[shell]\n@deny = [\"*a*\"] ; was deny = [\"b\"]\n", 1, 1, "*a*", "...but a remark that names one is a remark");
+    _co_said("[shell]\n@deny = [\"*a*\"] ; url = \"x\"\n", 1, 1, "*a*", "...and so is what this table does not have");
+    _co_said("[shell]\n@deny = [\"*a*\"] ; deny\n", 1, 1, "*a*", "...or a name with no `=`");
+    # where any word is a name, prose is not a setting
+    _co_said("[alias]\n@TODO: more of these\n", 1, 0, 0, "under [alias], a word with a colon");
+    _co_said("[alias]\n@the 3 macros below are mine\n", 1, 0, 0, "...or with a digit behind it");
+    _co_said("[alias]\n@see \"the docs\" for more\n", 1, 0, 0, "...or a quoted one, with more behind that");
+    _co_said("[shell.allow]\n@these: [git, cargo]\n", 1, 0, 0, "...or a bracket");
+    _co_kind("[alias]\n@r: \"/run make\"\n", CFG_D_EQ, 0, "...a name and a string are a macro");
+    _co_kind("[shell.deny]\n@curl : '*curl*', # x\n", CFG_D_EQ, "", "...or a pattern");
+
+    _co_kind("[shell]\ndeny =\n@\"*a*\",\n", CFG_D_ITEM, "", "items on the lines below the `=`: no list at all");
+    _co_kind("[shell]\n@'*a*'\n", CFG_D_ITEM, 0, "...one alone");
+    _co_kind("[shell]\ndeny =\n@'*a*' # x\n", CFG_D_ITEM, 0, "...with a comment behind it");
+    _co_kind("[shell]\ndeny =\n@\"*a*\" \"*b*\"\n", CFG_D_ITEM, 0, "...with another");
+    _co_kind("[shell]\ndeny = \"*a*\",\n@\"*b*\"]\n", CFG_D_ITEM, "*a*", "...or with the `]` of the list that was none");
+    _co_kind("[shell]\ndeny = [\"*a*\"]\n@], \"*b*\"]\n", CFG_D_ITEM, "*a*", "a list that was closed too soon");
+    _co_kind("[shell]\ndeny =\n@[\"*a*\", \"*b*\"]\n", CFG_D_ITEM, "", "a list on the line below looks like a table's name");
+    _co_kind("[shell]\ndeny =\n@[\"*a*\"]\n", CFG_D_ITEM, "", "...of one item too");
+    _co_kind("[shell]\r\ndeny =\r\n@['*a*']\r\n", CFG_D_ITEM, "", "...with CRLF");
+    _co_kind("[shell]\ndeny = # mine\n\n  @[\"*a*\"]\n", CFG_D_ITEM, "", "...behind a comment and an empty line");
+    _co_kind("[shell]\ndeny = [\"*a*\"]\n@[\"*b*\", \"*c*\"]\n", CFG_D_ITEM, "*a*", "a second list on a line of its own");
+    _co_silent("[shell]\ndeny = [\"*a*\"]\n[\"my table\"]\nk = 1\n", "*a*", "a quoted table's name is none");
+    _co_silent("[hoosh]\nmodel =\n[\"shell\"]\ndeny = [\"*a*\"]\n", "*a*", "...nor below a setting with no value, when it is one of thoth's");
+    _co_silent("[hoosh]\nmodel =\ntimeout_ms = 1\n[\"my table\"]\n", 0, "...or a setting stands between the two");
+    _co_silent("[shell]\ndeny =\n[hoosh]\nurl = \"x\"\n", 0, "a setting with no value, and the next table");
+
+    _co_kind("[hoosh]\nmodel = my \"m@\\\n[shell]\ndeny = [\"*a*\"]\n", CFG_D_SLASH, "", "a `\\` at the end of a bare value takes in the next line");
+    _co_silent("[hoosh]\nmodel = my \"m\\\n\n[shell]\ndeny = [\"*a*\"]\n", "*a*", "...which is nothing, when that one is empty");
+    _co_silent("[hoosh]\nmodel = my 'm\\\n[shell]\ndeny = [\"*a*\"]\n", "*a*", "...and in single quotes it is a byte like any other");
+    _co_silent("[hoosh]\nmodel = my \"m\" x\\\n[shell]\ndeny = [\"*a*\"]\n", "*a*", "...as behind quotes that are closed");
+    _co_kind("[shell]\ndeny =@= [\"*a*\"]\n", CFG_D_STRAY, 0, "`==`");
+    _co_kind("[shell]\ndeny =@> [\"*a*\"]\n", CFG_D_STRAY, 0, "`=>`");
+    _co_kind("[hoosh]\nurl = @“http://x”\n", CFG_D_CURLY, 0, "a typographic quote is part of the value");
+    _co_kind("[shell]\ndeny = [\"*a*\", @“*b*”]\n", CFG_D_CURLY, "*a*|“*b*”", "...and of an item");
+    # a space that looks like a blank and is text
+    _co_kind("[shell]\ndeny = @ [\"*a*\", \"*b*\"]\n", CFG_D_SPACE, 0, "a no-break space before a list");
+    _co_kind("[shell]\ndeny = @ \"*a*\"\n", CFG_D_SPACE, " \"*a*\"", "...before a string");
+    _co_kind("[shell]\ndeny = @  [\n  \"*a*\"\n]\n", CFG_D_SPACE, 0, "...with a blank behind it, and the list on the lines below");
+    _co_kind("[shell]\ndeny = [\"*a*\",@ \"*b*\"]\n", CFG_D_SPACE, "*a*| \"*b*\"", "...before an item");
+    _co_kind("[shell]\ndeny = [\n  \"*a*\",@ \n  \"*b*\"\n]\n", CFG_D_SPACE, 0, "...at the end of the line above it");
+    _co_kind("[shell]\ndeny = [\"*a*\"@ , \"*b*\"]\n", CFG_D_SPACE, "\"*a*\" |*b*", "...behind an item, which keeps its quotes");
+    _co_kind("[shell]\ndeny = [\"*a*\"@ ]\n", CFG_D_SPACE, "\"*a*\" ", "...the last one");
+    _co_kind("[shell]\ndeny = [\n  \"*a*\"@ \n]\n", CFG_D_SPACE, 0, "...on a line of its own");
+    _co_kind("[shell]\ndeny = [\"*a*\"@ \"*b*\"]\n", CFG_D_SPACE, 0, "...with no comma either");
+    _co_kind("[hoosh]\nurl = @ “http://x”\n", CFG_D_SPACE, 0, "...before a typographic quote");
+    _co_kind("[shell]\ndeny = [@​\"*a*\"]\n", CFG_D_SPACE, 0, "one that has no width");
+    _co_kind("[shell]\ndeny = [@ \"*a*\"]\n", CFG_D_SPACE, 0, "...a narrow one");
+    _co_kind("[shell]\ndeny = [@　 \"*a*\"]\n", CFG_D_SPACE, 0, "...the wide one");
+    _co_kind("[shell]\ndeny = [@﻿\"*a*\"]\n", CFG_D_SPACE, 0, "...and a byte order mark inside the file");
+    _co_silent("[shell]\ndeny = [\"* a*\", ' '] #  \"\n", "* a*| ", "inside quotes or in a comment it is what it is");
+    _co_silent("[shell]\ndeny = [\"*a*\", ]\n", "*a*| ", "...and behind the last item nothing goes with it");
+    _co_silent("[shell]\nenabled = true\nmodel = a \"b\"\n", 0, "...nor behind a value without quotes, which is told where it is read");
+    _co_silent("[shell]\ndeny = [\"*“b”*\", '’']\n", "*“b”*|’", "...inside a quoted one it was meant");
+    _co_silent("[shell]\ndeny = [—a—, …]\n", "—a—|…", "a dash and an ellipsis, which begin with the same bytes, are characters like any other");
+    _co_said("[hoosh]\nurl = \"x\"\n@remember to set the model\n// and this\nsome.words here\n", 3, 0, 0, "lines of prose: how many there are");
+    _co_said("[shell]\n@de ny = [\"*a*\"]\n", 1, 0, "", "a name of two words");
+    _co_said("[alias]\n@- \"x\"\n", 1, 0, 0, "a line of a list in prose");
+    _co_said("[shell]\n@--\n", 1, 0, 0, "two dashes");
+    _co_said("[shell]\n@-x-\n", 1, 0, 0, "...or three bytes with one");
+    _co_silent("---\n[shell]\ndeny = [\"*a*\"]\n", "*a*", "a `---` that cuts nothing off, behind a byte order mark");
+    _co_silent("[alias]\nx = (run) y\n", 0, "a value in round brackets, with no quotes");
+    _co_kind("[[shell]]\n@deny [\"*a*\"]\n", CFG_D_EQ, "", "a table's name in two brackets is the same table");
+    _co_said("[shell]\n@= 1\n", 1, 0, 0, "no name");
+    _co_silent("\n  # c\n[shell]\r\ndeny = [ ]\r\n[[a]]\n[ b . \"c d\" ]\n", "", "comments, CRLF, an empty list, a table's name in every form");
+    # the first fault in the file is the one that is told
+    _co_kind("[shell]\n@deny [\"*a*\"]\nallow = [\"b\" \"c\"]\nx = \"\n", CFG_D_EQ, 0, "three of them: the first is named");
+    _co_kind("[shell]\nallow = [\"b@\" \"c\"]\ndeny [\"*a*\"]\n", CFG_D_COMMA, 0, "...whichever it is");
+    # a NUL ends the text it stands in, wherever that is
+    var z = alloc(64);
+    var i = 0;
+    var named = 0;
+    while (i < 30) {
+        memcpy(z, "[shell]\ndeny = [\"*a*\"] # c\nx=1", 30);
+        store8(z + i, 0);
+        if ((_cfg_open_at(z, 30) == i) && (_cfg_open_kind == CFG_D_NUL)) { named = named + 1; }
+        i = i + 1;
+    }
+    assert_eq(named, 28, "a NUL byte is named wherever it stands, but where it takes the place of the `\"` or the `]` that closes something open before it");
+    memcpy(z, "[shell]\ndeny [\"*a*\"] # c\nx=11", 30);
+    store8(z + 29, 0);
+    assert((_cfg_open_at(z, 30) == 8) && (_cfg_open_kind == CFG_D_EQ), "...behind another fault, that one is");
+    return 0;
+}
+
+# _co_words: what is said of the damage in `s`.
+fn _co_words(s, words) {
+    var n = strlen(s);
+    var got = _cfg_open_words("/none", s, n, _cfg_open_at(s, n), 0);
+    if (streq(got, words) == 0) { println(got); }
+    assert(streq(got, words) == 1, words);
+    return 0;
+}
+fn test_cfg_drop_words() {
+    test_group("the words for it (config.cyr, 0.63.2)");
+    _co_words("[a]\nx = [\"b\" \"c\"]\n", ", line 2: a comma is missing in the list");
+    _co_words("[a]\nx = [\n  \"b\"\n\n  \"c\"\n]\n", ", line 3: a comma is missing in the list");
+    _co_words("[shell]\ndeny [\"b\"]\n", ", line 2: there is no = after deny");
+    _co_words("[shell]\n\"deny\": [\"b\"]\n", ", line 2: there is no = after deny");
+    _co_words("[hoosh]\n\nshell]\n", ", line 3: there is no [ before shell");
+    _co_words("[hoosh]\npricing.\"claude-x\" ]\n", ", line 2: there is no [ before pricing.claude-x");
+    _co_words("[shell]\ndeny = \"b\", \"c\"]\n", ", line 2: the list has no opening [");
+    _co_words("[shell]\ndeny = {\"b\", \"c\"}\n", ", line 2: the list has no opening [");
+    _co_words("[shell]\ndeny = { 'b' }  # one\n", ", line 2: the list has no opening [");
+    _co_words("[shell]\ndeny = {\"b\", \"c\"]\n", ", line 2: the list has no opening [");
+    _co_words("[shell.deny]\nx = {\"b\"}\n", ", line 2: the list has no opening [");
+    _co_words("[shell] deny = [\"b\"]\n", ", line 1: the text after the ] is lost");
+    _co_words("[shell]\nenabled = true, deny = [\"b\"]\n", ", line 2: the text after the , is lost");
+    _co_words("[hoosh]\nurl = \"x\" model = \"m\"\n", ", line 2: the text after the \" is lost");
+    _co_words("[hoosh]\ntimeout_ms = 1 url = \"x\"\n", ", line 2: there is no line break before url");
+    _co_words("[hoosh url = \"x\"\n", ", line 1: there is no line break before url");
+    _co_words("[shell]\ndeny =\n  \"b\",\n", ", line 3: a list item outside a list");
+    _co_words("[hoosh]\nmodel = my \"m\\\n[shell]\n", ", line 2: the \\ at its end takes in the next line");
+    _co_words("[shell]\ndeny == [\"b\"]\n", ", line 2: a stray = before the value");
+    _co_words("[shell]\ndeny => [\"b\"]\n", ", line 2: a stray > before the value");
+    _co_words("[hoosh]\nurl = “x”\n", ", line 2: a “ where a \" belongs");
+    _co_words("[shell]\ndeny = [‘b’]\n", ", line 2: a ‘ where a \" belongs");
+    _co_words("[shell]\ndeny = [\"b\", \"c\"]\n", ", line 2: a space beside a quote or a bracket is not a plain one");
+    _co_words("[shell]\nallow = [\"b\"]; deny = [\"c\"]\n", ", line 2: the text after the ] is lost");
+    _co_words("[shell]\ndeny = [\"b\"\n", ", line 2: the [ is never closed");
+    _co_words("[shell.deny]\naaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffgggggggggg \"b\"\n", ", line 2: there is no = after aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffggg");
+    _co_words("[alias]\n\"éééééééééééééééééééééééééééééééééééééééé\": \"x\"\n", ", line 2: there is no = after ééééééééééééééééééééééééééééééé");
+    # behind a value, quotes that never close: each was looked for to the end of the line, 14 s for this one
+    var big = alloc(200032);
+    memcpy(big, "[shell]\nx = \"a\" y", 17);
+    var i = 0;
+    while (i < 100000) { store8(big + 17 + i * 2, 34); store8(big + 18 + i * 2, 92); i = i + 1; }
+    store8(big + 200017, 10);
+    var t0 = clock_now_ms();
+    assert_eq(_cfg_open_at(big, 200018), 0 - 1, "a line of 200 KB behind a value");
+    assert((_cfg_odd_n == 1) && (clock_now_ms() - t0 < 5000), "...is told, and does not hold thoth up");
     return 0;
 }
 
@@ -92,6 +363,7 @@ fn _co_file(path, what) {
     var n = file_read_all(path, b, cap);
     assert((n > 0) && (n < cap), "premise: the file is read whole");
     assert_eq(_cfg_open_at(b, n), 0 - 1, what);
+    assert_eq(_cfg_odd_n, 0, "...nor is there a line in it to say something of (0.63.2)");
     return b;
 }
 fn test_cfg_open_files() {
@@ -106,8 +378,10 @@ fn test_cfg_open_files() {
     while (load8(b + at) != 0) {
         var e = _cfg_eol(b, at, strlen(b));
         if ((load8(b + at) == 35) && (load8(b + at + 1) == 32) && ((load8(b + at + 2) == 91) || (_cfg_key_line(b, at + 2, e) == 1))) {
-            tried = tried + 1;
-            if (_cfg_open_at(b + at + 2, e - at - 2) >= 0) { wrong = wrong + 1; }
+            if (bayan_toml_v_parse_buf(b + at + 2, e - at - 2) != 0) {        # 0.63.2: prose may begin like a setting too
+                tried = tried + 1;
+                if ((_cfg_open_at(b + at + 2, e - at - 2) >= 0) || (_cfg_odd_n > 0)) { wrong = wrong + 1; }
+            }
         }
         at = e;
         if (load8(b + at) == 10) { at = at + 1; }
@@ -209,6 +483,131 @@ fn test_cfg_open_generated() {
     return 0;
 }
 
+# test_cfg_drop_generated (0.63.2): configs of tables, settings and lists of thoth's own. Whole: nothing is named, nothing counted. With one
+# mark taken out: named, at its place, as what it is. With any one byte changed: what bayan's strict parser still takes is neither.
+var _co_name = 0;                     # of the list written last: its table's `[`, its key, its `=`, its `[`, and an item no comma is to follow
+var _co_key = 0;
+var _co_eq = 0;
+var _co_br = 0;
+var _co_item = 0;
+var _co_comma = 0;
+var _co_over = 0;                     # 1 when it goes over lines
+var _co_text = 0;                     # 1 when its table is [alias], whose values are text: a list there is no macro
+fn _co_glob() {
+    var k = _co_rnd(7);
+    if (k == 0) { return _co_put("\"*it's*\""); }
+    if (k == 1) { return _co_put("'*say \"x\"*'"); }
+    if (k == 2) { return _co_put("\"*[ab], *\""); }
+    if (k == 3) { return _co_put("'*]*'"); }
+    if (k == 4) { return _co_put("\"*# no*\""); }
+    if (k == 5) { return _co_put("\"*\\\\\\\"*\""); }
+    return _co_put("\"*curl*\"");
+}
+fn _co_gap() {
+    if (_co_over == 0) { if (_co_rnd(3) > 0) { _co_put(" "); } return 0; }
+    if (_co_rnd(4) == 0) { _co_put("   # it's [ \", x"); }
+    _co_put("\n");
+    if (_co_rnd(5) == 0) { _co_put("\n"); }
+    if (_co_rnd(3) > 0) { _co_put("  "); }
+    return 0;
+}
+fn _co_end() { if (_co_rnd(4) == 0) { _co_put("  # c, \"x\"]"); } return _co_put("\n"); }
+fn _co_table() {
+    var k = _co_rnd(4);
+    _co_name = _co_n;
+    _co_text = k == 3;
+    if (k == 0) { _co_put("[shell]"); _co_end(); if (_co_rnd(2) == 0) { _co_put("enabled = true"); _co_end(); } _co_key = _co_n; _co_put("deny"); }
+    elif (k == 1) { _co_put("[ shell ]"); _co_end(); _co_put("env=\"\""); _co_end(); _co_key = _co_n; _co_put("allow"); }
+    elif (k == 2) { _co_put("[project]"); _co_end(); _co_key = _co_n; _co_put("read_roots"); }
+    else { _co_put("[alias]"); _co_end(); _co_put("t = '/run make'"); _co_end(); _co_key = _co_n; _co_put("w"); }
+    if (_co_rnd(2) == 0) { _co_put(" "); }
+    _co_eq = _co_n;
+    _co_put("=");
+    if (_co_rnd(2) == 0) { _co_put(" "); }
+    _co_br = _co_n;
+    _co_put("[");
+    _co_over = _co_rnd(2);
+    var n = 2 + _co_rnd(4);
+    var lack = _co_rnd(n - 1);
+    var i = 0;
+    while (i < n) {
+        _co_gap();
+        _co_glob();
+        if (i == lack) { _co_item = _co_n - 1; }
+        if (_co_rnd(4) == 0) { _co_gap(); }
+        if (i == lack) { _co_comma = _co_n; }
+        if ((i + 1 < n) || (_co_rnd(3) == 0)) { _co_put(","); }
+        i = i + 1;
+    }
+    _co_gap();
+    _co_put("]");
+    return _co_end();
+}
+# _co_out: the bytes made, with `n` of them at `at` taken out and `with` put there. _cfg_open_at's answer.
+fn _co_out(d, at, n, with) {
+    memcpy(d, _co_b, at);
+    var w = strlen(with);
+    memcpy(d + at, with, w);
+    memcpy(d + at + w, _co_b + at + n, _co_n - at - n);
+    return _cfg_open_at(d, _co_n - n + w);
+}
+fn test_cfg_drop_generated() {
+    test_group("three thousand made configs, whole and with one mark missing (config.cyr, 0.63.2)");
+    var d = alloc(8192);
+    var alarms = 0;
+    var strict = 0;
+    var taken = 0;
+    var wrong = 0;
+    var i = 0;
+    while (i < 3000) {
+        _co_n = 0;
+        var k = _co_rnd(3);
+        if (_co_rnd(2) == 0) { _co_put("[hoosh]\nurl = \"http://127.0.0.1:9\"\ntimeout_ms = 1000\n"); }
+        while (k >= 0) { _co_table(); k = k - 1; }
+        if ((_cfg_open_at(_co_b, _co_n) >= 0) || (_cfg_odd_n > 0)) { alarms = alarms + 1; }
+        var at = 0;
+        var is = 0;
+        var kind = i % 6;
+        if (kind == 0) { at = _co_out(d, _co_comma, 1, ""); is = (at == _co_item) && (_cfg_open_kind == CFG_D_COMMA); }
+        elif (kind == 1) {
+            at = _co_out(d, _co_eq, 1, "");
+            if (_co_text == 0) { is = (at == _co_key) && (_cfg_open_kind == CFG_D_EQ); }
+            elif (_co_over == 0) { is = (at < 0) && (_cfg_odd_n == 1) && (_cfg_odd_at == _co_key); }
+            else { is = (at > _co_eq) && (_cfg_open_kind == CFG_D_ITEM); }
+        }
+        elif (kind == 2) { at = _co_out(d, _co_name, 1, ""); is = _cfg_open_kind == CFG_D_HEAD; }
+        elif (kind == 3) {
+            at = _co_out(d, _co_br, 1, "");
+            if (_co_over == 0) { is = (at == _co_key) && (_cfg_open_kind == CFG_D_LIST); } else { is = (at > _co_eq) && (_cfg_open_kind == CFG_D_ITEM); }
+        }
+        elif (kind == 4) { at = _co_out(d, _co_eq, 1, "=="); is = (at == _co_eq + 1) && (_cfg_open_kind == CFG_D_STRAY); }
+        else { at = _co_out(d, _co_item + 1, 0, "x"); is = (at == _co_item + 1) && (_cfg_open_kind == CFG_D_COMMA); }
+        if (is == 0) {
+            wrong = wrong + 1;
+            if (wrong < 4) { store8(d + _co_n + 1, 0); println(d); }
+        }
+        # one byte out, or one of the marks put in
+        var p = _co_rnd(_co_n);
+        var m = _co_rnd(12);
+        var one[16];
+        store8(&one, load8("'\"[],=#\\\n x;" + m));
+        store8(&one + 1, 0);
+        var n = _co_n;
+        if (_co_rnd(3) == 0) { at = _co_out(d, p, 1, ""); n = n - 1; } else { at = _co_out(d, p, 0, &one); n = n + 1; }
+        var odd = _cfg_odd_n;
+        if (bayan_toml_v_parse_buf(d, n) != 0) {
+            taken = taken + 1;
+            if ((at >= 0) || (odd > 0)) { strict = strict + 1; }
+        }
+        i = i + 1;
+    }
+    assert_eq(alarms, 0, "nothing is wrong with a whole one");
+    assert_eq(wrong, 0, "each with a mark missing is named, for that and at its place");
+    assert(taken > 600, "premise: many with a byte changed are still TOML");
+    assert_eq(strict, 0, "...and none of those is named");
+    return 0;
+}
+
 # --- the two layers -------------------------------------------------------------------------------------------------------------
 
 var _co_g = "/tmp/thoth_t_cfgopen_g.cyml";
@@ -227,6 +626,370 @@ fn _co_greet(needle) {
         while (s < greet_row_spans(r)) { if (_ui_contains(greet_span_text(r, s), needle) == 1) { return 1; } s = s + 1; }
         r = r + 1;
     }
+    return 0;
+}
+# _co_load: the two layers as given (0: that file is not there), loaded as at a start. config_load's answer.
+fn _co_load(g, l) {
+    if (g != 0) { _co_write(_co_g, g); } else { xunlink(_co_g); }
+    _cfg_lpath_c = 0; _cfg_lsource = 0;
+    if (l != 0) { _co_write(_co_l, l); _cfg_lpath_c = _co_l; _cfg_lsource = 1; }
+    _cfg_in_use = 0; _cfg_local_on = 0; _cfg_unbound = 0;
+    _cfg_hoosh_url = 0; _cfg_shell_enabled = 0; _cfg_budget_tokens = 0; _shell_deny_n = 0; _cfg_unknown_n = 0;
+    return config_load();
+}
+# _co_note: 1 when `text` is told once among the settings that are not read.
+fn _co_note(text) {
+    var i = 0;
+    var c = 0;
+    while (i < config_unknown_count()) { if (streq(config_unknown_at(i), text) == 1) { c = c + 1; } i = i + 1; }
+    return c;
+}
+var _co_url = "[hoosh]\nurl = \"http://127.0.0.1:9\"\n";
+fn _co_some(s) { if (s == 0) { return "(none)"; } return s; }
+# _co_layers (0.63.2): what a missing mark means to a user's own file, to a project's, and to thoth's state. Called by test_config_damaged,
+# which puts everything back.
+fn _co_layers() {
+    test_group("a lost comma, `=` or bracket is damage in either file (config.cyr, 0.63.2)");
+    var own = "[hoosh]\nurl = \"http://127.0.0.1:9\"\n[shell]\nenabled = true\ndeny = [\n  \"*rm*\"\n  \"*curl*\"\n]\n";
+    assert_eq(_co_load(own, 0), 0, "a comma missing in the user's own deny list: not configured");
+    assert((config_shell_enabled() == 0) && (config_hoosh_configured() == 0), "...no shell without its deny list, and no turn");
+    assert_streq(_co_some(config_bad_at(0)), "/tmp/thoth_t_cfgopen_g.cyml, line 6: a comma is missing in the list", "...and the line that lacks it is named");
+    assert_streq(_co_some(config_bad_so(0)), "thoth is unconfigured until it is repaired and thoth is started again", "...with what follows from it");
+    assert_eq(_co_greet("line 6: a comma is missing in the list"), 1, "...in the greeting too");
+    assert_eq(_co_load(_co_ok_g, 0), 1, "premise: a whole one is read");
+    _co_write(_co_g, own);
+    config_load();
+    assert((_lay_deny_has("*rm*") == 1) && (config_shell_enabled() == 1), "the comma lost while thoth runs: what was loaded stays");
+    assert_streq(_co_some(config_bad_so(0)), "the config loaded before stays in use", "...and that is said");
+    _co_load(_co_ok_g, "[shell]\nenabled = false\ndeny = [\"*curl*\", \"*wget*\" \"*nc*\"]\n");
+    assert((_lay_deny_has("*rm*") == 1) && (_lay_deny_has("*curl*") == 1) && (config_shell_enabled() == 0), "in a project's file: the user's config is read, and what can be read of the project's holds");
+    assert_streq(_co_some(config_bad_at(1)), "/tmp/thoth_t_cfgopen_l.cyml, line 3: a comma is missing in the list", "...and it is named");
+    assert_streq(_co_some(config_bad_so(1)), "only what can be read of it is in use", "...as before");
+    # `---` above the settings
+    assert_eq(_co_load("\n\n# mine\n---\n[hoosh]\nurl = \"http://127.0.0.1:9\"\n", 0), 0, "a `---` above every setting: the file holds none, and is damaged");
+    assert_streq(_co_some(config_bad_at(0)), "/tmp/thoth_t_cfgopen_g.cyml, line 4: the --- hides every setting below it", "...and the line is named");
+    assert_eq(_co_load("---\n[hoosh]\nurl = \"http://127.0.0.1:9\"\n---\nnotes\n", 0), 0, "...on the first line, with another below");
+    assert_streq(_co_some(config_bad_at(0)), "/tmp/thoth_t_cfgopen_g.cyml, line 1: the --- hides every setting below it", "...that line is named");
+    _co_load(_co_ok_g, "---\n[shell]\nenabled = false\ndeny = [\"*curl*\"]\n---\n");
+    assert((_lay_deny_has("*curl*") == 1) && (_lay_deny_has("*rm*") == 1) && (config_shell_enabled() == 0), "...in a project's: its denies hold all the same");
+    assert_eq(_ui_contains(_co_some(config_bad_at(1)), "line 1: the --- hides every setting below it"), 1, "...and it is named");
+    # ...between them: what is above it applies
+    var below = " (below a `---` or an `[[entries]]`, where nothing is read)";
+    var own_4 = _co_join("/tmp/thoth_t_cfgopen_g.cyml, line 4", below);
+    assert_eq(_co_load("[hoosh]\nurl = \"http://127.0.0.1:9\"\n---\n[shell]\ndeny = [\"*a*\"]\n", 0), 1, "a `---` between two tables: what is above it is read");
+    assert((config_bad_any() == 0) && (config_unknown_count() == 1) && (_co_note(_co_join("/tmp/thoth_t_cfgopen_g.cyml, line 5", below)) == 1), "...and the first setting below it is told, with its line");
+    _co_load("[shell]\nenabled = true\n---\ndeny = [\"*a*\"]\n", 0);
+    assert_eq(_co_note(own_4), 1, "...also in the middle of a table");
+    _co_load(_co_ok_g, "\n\n[shell]\nenabled = false\n\n---\nx\n---\r\n[shell]\r\ndeny = [\"*a*\"]\r\n");
+    assert_eq(_co_note(_co_join("/tmp/thoth_t_cfgopen_l.cyml, line 10", below)), 1, "...in a project's file, below a second one");
+    _co_load(_co_ok_g, "[[entries]]\nid = 1\n[[entries]]\n[shell]\ndeny = [\"*a*\"]\n");
+    assert_eq(_co_note(_co_join("/tmp/thoth_t_cfgopen_l.cyml, line 5", below)), 1, "...and in a second entry of one with no header");
+    _co_load(_co_ok_g, "\n[[entries]]\n---\n[[entries]]\n---\n[shell]\ndeny = [\"*a*\"]");
+    assert_eq(_co_note(_co_join("/tmp/thoth_t_cfgopen_l.cyml, line 7", below)), 1, "...or below its dashes, at the end of the file");
+    _co_load("[hoosh]\nurl = \"http://127.0.0.1:9\"\n---\nmodel is mine\n```\n[shell]\nenabled = true\n```\n[x]\ny = 1\n", 0);
+    assert((config_bad_any() == 0) && (config_unknown_count() == 0), "notes there, a sample in a fence and other people's keys are not");
+    _co_load("[hoosh]\nurl = \"http://127.0.0.1:9\"\n[[entries]]\nurl = \"u\"\n", 0);
+    assert((config_bad_any() == 0) && (config_unknown_count() == 0), "...nor is an entry's own key that is called as one of thoth's");
+    _co_load(_co_ok_g, "---\n[[entries]]");
+    assert((config_bad_any() == 0) && (config_unknown_count() == 0), "...nor is there anything to say of marks with nothing below them");
+    _co_load(_co_ok_g, "[[entries]]\n[[entries]]\n");
+    assert((config_bad_any() == 0) && (config_unknown_count() == 0), "...of any kind");
+    _co_load(_co_ok_g, "# nothing here\n---\nurl = \"x\"\nsome [notes]\n");
+    assert((config_bad_any() == 0) && (config_unknown_count() == 0), "...nor of notes under an empty one that hold no setting of thoth's");
+    # `[[entries]]`, where CYML splits a file as well
+    var many = "[[entries]]\nid = 1\n---\n[shell]\nenabled = false\ndeny = [\"*curl*\"]\n";
+    _co_load(_co_ok_g, many);
+    assert((_lay_deny_has("*curl*") == 1) && (_lay_deny_has("*rm*") == 1) && (config_shell_enabled() == 0), "a project's file that begins with [[entries]], so that it has no header at all: its denies hold");
+    assert_streq(_co_some(config_bad_at(1)), "/tmp/thoth_t_cfgopen_l.cyml, line 1: the [[entries]] hides every setting below it", "...and it is named");
+    _co_load(_co_ok_g, _co_join("\n", many));
+    assert_eq(_ui_contains(_co_some(config_bad_at(1)), "line 2: the [[entries]] hides"), 1, "...with its line");
+    _co_load(_co_ok_g, _co_join("# x\n\n", many));
+    assert_eq(_ui_contains(_co_some(config_bad_at(1)), "line 3: the [[entries]] hides"), 1, "...also below a comment");
+    assert_eq(_co_load(many, 0), 0, "...the user's own is damaged, as with a `---`");
+    many = "[[entries]]\nid = 1\n\n[shell]\nenabled = false\ndeny = [\"*curl*\"]\n";
+    _co_load(_co_ok_g, many);
+    assert((_lay_deny_has("*curl*") == 1) && (_lay_deny_has("*rm*") == 1) && (config_shell_enabled() == 0), "...with no `---` below it, the settings are the entry's own: they hold as well");
+    assert_eq(_ui_contains(_co_some(config_bad_at(1)), "line 1: the [[entries]] hides every setting below it"), 1, "...and it is named");
+    assert_eq(_co_load(many, 0), 0, "...the user's own is damaged");
+    assert_eq(_co_load(_co_ok_g, "[[entries]]\nid = 1\n---\nnotes\n"), 1, "...one that sets nothing is notes");
+    assert_eq(config_bad_any(), 0, "...of which nothing is said");
+    # a byte order mark, a NUL
+    assert_eq(_co_load("\xEF\xBB\xBF[hoosh]\nurl = \"http://127.0.0.1:9\"\n", 0), 1, "a byte order mark: the first table is read");
+    assert((config_hoosh_configured() == 1) && (config_unknown_count() == 0), "...as what it is");
+    _co_load("\xEF\xBB\xBF\n[hoosh]\nurl \"http://127.0.0.1:9\"\n---\nx\n", 0);
+    assert_streq(_co_some(config_bad_at(0)), "/tmp/thoth_t_cfgopen_g.cyml, line 3: there is no = after url", "...and lines count as an editor has them");
+    assert_eq(_co_load("\xEF\xBB\xBF---\n[hoosh]\nurl = \"http://127.0.0.1:9\"\n", 0), 1, "...a `---` right behind it cuts nothing off");
+    var z = alloc(128);
+    memcpy(z, "[hoosh]\nurl = \"http://127.0.0.1:9\"\nmodel = \"m_\"\n", 49);
+    store8(z + 45, 0);
+    _co_load(_co_url, 0);
+    file_write_all(_co_g, z, 49);
+    config_load();
+    assert_streq(_co_some(config_bad_at(0)), "/tmp/thoth_t_cfgopen_g.cyml, line 3: a NUL byte in it", "a NUL byte is damage: the text ends there");
+
+    memcpy(z, "\n\n_\n---\n", 8);
+    store8(z + 2, 0);
+    file_write_all(_co_g, z, 8);
+    config_load();
+    assert_streq(_co_some(config_bad_at(0)), "/tmp/thoth_t_cfgopen_g.cyml, line 3: a NUL byte in it", "...the first byte there is, below empty lines");
+
+    test_group("what sets nothing is told, and thoth goes on (config.cyr, 0.63.2)");
+    assert_eq(_co_load("[hoosh]\nurl = \"http://127.0.0.1:9\"\nremember the model\n", 0), 1, "a line of prose does not keep a config from being read");
+    assert_eq(config_bad_any(), 0, "...nor is it damage");
+    assert_eq(_co_note("/tmp/thoth_t_cfgopen_g.cyml, line 3 (not a setting)"), 1, "...it is told with its line");
+    _co_load("[hoosh] # x\nurl = \"http://127.0.0.1:9\" // mine\n", "[shell] of the project\ndeny = [\"*a*\"]\n");
+    assert_eq(_co_note("/tmp/thoth_t_cfgopen_g.cyml, line 2 (the text after its value)"), 1, "...as is what stands behind a value");
+    assert_eq(_co_note("/tmp/thoth_t_cfgopen_l.cyml, line 1 (the text after the table's name)"), 1, "...or a table's name, in the project's file");
+    assert_eq(_lay_deny_has("*a*"), 1, "...which applies");
+    _co_load("\n\nmy config\n[hoosh]\nurl = \"http://127.0.0.1:9\"\none\ntwo\n---\nx\n", 0);
+    assert((_co_note("/tmp/thoth_t_cfgopen_g.cyml, line 3 and 2 more (text that sets nothing)") == 1) && (config_unknown_count() == 1), "three lines are one thing to say");
+    config_load();
+    assert_eq(config_unknown_count(), 1, "...also when it is read again");
+    out_mode_set(OUT_RING); feed_init(); cmd_state(); feed_flush_pending();
+    assert_eq(_mid_feed_plain_count("line 3 and 2 more (text that sets nothing)"), 1, "...in /state");
+    _co_load("[hoosh]\nurl = \"http://127.0.0.1:9\"\none\ntwo\n", 0);
+    assert_eq(_co_note("/tmp/thoth_t_cfgopen_g.cyml, line 3 and 1 more (text that sets nothing)"), 1, "...as are two");
+    _co_load(_co_url, "[shell]\ndeny = [\"*a*\"]\nwords\n");
+    _co_write(_co_l, "[shell]\ndeny = [\"*a*\" \"*b*\"]\n");
+    config_load();
+    assert((_lay_deny_has("*a*") == 1) && (config_unknown_count() == 0), "a project's file damaged meanwhile: its layer stays, and nothing is said of words it has no more");
+    _co_load("[hoosh]\nurl = \"http://127.0.0.1:9\"\n[shell]\ndeny = [\"*a*\"]\nenabled = true\ndeny = [\"*b*\"]\ntimeout = 1\ntimeout = 2\n[alias]\nx = \"1\"\nx = \"2\"\n[shell.allow]\ng = \"*c*\"\ng = \"*d*\"\n[shell]\nenabled = true\nenabled = true\n", 0);
+    assert_eq(_co_note("shell.deny (set twice; only the last is read)"), 1, "a deny list set twice: the first one is lost, and that is told");
+    assert((_lay_deny_has("*b*") == 1) && (_lay_deny_has("*a*") == 0), "...as it is");
+    assert_eq(_co_note("alias.x (set twice; only the first is read)"), 1, "of a macro it is the second");
+    assert_streq(_co_some(config_alias_lookup("x")), "1", "...as it is");
+    assert_eq(config_shell_allow_count(), 2, "in a table of patterns the names are only labels: both are read");
+    assert_eq(config_unknown_count(), 4, "...and nothing is said of them; a name thoth does not know is told once, and so is a table that is there twice");
+
+    # what is said of the user's own is not crowded out by a project's names
+    var crowd = alloc(1024);
+    var o = _append_cstr_cap(crowd, 0, 1024, "[ui]\n");
+    var i = 0;
+    while (i < 60) { o = _append_cstr_cap(crowd, _append_int_cap(crowd, _append_cstr_cap(crowd, o, 1024, "k"), 1024, i), 1024, " = 1\n"); i = i + 1; }
+    store8(crowd + o, 0);
+    _co_load("[hoosh]\nurl = \"http://127.0.0.1:9\"\n[shell]\nde ny = [\"*a*\"]\n[guard]\nenabled = no\n[tron]\npolcy = \"x\"\n", crowd);
+    assert_eq(_co_note("/tmp/thoth_t_cfgopen_g.cyml, line 4 (not a setting)"), 1, "a project's file with sixty names that thoth does not know: the line of the user's own that sets nothing is told");
+    assert((_co_note("guard.enabled (neither true nor false; taken as true)") == 1) && (_co_note("tron.polcy") == 1), "...and what else is wrong there");
+    assert((_co_note("ui.k0") == 1) && (config_unknown_count() == CFG_UNKNOWN_MAX), "...and as many of the project's as there is room for");
+    # more patterns than thoth takes
+    _co_load(_co_deny_n("deny", 64), 0);
+    assert((config_shell_deny_count() == 64) && (config_unknown_count() == 0), "sixty-four patterns are read, and nothing is said");
+    _co_load(_co_deny_n("deny", 65), 0);
+    assert((config_shell_deny_count() == 64) && (_co_note("shell.deny (more than 64 patterns; the rest ignored)") == 1), "...the sixty-fifth is not, and that is told");
+    assert_eq(config_suppressed_count(), 0, "...as the user's own");
+    _co_load(_co_deny_n("allow", 65), 0);
+    assert_eq(_co_note("shell.allow (more than 64 patterns; the rest ignored)"), 1, "...of an allow list too");
+    var rows = alloc(1400);
+    o = _append_cstr_cap(rows, 0, 1400, "[shell.deny]\n");
+    i = 0;
+    while (i < 65) { o = _append_cstr_cap(rows, _append_int_cap(rows, _append_cstr_cap(rows, o, 1400, "d = \"*p"), 1400, i), 1400, "*\"\n"); i = i + 1; }
+    store8(rows + o, 0);
+    _co_load(_co_join(_co_url, rows), 0);
+    assert((config_shell_deny_count() == 64) && (_co_note("shell.deny (more than 64 patterns; the rest ignored)") == 1), "...and of a [shell.deny] table");
+    _co_load(_co_url, _co_deny_n("deny", 65));
+    assert((config_unknown_count() == 0) && (config_suppressed_count() == 1), "...a project's is told of as one that did not fit");
+
+    test_group("an on/off setting that says neither (config.cyr, 0.63.2)");
+    var names = alloc(18 * 8);
+    store64(names, "hoosh.stream"); store64(names + 8, "hoosh.history"); store64(names + 16, "hoosh.tools"); store64(names + 24, "hoosh.parallel");
+    store64(names + 32, "hoosh.summarize"); store64(names + 40, "ui.bell"); store64(names + 48, "ui.elapsed"); store64(names + 56, "memory.enabled");
+    store64(names + 64, "project.map"); store64(names + 72, "toolpin.enabled"); store64(names + 80, "toolpin.durable"); store64(names + 88, "subagent.enabled");
+    store64(names + 96, "guard.enabled"); store64(names + 104, "redact.enabled"); store64(names + 112, "shell.enabled"); store64(names + 120, "ask.enabled");
+    store64(names + 128, "edit.enabled");
+    _co_load(_co_url, 0);
+    var unset = _co_switches();
+    var wrong = 0;
+    i = 0;
+    while (i < 17) {
+        var nm = load64(names + i * 8);
+        var is = (unset >> i) & 1;
+        var want = " (neither true nor false; taken as false)";
+        if (is == 1) { want = " (neither true nor false; taken as true)"; }
+        _co_switch_doc(nm, "yes");
+        if ((_co_switches() != unset) || (config_unknown_count() != 1) || (_co_note(_co_join(nm, want)) != 1)) { wrong = wrong + 1; println(nm); }
+        _co_switch_doc(nm, "true");
+        if ((config_unknown_count() != 0) || (((_co_switches() >> i) & 1) != 1)) { wrong = wrong + 1; println(nm); }
+        _co_switch_doc(nm, "false");
+        if ((config_unknown_count() != 0) || (((_co_switches() >> i) & 1) != 0)) { wrong = wrong + 1; println(nm); }
+        i = i + 1;
+    }
+    assert_eq(wrong, 0, "each of the seventeen: the value it has always had, and that is told; true and false are read, and nothing is said");
+    _co_load("[hoosh]\nurl = \"http://127.0.0.1:9\"\n[shell]\nenabled = true\n", "[shell]\nenabled = on\n[toolpin]\nenabled = \"no\"\n");
+    assert((config_shell_enabled() == 0) && (_co_note("shell.enabled (neither true nor false; taken as false)") == 1), "in a project's file it stands over the user's, as false");
+    assert((_co_note("toolpin.enabled (neither true nor false; taken as true)") == 0) && (config_suppressed_count() == 1), "...and one that only the user may set is not taken at all: that is told instead");
+    _co_load("[hoosh]\nurl = \"http://127.0.0.1:9\"\n[toolpin]\nenabled = true\n", "[toolpin]\nenabled = on\n");
+    assert_eq(_co_note("toolpin.enabled (neither true nor false; taken as true)"), 1, "...or, when it comes to the same, that it says neither");
+    _co_load(_co_url, 0);
+    _co_write(_co_g, _co_ok_g);
+    return 0;
+}
+# _co_deny_n: a config whose `key` has `n` patterns.
+fn _co_deny_n(key, n) {
+    var d = alloc(2048);
+    var o = _append_cstr_cap(d, 0, 2048, _co_url);
+    o = _append_cstr_cap(d, _append_cstr_cap(d, _append_cstr_cap(d, o, 2048, "[shell]\n"), 2048, key), 2048, " = [");
+    var i = 0;
+    while (i < n) { o = _append_cstr_cap(d, _append_int_cap(d, _append_cstr_cap(d, o, 2048, "\"*p"), 2048, i), 2048, "*\", "); i = i + 1; }
+    store8(d + _append_cstr_cap(d, o, 2048, "]\n"), 0);
+    return d;
+}
+fn _co_join(a, b) {
+    var cap = strlen(a) + strlen(b) + 1;
+    var out = alloc(cap);
+    store8(out + _append_cstr_cap(out, _append_cstr_cap(out, 0, cap, a), cap, b), 0);
+    return out;
+}
+# _co_switches: every on/off setting as thoth has it, a bit each.
+fn _co_switches() {
+    var v = config_hoosh_stream() + config_hoosh_history() * 2 + config_hoosh_tools() * 4 + config_hoosh_parallel() * 8;
+    v = v + config_hoosh_summarize() * 16 + config_ui_bell() * 32 + config_ui_elapsed() * 64 + config_memory_enabled() * 128;
+    v = v + config_project_map() * 256 + config_toolpin_enabled() * 512 + config_toolpin_durable() * 1024 + config_subagent_enabled() * 2048;
+    v = v + config_guard_enabled() * 4096 + config_redact_enabled() * 8192 + config_shell_enabled() * 16384 + config_ask_enabled() * 32768;
+    return v + config_edit_enabled() * 65536;
+}
+# _co_switch_doc: the user's config with the setting `nm` at `v`.
+fn _co_switch_doc(nm, v) {
+    var d = alloc(256);
+    var dot = strchr(nm, 46);
+    var o = _append_cstr_cap(d, 0, 256, "[");
+    memcpy(d + o, nm, dot);
+    o = _append_cstr_cap(d, o + dot, 256, "]\n");
+    o = _append_cstr_cap(d, o, 256, nm + dot + 1);
+    o = _append_cstr_cap(d, o, 256, " = ");
+    o = _append_cstr_cap(d, o, 256, v);
+    store8(d + _append_cstr_cap(d, o, 256, "\n"), 0);
+    return _co_load(d, 0);
+}
+# _co_shut (0.63.2): a project's config that may not be read. Called by test_config_damaged as well.
+fn _co_walk() { _cfg_lpath_done = 0; _cfg_lpath_c = 0; _cfg_foreign_path = 0; return _cfg_local_path(); }
+fn _co_shut() {
+    test_group("a project's config that may not be read is not one that is not there (config.cyr, 0.63.2)");
+    var top = "build/.thoth_shut"; var d = "build/.thoth_shut/.thoth";
+    xmkdir(top, 0x1c0); xmkdir(d, 0x1c0);
+    var f = "build/.thoth_shut/.thoth/config.cyml";
+    _co_write(f, "[shell]\ndeny = [\"*zq*\"]\n");
+    sys_chmod(f, 0);
+    if (file_exists(f) == 1) { xunlink(f); xrmdir(d); xrmdir(top); return 0; }        # root reads through chmod 000
+    var s_wd = _cfg_walk_dir;
+    _cfg_walk_dir = "build/.thoth_shut/.thoth";
+    _co_load(_co_ok_g, 0);
+    assert_streq(_co_some(_co_walk()), f, "the walk ends at it");
+    assert_eq(config_load(), 1, "...the user's own config is read");
+    assert_streq(_co_some(config_bad_at(1)), "build/.thoth_shut/.thoth/config.cyml could not be read", "...and the file is named");
+    assert_streq(_co_some(config_bad_so(1)), "ignored", "...with what follows from it");
+    assert_eq(_co_greet("build/.thoth_shut/.thoth/config.cyml could not be read"), 1, "...in the greeting too");
+    sys_chmod(f, 0x180); sys_chmod(d, 0);
+    assert_streq(_co_some(_co_walk()), f, "in a directory that may not be entered nobody knows whether there is one: named as well");
+    sys_chmod(d, 0x1c0);
+    _co_walk(); config_load();
+    assert((config_bad_any() == 0) && (_lay_deny_has("*zq*") == 1), "premise: it may be read again, and its deny applies");
+    sys_chmod(f, 0);
+    _co_walk(); config_load();
+    assert_eq(_lay_deny_has("*zq*"), 1, "shut while thoth runs: its deny stays");
+    assert_streq(_co_some(config_bad_so(1)), "it is not read, and what it held before stays in use", "...and that is said");
+    # the user's own, met from below
+    _cfg_gpath_c = "build/.thoth_shut/../.thoth_shut/.thoth/config.cyml";
+    _cfg_in_use = 0; _cfg_local_on = 0;
+    assert_eq(_co_walk(), 0, "the user's own file, met by the walk, is not a project's");
+    assert_eq(_cfg_lglobal_lvl, 0, "...and the level it stands at is known, as with one that can be read");
+    config_load();
+    assert((config_bad_at(0) != 0) && (config_bad_at(1) == 0), "...it is told of once");
+    sys_chmod(d, 0);
+    assert_eq(_co_walk(), 0, "...nor when its directory may not be entered");
+    sys_chmod(d, 0x1c0);
+    sys_chmod(f, 0x180);
+    var long = alloc(CFG_SAME_CAP + 64);
+    memset(long, 10, CFG_SAME_CAP + 63);
+    memcpy(long, "[hoosh]\nurl \"x\"\n", 16);
+    store8(long + CFG_SAME_CAP + 63, 0);
+    _co_write(f, long);
+    assert_eq(_co_walk(), 0, "...nor when it is too long to compare (the example is), and may be read");
+    config_load();
+    assert((config_bad_at(0) != 0) && (config_bad_at(1) == 0), "...its damage is told once");
+    sys_chmod(f, 0);
+    _cfg_gpath_c = "build/.thoth_shut/config.cyml";
+    assert_streq(_co_some(_co_walk()), f, "one in another directory than the user's is a project's");
+    _cfg_gpath_c = 0;
+    assert_streq(_co_some(_co_walk()), f, "...as is any for a user with none");
+    _cfg_gpath_c = _co_g;
+    # somebody else's
+    _cfg_uid_seam = 4242;
+    assert_eq(_co_walk(), 0, "another user's file is passed over");
+    assert(_cfg_foreign_path != 0, "...and told of");
+    sys_chmod(d, 0);
+    assert_eq(_co_walk(), 0, "...another user's closed directory too");
+    assert_eq(_cfg_foreign_path, 0, "...of which nothing is known to tell");
+    _cfg_uid_seam = 0 - 1;
+    sys_chmod(d, 0x1c0);
+    # a `.thoth` that may not be entered, below a project's config
+    var low = "build/.thoth_shut/low"; var ld = "build/.thoth_shut/low/.thoth"; var cwd = alloc(4096);
+    assert(sys_getcwd(cwd, 4096) > 0, "premise: the working directory");
+    xmkdir(low, 0x1c0); xmkdir(ld, 0x1c0);
+    sys_chmod(f, 0x180);
+    _co_write(f, "[shell]\ndeny = [\"*zq*\"]\n");
+    _cfg_walk_dir = ".thoth"; _cfg_in_use = 0; _cfg_local_on = 0; _cfg_lo_from = 0;
+    sys_chdir(low); sys_chmod(".thoth", 0);
+    assert_streq(_co_some(_co_walk()), "../.thoth/config.cyml", "a `.thoth` nobody can look into, below a project's config: that one is used");
+    config_load();
+    assert((_lay_deny_has("*zq*") == 1) && (config_bad_any() == 0), "...its deny holds");
+    assert_streq(_co_some(config_bad_at(3)), ".thoth/config.cyml could not be read", "...and the closed one is told of, where a file that was not used is");
+    assert_streq(_co_some(config_bad_so(3)), "the next config found is used", "...with what follows from it");
+    assert((_co_greet(".thoth/config.cyml could not be read") == 1) && (config_unknown_count() == 0), "...in the greeting too, and not as a key thoth does not know");
+    _co_write(_co_g, _co_bad_g);
+    config_load();
+    assert((config_bad_at(0) != 0) && (config_bad_at(3) == 0), "the user's own damaged meanwhile: nothing new is used, nor said to be");
+    _co_write(_co_g, _co_ok_g);
+    sys_chmod(".thoth", 0x1c0);
+    # `.thoth` is open, and its config.cyml a link into a directory that is not
+    xmkdir("shut", 0x1c0); _co_write("shut/c", "[shell]\ndeny = [\"*low*\"]\n"); xsymlink("../shut/c", ".thoth/config.cyml"); sys_chmod("shut", 0);
+    _co_walk(); config_load();
+    assert_eq(_lay_deny_has("*zq*"), 1, "a config that links into such a directory: the project's above it is used as well");
+    assert_streq(_co_some(config_bad_at(3)), ".thoth/config.cyml could not be read", "...and it is the file that is named, not the `.thoth`, which may be entered");
+    sys_chmod("shut", 0x1c0); xunlink(".thoth/config.cyml"); xunlink("shut/c"); xrmdir("shut");
+    _co_write(".thoth/config.cyml", "[shell]\ndeny = [\"*low*\"]\n");
+    _co_walk(); config_load();
+    assert((_lay_deny_has("*low*") == 1) && (_lay_deny_has("*zq*") == 0) && (config_bad_at(3) == 0), "premise: opened, with a config of its own, it is the project's");
+    sys_chmod(".thoth", 0);
+    assert_streq(_co_some(_co_walk()), ".thoth/config.cyml", "closed while thoth runs: it is still the project's");
+    config_load();
+    assert((_lay_deny_has("*low*") == 1) && (config_bad_at(3) == 0), "...what it held stays in use");
+    sys_chmod(".thoth", 0x1c0); xunlink(".thoth/config.cyml");
+    sys_chdir(cwd);
+    xrmdir(ld); xrmdir(low);
+    _cfg_closed = 0; _cfg_lo_from = 0; _cfg_local_on = 0;
+    # ./thoth.cyml
+    var s_cp = CONFIG_PATH;
+    CONFIG_PATH = f;
+    _cfg_walk_dir = "build/.thoth_shut/none";
+    assert_streq(_co_some(_co_walk()), f, "the old ./thoth.cyml that may not be read is found");
+    assert_eq(_cfg_lsource, 3, "...as that");
+    CONFIG_PATH = "thoth.cyml"; _cfg_walk_dir = ".thoth";
+    xmkdir(low, 0x1c0); sys_chdir(low);
+    _co_write("thoth.cyml", "[shell]\ndeny = [\"*old*\"]\n");
+    _cfg_gpath_c = "../.thoth/config.cyml"; _cfg_in_use = 0; _cfg_local_on = 0;
+    assert_streq(_co_some(_co_walk()), "thoth.cyml", "...and one below the home whose .thoth has the user's own config");
+    assert((_cfg_lsource == 3) && (_cfg_lglobal_lvl == 1), "...as that, with the level the walk ended at");
+    config_load();
+    assert((_lay_deny_has("*zq*") == 1) && (_lay_deny_has("*old*") == 1), "...so its denies hold beside the user's");
+    xmkdir(".thoth", 0x1c0); _co_write(".thoth/config.cyml", "[shell]\ndeny = [\"*zq*\"]\n");
+    assert_eq(_co_walk(), 0, "a project's .thoth/config.cyml goes before it, also one that is a copy of the user's own");
+    assert_eq(_cfg_lglobal_lvl, 0, "...with the level it stands at");
+    _co_write(".thoth/config.cyml", "[shell]\ndeny = [\"*zq*\" ]\n");
+    assert_streq(_co_some(_co_walk()), ".thoth/config.cyml", "...as one that differs by a byte does");
+    xunlink(".thoth/config.cyml"); xrmdir(".thoth");
+    sys_chdir(".."); xmkdir("low/s", 0x1c0); xmkdir("low/.thoth", 0x1c0);
+    _co_write("low/.thoth/config.cyml", "[shell]\ndeny = [\"*zq*\"]\n"); _co_write("low/s/thoth.cyml", "");
+    sys_chdir("low/s"); _cfg_gpath_c = "../../.thoth/config.cyml";
+    assert_eq(_co_walk(), 0, "...and a copy above it");
+    sys_chdir("../.."); xunlink("low/s/thoth.cyml"); xrmdir("low/s"); xunlink("low/.thoth/config.cyml"); xrmdir("low/.thoth"); xunlink("low/thoth.cyml"); xrmdir("low");
+    _co_write("thoth.cyml", "[shell]\ndeny = [\"*old*\"]\n"); _cfg_gpath_c = ".thoth/config.cyml";
+    assert_eq(_co_walk(), 0, "in the home itself the user's own config goes before a forgotten ./thoth.cyml, which would replace it");
+    xunlink("thoth.cyml"); sys_chdir(cwd); _cfg_gpath_c = _co_g;
+    CONFIG_PATH = s_cp;
+    _cfg_walk_dir = s_wd;
+    xunlink(f); xrmdir(d); xrmdir(top);
+    _co_load(_co_url, 0);
+    _co_write(_co_g, _co_ok_g);
     return 0;
 }
 fn test_config_damaged() {
@@ -388,6 +1151,7 @@ fn test_config_damaged() {
     store8(ec + 1, 27); store8(ec + 5, 10);
     _cfg_refuse(ec, 1, " could not be read");
     assert(streq(config_bad_at(0), "a?[2J?b could not be read") == 1, "a path with an escape or a line break in it is drawn clean");
+    _co_layers(); _co_shut();
     # `~/` in the two paths that kept it as written (finding A2)
     var home = getenv("HOME");
     if (home != 0) {

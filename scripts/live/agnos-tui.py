@@ -234,6 +234,12 @@ def steps(g):
     time.sleep(1)
     keep("12-confirmed")
 
+    say("## hooks, where there is no shell")
+    g.typ("/state\n")
+    step("/state says that none of them runs", until("NOT RUNNING: no shell on this target", 15) and bool(rows_with(scr(), "hooks   : session_start pre_tool ")), scr().dump()[-1400:])
+    time.sleep(1)
+    keep("12b-state")
+
     say("## leaving")
     m2 = len(serial())
     g.typ("/quit\n")
@@ -319,5 +325,5 @@ def steps(g):
         if line.startswith("EMU slow"): say("  " + line)
 
 
-vm.prepare(WORK, sys.argv[1:7])
+vm.prepare(WORK, sys.argv[1:7], '\n[hooks]\nsession_start = "exit 3"\npre_tool = "exit 3"\n')      # none can run here: it would block every tool
 sys.exit(vm.run(steps))

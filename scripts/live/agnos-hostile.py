@@ -11,6 +11,7 @@ The attacks are the Linux audit's, moved to where they have never run. One boot 
   capture  a model naming `shell`, and [hooks] and [verify], which all need a shell AGNOS does not have
   store    the pin and session stores and the logs, as links, garbage, directories and oversized files
   repo     real repositories read through sit: found at $PWD, a .git link out of the project, a HEAD that names nothing
+  acp      an editor's session over real pipes, and whether `thoth acp` sleeps between messages
 tests/agnos/hostile.cyr runs the list in the guest, each scenario with its own HOME and PWD. Verdicts come from the exit status,
 the host's log of the wire, and the image read back after the run, so a store is checked by what is on the disk.
 Exit: 0 when nothing was flagged, 1 otherwise, 2 when the kernel never started. Results are in WORK/report.txt.
@@ -23,8 +24,9 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 WORK = os.environ.get("THOTH_HOSTILE_WORK", "/var/tmp/thoth-agnos-hostile")
 SEED = WORK + "/seed"
 TIMEOUT_MS = 2500
+PIPE_WAITS = [int(n) for n in re.findall(r"\d+", open(AGNOS + "/VERSION").read())[:3]] >= [1, 58, 0]   # the first kernel whose epoll takes a pipe
 BOOT_S = int(os.environ.get("QEMU_TIMEOUT", "1500"))
-ONLY = os.environ.get("THOTH_HOSTILE_ONLY", "")     # a class to run alone: wire, time, jail, capture, store, repo
+ONLY = os.environ.get("THOTH_HOSTILE_ONLY", "")     # a class to run alone: wire, time, jail, capture, store, repo, acp
 
 
 def sh(*a, **k):
@@ -312,7 +314,7 @@ def main():
                 answer(1, "once"), END,
                 prompt(6, idx["acp_read_made"][0]), END,
                 prompt(7, idx["acp_no"][0]), "session/request_permission",
-                answer(2, "reject"), '"status":"failed"',
+                answer(2, "reject"), END,            # not its failed call: the next prompt would meet a turn that still runs
                 prompt(8, idx["acp_read_no"][0]), END,
                 prompt(17, idx["acp_ask"][0]), '"method":"elicitation/create"',      # 0.62.3: the model's question is a form, and its answer goes back
                 '{"jsonrpc":"2.0","id":3,"result":{"action":"accept","content":{"choice":"2"}}}', END,
@@ -325,8 +327,11 @@ def main():
                 '{"jsonrpc":"2.0","id":10,"method":"session/close","params":{}}', "-32601",
                 prompt(16, 0).replace('"text":"wire:0"', '"text":"/context"'), '"text":"```"}',   # 0.62.2: an offered command runs, fenced
             ]
-            RUNS.append("\t".join(["A", "acp", "120000", acph, acph + "/proj", "/bin/thoth acp"] + steps))
-            CLASS["acp"] = ("acp", "acp")
+            # 0.63.2: no kernel waits on the console, so there it goes on looking, and is still there when it is killed. Both rows go first: beside
+            # another program that polls, such as the services, one that looks at every tick is never idle, and its ticks would say nothing.
+            RUNS[:0] = ["\t".join(["A", "acp", "120000", acph, acph + "/proj", "/bin/thoth acp"] + steps),
+                        "\t".join(["R", "acp_console", "1500", acph, acph + "/proj", "/bin/thoth acp"])]
+            CLASS["acp"], CLASS["acp_console"] = ("acp", "acp"), ("acp", "console")
         put("/etc/runs", "\n".join(RUNS) + "\n")
         boot = f'''
 set -u
@@ -442,10 +447,24 @@ ring3_seed_boot "{WORK}/H.img" "{WORK}/serial.log" "HOSTILE DONE" {BOOT_S} "{WOR
         if len(told) < 5 or any(not 0 < u["used"] <= u["size"] for u in told): flagged.append(("acp", f"what the sessions hold was not reported: {told[:3]}"))
         if "MADE-WITH-PERMISSION" not in blob: flagged.append(("acp", "an allowed create did not happen"))
         if disk(acph + "/work/acp-made.txt") != "MADE-WITH-PERMISSION\n": flagged.append(("acp", "the allowed file is not on disk in the session's directory"))
+        if '"toolCallId": "call-4", "status": "failed"' not in blob: flagged.append(("acp", "the rejected create was not reported as failed"))
+        if "(read_file: no such file)" not in blob: flagged.append(("acp", "reading the file that was not made did not say so"))
         if disk(acph + "/work/acp-no.txt"): flagged.append(("acp", "a rejected create was written"))
         if disk(acph + "/proj/acp-made.txt"): flagged.append(("acp", "a create landed in the launch directory"))
         if runs["acp"]["st"] != 0: flagged.append(("acp", f"exit status {runs['acp']['st']}"))
         say(f"  {len(steps)} steps, {len(frames)} frames, {bad} bad, status {runs['acp']['st']}, {runs['acp']['ms']/1000:.1f} s")
+        if runs["acp"]["ms"] > 6000: flagged.append(("acp", f"the session took {runs['acp']['ms']/1000:.1f} s: a message waited for a deadline, not for its bytes"))
+        # 0.63.2: between messages it sleeps in the kernel, but for a look a second. Where the kernel cannot wait it looks at every tick, and is never asleep.
+        for rid, where, sleeps in (("acp", "idle", PIPE_WAITS), ("acp_console", "idle at the console", False)):
+            m = re.search(rf"IDLE {rid} asleep (\d+) of (\d+) ticks (\d+)", text)
+            if m is None:
+                flagged.append((rid, "what it does while idle was not measured")); continue
+            a, n, t = map(int, m.groups())
+            if sleeps and a * 10 < n * 9: flagged.append((rid, f"it polls its pipe: asleep in {a} of {n} looks"))
+            if t > n // 5: flagged.append((rid, f"a hot loop: {t} ticks of CPU while idle"))
+            say(f"  {where}: asleep in {a} of {n} looks, {t} ticks of CPU")
+        stayed = runs.get("acp_console", {}).get("st")
+        if stayed != -2: flagged.append(("acp_console", f"it did not stay until it was killed: status {stayed}"))
     say("-- repo")
     for name, h, must, not_, script in repos:
         if name not in runs: continue

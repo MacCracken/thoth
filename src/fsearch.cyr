@@ -275,6 +275,16 @@ fn fsearch_rescan() {
     return _fsearch_count;
 }
 
+# fsearch_rescan_moved (0.63.2): the rows above were written anew, and those below them now stand `by` further down. The current occurrence
+# stays the one it was. If it was among the rows written, and is gone, it is the nearest above its place, or the oldest.
+fn fsearch_rescan_moved(by) {
+    var li = fsearch_cur_line() + by;
+    var off = fsearch_cur_off();
+    fsearch_rescan();
+    while ((_fsearch_cur > 0) && ((fsearch_cur_line() > li) || ((fsearch_cur_line() == li) && (fsearch_cur_off() > off)))) { _fsearch_cur = _fsearch_cur - 1; }
+    return _fsearch_count;
+}
+
 fn fsearch_count() { return _fsearch_count; }
 fn fsearch_cur() { return _fsearch_cur; }             # 0-based occurrence index; -1 = none
 fn fsearch_saturated() { return _fsearch_saturated; } # 1 if the count hit the cap (hint shows i/n+)

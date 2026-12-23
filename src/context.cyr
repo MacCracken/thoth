@@ -20,7 +20,8 @@
 # goes over them in silence or with an error: it leaves messages out at 80 % of the window by its own estimate, and can part a call from its result
 # there; it refuses more than 256 messages, and before 2.13.2 a body over 1 MB.
 #
-# This file is the pure half, over text and over the stored history. agent.cyr has the turn's own buffer and decides when.
+# This file is the pure half, over text and over the stored history, and the one place that says what a refusal is worth. agent.cyr has the turn's own buffer and
+# decides when.
 
 var CTX_TOKENS = 128000;          # of a larger window, or of one nobody knows
 var CTX_MSGS_MAX = 240;           # hoosh takes 256, the system messages among them
@@ -634,6 +635,50 @@ fn ctx_think_clear(t, tn, back, want) {
         while ((i <= (e + 1)) && (i < tn)) { store8(t + w, load8(t + i)); w = w + 1; i = i + 1; }          # its quote, and the comma
     }
     return w;
+}
+
+# --- a refusal thoth has an answer to ---
+#
+# ctx_ask_again (0.63.1; since 0.63.2 for a turn without tools as well): what the refusal just read is worth. 1: ask again, without the cache field, or with the
+# model's thinking, or without it. 2: again, with less in it, which `too_long` counts. 0: it stands. `sent` is what the refused request took. `loop` is 1 for one
+# with tools. One without sends no thinking, and `spare` is what older messages took of it. With none it had neither them nor the cache field to leave out, and
+# the same bytes would go again.
+fn ctx_ask_again(sent, spare, too_long, loop) {
+    if (loop == 1) { if ((hoosh_cache_refuse() == 1) || (_ctx_think_again() == 1)) { return 1; } }
+    elif (spare == 0) { return 0; }
+    elif (hoosh_cache_refuse() == 1) { return 1; }
+    if (too_long < 2) { if (_ctx_length_again(sent, spare, too_long, loop) == 1) { return 2; } }
+    return 0;
+}
+# _ctx_length_again: when the refusal was for its length, what thoth took for the model's window was wrong: the limit becomes two thirds of what was sent, and 1
+# says it is worth asking again. Without tools the first third comes off the older messages alone: beside a long memory file two thirds of everything left no
+# room for a conversation, in that turn or in any after it.
+fn _ctx_length_again(sent, spare, too_long, loop) {
+    if ((agent_err_seen() == 0) || ((loop == 1) && (sent <= CTX_BODY_MIN))) { return 0; }
+    if (ctx_too_long(agent_err_code(), agent_err_msg()) == 0) { return 0; }
+    _ctx_learned = sent * 2 / 3;
+    if ((loop == 0) && (too_long == 0)) { _ctx_learned = sent - spare / 3; }
+    var say = "  [longer than this model takes: leaving older messages out and asking again]";
+    if (loop == 1) { say = "  [longer than this model takes: leaving older work out and asking again]"; }
+    ui_emit(ROLE_FAINT, say); oprintln("");
+    log_begin("context_refused"); log_kv_int("sent", sent); log_kv_int("limit", _ctx_learned); log_commit(SK_WARN);
+    return 1;
+}
+# _ctx_think_again (0.63.1): the round was refused because the model's thinking did not come back with it, or, later, because it did: a gateway can send a
+# name somewhere else, and a refusal can be misread. 1 says ask again, with it or without. Each once for a model: a second such refusal stands.
+fn _ctx_think_again() {
+    if (agent_err_seen() == 0) { return 0; }
+    var back = ctx_think_asked(agent_err_msg());
+    if (back == 1) {
+        if (ctx_think_on() == 0) { return 0; }
+        ui_emit(ROLE_FAINT, "  [this model wants its own thinking back: asking again with it]"); oprintln("");
+    } else {
+        if (ctx_think_refused(agent_err_msg()) == 0) { return 0; }
+        if (ctx_think_off() == 0) { return 0; }
+        ui_emit(ROLE_FAINT, "  [this model no longer takes its own thinking back: asking again without it]"); oprintln("");
+    }
+    log_begin("think_back"); log_kv_int("send", back); log_kv_int("status", agent_err_code()); log_commit(SK_INFO);
+    return 1;
 }
 
 # --- the stored history ---

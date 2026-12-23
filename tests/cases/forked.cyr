@@ -1,0 +1,44 @@
+# tests/cases/forked.cyr — a case that runs in a child of the suite (0.63.2): one that sends itself SIGTERM, SIGHUP or SIGINT, and would leave the
+# suite dead if it were wrong. POSIX only, as the signals are.
+
+#ifndef CYRIUS_TARGET_WIN
+#ifndef CYRIUS_TARGET_AGNOS
+# _end_of: what `fp` returned in the child, or END_BY and the number of the signal that ended it, if the case had said that the next one must
+# (_end_due). One that ended it before that is END_EARLY and its number, and so is a hang: END_EARLY + 9.
+var END_BY = 1000;
+var END_EARLY = 2000;
+var END_MS = 20000;
+var _end_say = 0 - 1;
+fn _end_due() { sys_write(_end_say, "!", 1); return 0; }
+fn _end_of(fp) {
+    var p[16];
+    store64(&p, 0);
+    sys_pipe(&p);
+    var hear = load32(&p);
+    _end_say = load32(&p + 4);
+    var c = sys_fork();
+    if (c == 0) {
+        var none[16];                                 # whoever started the suite may block or ignore one
+        store64(&none, 0); store64(&none + 8, 0);
+        sys_sigprocmask(SIG_SETMASK, &none, 0);
+        signal_default(1); signal_default(2); signal_default(15);
+        var dn = sys_open("/dev/null", 2, 0);
+        sys_dup2(dn, 0); sys_dup2(dn, 1);
+        sys_exit_group(fncall0(fp) & 255);            # a case may leave a worker behind
+    }
+    var st[16];
+    store64(&st, 0);
+    var t0 = clock_now_ms();
+    while (sys_waitpid(c, &st, 1) != c) {
+        if ((clock_now_ms() - t0) > END_MS) { sys_kill(c, 9); t0 = clock_now_ms(); }
+        sleep_ms(2);
+    }
+    var due = fd_wait_ready(hear, 0, 0);               # before the write end is closed here: a closed pipe is ready too
+    sys_close(hear);
+    sys_close(_end_say);
+    if (WIFSIGNALED(load32(&st)) == 0) { return WEXITSTATUS(load32(&st)); }
+    if (due != 1) { return END_EARLY + WTERMSIG(load32(&st)); }
+    return END_BY + WTERMSIG(load32(&st));
+}
+#endif
+#endif

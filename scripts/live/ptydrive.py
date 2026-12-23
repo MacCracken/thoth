@@ -12,15 +12,21 @@ the window size; its output is pumped the whole time, so a step never blocks the
   sleep SECS
   proc NAME [SECS]   until a process named exactly NAME exists (pgrep -x — never -f, which matches this shell)
   gone NAME [SECS]   until none does; reports how long it took (time an Esc: `keys \\x1b` then `gone sleep`)
+  args LINE SECS     until a process runs whose command line is exactly LINE (`args sleep 70123 10`)
+  there PATH [SECS]  until PATH exists, relative to --cwd
   resize COLSxROWS   set the pty's window size (the kernel sends the child SIGWINCH)
+  signal NAME ...    send the program SIGNAME (TERM, HUP, INT), one after another; a number between two is a pause in seconds, and @FILE
+                     names a file, relative to --cwd, with the pid of the process to send the rest to
+  close              close the terminal, as its window does
+  end [SECS]         until the program has ended; default 10 s
   write PATH TEXT    put TEXT (Python escapes) in the file PATH, relative to --cwd: a change made while the program waits on a question
   mark               start a new window for `wait` / `dump`
   dump               print the plain text since the mark
   # comment
 
 Each step prints one JSON line, with `at`: the output's byte offset when the step began (with --log, a terminal model
-can replay the stream to any step, resizes included). Exit 1 when a wait / proc / gone timed out, 2 on a usage error. The child is killed
-at the end unless it already exited. ⚠ One-shot `thoth -p` reads an open stdin — give it </dev/null, not this.
+can replay the stream to any step, resizes included). Exit 1 when a wait / proc / gone / args / there / end timed out, 2 on a usage error. The
+child is killed at the end unless it already exited. ⚠ One-shot `thoth -p` reads an open stdin — give it </dev/null, not this.
 """
 import ast
 import fcntl
@@ -86,12 +92,16 @@ def main(argv):
     buf = bytearray()
     mark = [0]
     exited = [None]
+    closed = [False]
 
     def pump(t):
         end = time.time() + t
         while True:
             rem = end - time.time()
             if rem <= 0:
+                return
+            if closed[0]:
+                time.sleep(rem)
                 return
             r, _, _ = select.select([fd], [], [], rem)
             if r:
@@ -107,15 +117,29 @@ def main(argv):
     def plain():
         return ANSI.sub(b"", bytes(buf[mark[0]:])).decode("utf-8", "replace")
 
-    def procs(name):
-        return subprocess.run(["pgrep", "-x", name], capture_output=True, text=True).stdout.split()
+    def put(b):
+        try:
+            os.write(fd, b)
+        except OSError:                                     # the terminal has gone with its shell, as macOS has it
+            pass
+        pump(0.1)
+
+    def procs(name, how="-x"):
+        return subprocess.run(["pgrep", how, name], capture_output=True, text=True).stdout.split()
+
+    def ended():
+        if exited[0] is None:
+            wpid, status = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                exited[0] = os.waitstatus_to_exitcode(status)
+        return exited[0] is not None
 
     def until(pred, secs):
         end = time.time() + secs
         while time.time() < end:
             if pred():
                 return True
-            pump(0.05)
+            pump(0.02)
         return pred()
 
     failed = False
@@ -128,14 +152,12 @@ def main(argv):
         res = {"step": line, "at": len(buf)}
         t0 = time.time()
         if cmd == "send":
-            os.write(fd, rest.encode() + b"\r")
-            pump(0.1)
+            put(rest.encode() + b"\r")
         elif cmd == "keys":
-            os.write(fd, ast.literal_eval('"' + rest.replace('"', '\\"') + '"').encode("latin-1"))
-            pump(0.1)
+            put(ast.literal_eval('"' + rest.replace('"', '\\"') + '"').encode("latin-1"))
         elif cmd == "sleep":
             pump(float(rest))
-        elif cmd in ("wait", "proc", "gone"):
+        elif cmd in ("wait", "proc", "gone", "args", "there"):
             parts = rest.rsplit(" ", 1)
             secs = 10.0
             if len(parts) == 2:
@@ -148,6 +170,10 @@ def main(argv):
                 ok = until(lambda: rest in plain(), secs)
             elif cmd == "proc":
                 ok = until(lambda: bool(procs(rest)), secs)
+            elif cmd == "args":
+                ok = until(lambda: bool(procs(rest, "-xf")), secs)
+            elif cmd == "there":
+                ok = until(lambda: os.path.exists(os.path.join(cwd, rest)), secs)
             else:
                 ok = until(lambda: not procs(rest), secs)
             res["ok"] = ok
@@ -161,6 +187,24 @@ def main(argv):
             wp, _, wt = rest.partition(" ")
             with open(os.path.join(cwd, wp), "wb") as f:
                 f.write(ast.literal_eval('"' + wt.replace('"', '\\"') + '"').encode("utf-8"))
+        elif cmd == "signal":
+            to = pid
+            for w in rest.split():
+                if w[0] == "@":
+                    to = int(open(os.path.join(cwd, w[1:])).read())
+                elif w.isalpha():
+                    if to != pid or not ended():
+                        os.kill(to, getattr(signal, "SIG" + w))
+                else:
+                    time.sleep(float(w))
+        elif cmd == "close":
+            os.close(fd)
+            closed[0] = True
+        elif cmd == "end":
+            res["ok"] = until(ended, float(rest or 10))
+            res["seconds"] = round(time.time() - t0, 2)
+            res["exit"] = exited[0]
+            failed = failed or not res["ok"]
         elif cmd == "mark":
             mark[0] = len(buf)
         elif cmd == "dump":
@@ -170,13 +214,7 @@ def main(argv):
             failed = True
         print(json.dumps(res), flush=True)
     pump(0.3)
-    try:
-        wpid, status = os.waitpid(pid, os.WNOHANG)
-        if wpid == pid:
-            exited[0] = os.waitstatus_to_exitcode(status)
-    except ChildProcessError:
-        exited[0] = "reaped"
-    if exited[0] is None:
+    if not ended():
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
     if logp:

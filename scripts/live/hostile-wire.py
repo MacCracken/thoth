@@ -3,24 +3,26 @@
 
 The 2026-11-05 audit's wire kit: SSE frames, raw HTTP (Content-Length and chunk-size attacks, 2 MB headers) and blocking
 bodies, each driven through a real `thoth -p` under a throwaway HOME and project. A scenario fails on a crash or a hang
-(`CRASH`) or when thoth then POSTs invalid JSON (`BADREQ`). Local only: it listens on 127.0.0.1 and reaches nothing else.
+(`CRASH`), when thoth then POSTs invalid JSON (`BADREQ`), or when a turn that should go on does not (`SHORT`). Local only: it listens on 127.0.0.1 and reaches nothing else.
 
 Usage: hostile-wire.py BIN [NAME-FILTER]      BIN = the thoth under test, on this host
        hostile-wire.py --serve PORT [TOOLS]   the same scenarios for a thoth somewhere else: scripts/live/agnos-hostile.py
                                               runs it. A request names its scenario with `wire:<n>` in the prompt.
                                               TOOLS is a JSON file of [name, tool, args-json] scripted tool calls.
                                               It prints `INDEX n name mode` for each, then one line per request.
-Env:   THOTH_HOSTILE_PORT (default 18741) · THOTH_HOSTILE_DIR (default a new temp dir)
+Env:   THOTH_HOSTILE_PORT (default a free one) · THOTH_HOSTILE_DIR (default a new temp dir, removed when nothing was flagged)
        THOTH_HOSTILE_PAIRS=1 also prints each round's tool-call ids against its results
 Exit:  0 when no scenario was flagged, 1 otherwise.
 """
-import socket, threading, json, subprocess, os, sys, time, signal, re, tempfile
+import socket, threading, json, subprocess, os, sys, time, signal, re, shutil, tempfile
+sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
+from lab import free_port
 if len(sys.argv) < 2:
     sys.exit(__doc__)
 SERVE = sys.argv[1]=='--serve'
 BIN=None if SERVE else os.path.abspath(sys.argv[1])
 A=None if SERVE else (os.environ.get('THOTH_HOSTILE_DIR') or tempfile.mkdtemp(prefix='thoth-hostile.'))
-PORT=int(sys.argv[2]) if SERVE else int(os.environ.get('THOTH_HOSTILE_PORT','18741'))
+PORT=int(sys.argv[2]) if SERVE else int(os.environ.get('THOTH_HOSTILE_PORT') or free_port())
 if not SERVE:
     H=A+'/lab/fz/home'; P=A+'/lab/fz/proj'
     os.makedirs(H+'/.thoth',exist_ok=True); os.makedirs(P,exist_ok=True)
@@ -88,6 +90,7 @@ S['comments']=b': hi\n\nevent: x\nid: 5\nretry: 1\ndata: '+D(content="c")+b'\n\n
 S['noeol']=b'data: '+D(content="x")
 S['big_line_nonl']=b'data: '+b'A'*2000000
 S['big_frame_ok']=b'data: '+D(content="B"*300000)+b'\n\ndata: [DONE]\n\n'
+S['sealed_call']=sse([J({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"i","type":"function","extra_content":{"openai":{"reasoning":[{"encrypted_content":"Ab_-"*100000}]}},"function":FN()}]}}]})])   # hoosh 2.14.1, an OpenAI model that reasoned
 S['many_small']=sse([D(content="x")]*20000)
 S['nul_in_frame']=b'data: {"choices":\x00[{"delta":{"content":"x"}}]}\n\ndata: [DONE]\n\n'
 S['binary']=bytes(range(256))*200
@@ -220,6 +223,7 @@ if SERVE:
     print('SERVING',flush=True)
     while True: time.sleep(3600)
 bad=[]; res=[]
+ROUNDS={'sealed_call':2}   # the requests a scenario must lead to: its call is run and answered
 def run(name,m,payload,stream):
     global cur,mode,reqs,cur_name
     cur_name=name
@@ -237,6 +241,7 @@ def run(name,m,payload,stream):
     flag=''
     if rc=='HANG' or (isinstance(rc,int) and rc<0): flag='CRASH'
     if inval: flag+=' BADREQ'
+    if len(reqs)<ROUNDS.get(name,0): flag+=' SHORT'
     res.append((name,rc,round(dt,1),len(reqs),flag))
     if flag: print('!!',name,rc,flag,out,err,[ (r[1],(r[2] or b'')[-80:]) for r in inval][:2],flush=True)
 only=sys.argv[2] if len(sys.argv)>2 else ''
@@ -249,4 +254,5 @@ for n,p in B.items():
 print(len(res),'scenarios')
 for r in res:
     print(r)
-sys.exit(1 if any(r[4] for r in res) else 0)
+if any(r[4] for r in res): sys.exit('the lab is kept at '+A)
+if not os.environ.get('THOTH_HOSTILE_DIR'): shutil.rmtree(A,ignore_errors=True)

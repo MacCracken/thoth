@@ -534,6 +534,81 @@ fn test_feed_ring() {
     return 0;
 }
 
+# The feed's top (0.63.2): the greeting's rows are written again in place. `r0`: how many rows the ring has turned by before, `old` and
+# `new`: the top's height then and now. Six rows follow it, one with a colour, one empty, one full to the cap.
+# 0, or the number of the check that failed.
+fn _tft_line(s, n) { feed_write(s, n); feed_write("\n", 1); return 0; }
+fn _tft(r0, old, new) {
+    var full = alloc(FEED_LINE_CAP);
+    memset(full, 122, FEED_LINE_CAP - 1);
+    feed_init();
+    var i = 0;
+    while (i < r0) { _tft_line("x", 1); i = i + 1; }          # turn the ring, then forget it: the head stays where it got to
+    var h = _feed_head;
+    feed_clear();
+    if (r0 > FEED_ROWS) { _feed_head = h; }
+    i = 0;
+    while (i < old) { _tft_line("old greeting", 12); i = i + 1; }
+    feed_top_set(feed_count());
+    _tft_line("one", 3);
+    out_mode_set(OUT_RING); ui_emit(ROLE_RED, "two"); oprintln(""); out_mode_set(OUT_FD1);
+    _tft_line("", 0);
+    _tft_line(full, FEED_LINE_CAP - 1);
+    _tft_line("caf\xc3\xa9", 5);
+    _tft_line("last", 4);
+    var len2 = feed_line_len(old + 1);
+    feed_scroll_set(3);
+    var m = feed_count();
+    i = 0;
+    var d[8];
+    while (i < new) { store8(&d, 65 + i); _tft_line(&d, 1); i = i + 1; }
+    feed_top_replace(m);
+    var bad = 0;
+    if (feed_count() != (new + 6)) { bad = 1; }
+    if (feed_top() != new) { bad = 2; }
+    if (feed_scroll() != 3) { bad = 3; }                       # rows from the end: what is looked at does not move
+    i = 0;
+    while (i < new) { if ((feed_line_len(i) != 1) || (load8(feed_line_ptr(i)) != (65 + i)) || (feed_vis(i) != 1)) { bad = 4; } i = i + 1; }
+    if ((feed_line_len(new) != 3) || (memeq(feed_line_ptr(new), "one", 3) == 0)) { bad = 5; }
+    if ((feed_line_len(new + 1) != len2) || (len2 <= 3) || (feed_vis(new + 1) != 3)) { bad = 6; }     # its colour is a mark in the row
+    if (feed_line_len(new + 2) != 0) { bad = 7; }
+    if ((feed_line_len(new + 3) != (FEED_LINE_CAP - 1)) || (memeq(feed_line_ptr(new + 3), full, FEED_LINE_CAP - 1) == 0)) { bad = 8; }
+    if ((feed_line_len(new + 4) != 5) || (feed_vis(new + 4) != 4)) { bad = 9; }
+    if ((feed_line_len(new + 5) != 4) || (memeq(feed_line_ptr(new + 5), "last", 4) == 0)) { bad = 10; }
+    _tft_line("next", 4);                                     # and the next line follows
+    if ((feed_count() != (new + 7)) || (memeq(feed_line_ptr(new + 6), "next", 4) == 0) || (memeq(feed_line_ptr(new + 5), "last", 4) == 0)) { bad = 11; }
+    return bad;
+}
+fn test_feed_top() {
+    test_group("the feed's top is written again in place (feed.cyr, 0.63.2)");
+    ui_force(PT_ANSI, CD_TRUE);
+    assert_eq(_tft(0, 9, 9), 0, "a top as tall as the old one, and what follows it stays");
+    assert_eq(_tft(0, 9, 14), 0, "a taller one");
+    assert_eq(_tft(0, 9, 4), 0, "a shorter one");
+    assert_eq(_tft(0, 1, 20), 0, "a much taller one");
+    assert_eq(_tft(FEED_ROWS + 3, 9, 14), 0, "with the ring's head a little way in");
+    assert_eq(_tft(FEED_ROWS + FEED_ROWS - 5, 9, 14), 0, "...and where the top runs over the ring's end");
+    assert_eq(_tft(FEED_ROWS + FEED_ROWS - 5, 9, 2), 0, "...also when it gets shorter");
+    assert_eq(_tft(FEED_ROWS + FEED_ROWS - 18, 9, 14), 0, "...and where the new one does");
+    feed_init();
+    _tft_line("greeting", 8);
+    feed_top_set(1);
+    _tft_line("a", 1);
+    assert_eq(feed_top(), 1, "a line under it leaves it the top");
+    feed_clear();
+    assert_eq(feed_top(), 0, "/clear: there is none");
+    _tft_line("greeting", 8);
+    feed_top_set(1);
+    var i = 1;
+    while (i < FEED_ROWS) { _tft_line("a", 1); i = i + 1; }
+    assert_eq(feed_top(), 1, "a full feed still has it");
+    _tft_line("a", 1);
+    assert_eq(feed_top(), 0, "...and one that has lost its oldest row has not");
+    ui_force(PT_PLAIN, CD_NONE);
+    feed_init();
+    return 0;
+}
+
 # Soft-wrap (0.11.3): feed_rows_for (physical rows a logical line occupies at a
 # column width), feed_clip_seg (paint a visible-column WINDOW of a line, carrying
 # SGR color across the wrap boundary), and _feed_total_phys (the document's
@@ -1919,6 +1994,15 @@ fn test_mpick_health() {
         assert_eq(_t_vis(vis, "○ grok-3"), 1, "grok-3 (unlisted provider) likewise");
         assert_eq(_t_vis(vis, "pick: "), 1, "the composer shows the pick prompt");
         assert_eq(_t_vis(vis, "7/7  mistral degraded (1/2 routes healthy)  "), 1, "...and the hint names the selected model's provider, state and detail");
+    } else { assert(1, "fd 1 not capturable here (stated)"); }
+    # 0.63.2: whatever paints the screen anew leaves the open list on it: a gateway's or git's late answer put the feed there
+    feed_init(); feed_write("a feed row\n", 11);
+    if (_t_fd1_to(path) == 0) {
+        tui_relayout();
+        _t_fd1_restore();
+        _t_pick_read(path, raw, vis, 4096);
+        assert(strstr(vis, "> ● mistral-large") > strstr(vis, "a feed row"), "a repaint of the whole screen puts the open picker's list back over the feed");
+        assert((_t_vis(vis, "> ● mistral-large") == 1) && (_t_vis(vis, "○ mystery") == 1), "...all of it");
     } else { assert(1, "fd 1 not capturable here (stated)"); }
     _mpick_active = 0;
     _tui_rows = _sr; _tui_cols = _sc; _tui_show_status = _sst; _tui_show_tree = _stt; _tui_focus = _sfo;

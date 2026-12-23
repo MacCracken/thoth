@@ -131,6 +131,12 @@ fn test_think_asked() {
     assert_eq(ctx_think_asked("The `content[].thinking` in the thinking mode must be passed back to the API."), 1, "...and its other form's");
     assert_eq(ctx_think_asked("Missing `reasoning_content` field in the assistant message at message index 1."), 1, "a proxy's");
     assert_eq(ctx_think_asked("thinking is enabled but reasoning_content is missing in assistant tool call message at index 2"), 1, "Moonshot's");
+    # 0.63.2: as hoosh 2.13.4 hands them on, of a stream and of a whole reply
+    assert_eq(ctx_think_asked("Provider returned error (DeepSeek): The `reasoning_content` in the thinking mode must be passed back to the API."), 1, "DeepSeek's behind OpenRouter");
+    assert_eq(ctx_think_asked("upstream provider returned HTTP 400: Provider returned error (DeepSeek): The `reasoning_content` in the thinking mode must be passed back to the API."), 1, "...not streamed");
+    assert_eq(ctx_think_asked("upstream provider returned HTTP 400: Provider returned error (Moonshot AI): thinking is enabled but reasoning_content is missing in assistant tool call message at index 2"), 1, "Moonshot's behind it");
+    assert_eq(ctx_think_asked("upstream provider returned HTTP 400: Param Incorrect: The `reasoning_content` in the thinking mode must be passed back to the API."), 1, "MiMo's, whose reason is beside its message");
+    assert_eq(ctx_think_asked("Provider returned error (DeepSeek)"), 0, "...which an older hoosh leaves out");
     assert_eq(ctx_think_asked(THK_REFUSES), 0, "Mistral refuses the field");
     assert_eq(ctx_think_asked("'messages.2' : for 'role:assistant' the following must be satisfied[('messages.2' : property 'reasoning_content' is unsupported)]"), 0, "...so does Groq");
     assert_eq(ctx_think_asked("reasoning_content is not supported and must not be passed back"), 0, "a refusal of it that uses the same words");
@@ -862,7 +868,7 @@ fn test_think_store() {
 }
 
 fn test_think() {
-    if (_bk_buf == 0) { _bk_buf = alloc(4096); }
+    if (_bk_buf == 0) { _bk_buf = alloc(BK_BUF); }
     var sv_mode = out_mode(); out_mode_set(OUT_RING); feed_init();
     var sv_url = _cfg_hoosh_url; var sv_h = _hoosh_health; var sv_daimon = _cfg_daimon_url; var sv_m = session_model();
     var sv_ready = _agent_tools_ready; var sv_len = _agent_tools_len; var sv_stream = _cfg_hoosh_stream; var sv_hist = _cfg_hoosh_history;

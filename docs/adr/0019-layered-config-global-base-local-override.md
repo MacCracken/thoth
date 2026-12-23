@@ -11,6 +11,17 @@
 > scalars and, in doing so, retracts this ADR's example of "a project t-ron policy" as something
 > the local layer may set.
 
+> **Update (2026-12-22, 0.63.2):** a layer is read whole, or it is named. Where a list item or a setting would be lost, the file counts as
+> damaged: a string or an array that never closes (0.63.1), a missing comma, `=`, `[` or line break, a list in braces, typographic quotes, a no-break space beside a quote or a
+> bracket, a `---` or an `[[entries]]` above every setting, a NUL byte. The user's own file then leaves thoth unconfigured (a `/reload`
+> keeps what was loaded). A repository's applies as far as it can be read, so that its denies still tighten. A repository's file that may
+> not be read is its layer all the same: the walk ends at it and names it, where it was passed over, its denies with it. A `.thoth` that
+> may not even be entered may hold no config at all (`sudo thoth` leaves its checkpoints in one): a project's config above it is used, and
+> thoth says on every surface that the one in it could not be read. So with a `config.cyml` that links into such a directory. The global
+> file, met from below, is known by its directory, whatever its size: by its bytes, one of over 32 KB, as a copy of the example is, was
+> taken for the repository's as well. Text that sets nothing, a setting set twice, one below a `---` or an `[[entries]]` that has others
+> above it, and an on/off setting that is neither true nor false are told among the unrecognised keys. What the parser reads as it was meant is not mentioned, valid TOML or not.
+
 ## Context
 
 ADR-0016 gave thoth a discoverable `.thoth/` home and fixed the real bug it set out to fix: launching

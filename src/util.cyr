@@ -161,7 +161,7 @@ fn _ring_emit(ptr, n) { if (_ring_sink != 0) { fncall2(_ring_sink, ptr, n); } re
 # emit_err / emit_err_n: ALWAYS write to stderr (fd 2), ignoring _out_mode. One-shot
 # diagnostics (a transport/HTTP error, a denied authorization, an empty reply) go
 # here so stdout stays the clean answer channel for piping/`thoth | thoth` chaining.
-fn emit_err(s) { sys_write(2, s, strlen(s)); return 0; }       # sys_write, not the raw call: AGNOS reads a fourth argument, and a stale one is a write that may drop
+fn emit_err(s) { fd2_all(s, strlen(s)); return 0; }
 
 # --- notices that must land on EVERY surface (0.44.2) --------------------------------------------------
 #
@@ -190,7 +190,7 @@ fn note_emit_int(n) {
     store8(&b + l, 0);
     return note_emit(&b);
 }
-fn emit_err_n(ptr, n) { sys_write(2, ptr, n); return 0; }
+fn emit_err_n(ptr, n) { fd2_all(ptr, n); return 0; }
 # note_emit_role (0.52.6): a notice's role-coloured LEAD — ui_emit where the normal channel draws, stderr (uncoloured)
 # where it is a discard. `ui_emit(ROLE_RED, "  [toolpin] WITHHELD ")` followed by note_* lost exactly that lead under
 # OUT_NULL, so one-shot's stderr and the window's terminal got a bare tool name with no word of what happened to it.
@@ -591,6 +591,20 @@ fn file_bytes(path) {
     return load64(&st + STAT_SIZE);
 }
 
+# file_open_anew (0.63.2): `path` opened to be written from its start, or an error. A FIFO that nobody reads is an error at once: a plain open waits for the
+# reader, past every key and every signal.
+fn file_open_anew(path, mode) {
+    var flags = O_WRONLY | O_CREAT | O_TRUNC;
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    var fd = file_open(path, flags | _fd_o_nonblock(), mode);
+    if (fd >= 0) { fd_restore_flags(fd, O_WRONLY); }
+    return fd;
+    #endif
+    #endif
+    return file_open(path, flags, mode);
+}
+
 # file_is_private (0.53.3): 0 when `path` is another user's, or group or others can reach it, else 1 (and 1 for a file that is
 # not there: nothing to refuse). thoth writes its stores 0600, and git checks files out 0644 or 0755, so a clone cannot carry one.
 fn file_is_private(path) {
@@ -986,7 +1000,9 @@ fn ofmt_int(n) {
         var fb[24];
         return _frame_put(&fb, fmt_int_buf(n, &fb));
     }
-    return fmt_int(n);
+    var ob[24];
+    fd1_all(&ob, fmt_int_buf(n, &ob));          # 0.63.2: not fmt_int, whose write does not look for a signal
+    return 0;
 }
 
 # read_line: read one line from stdin into buf (NUL-terminated, newline
@@ -996,12 +1012,23 @@ fn ofmt_int(n) {
 # read_line_carry (0.60.0): bytes read_line already holds past the last line, which it returns without reading fd 0. A wait for fd 0
 # in front of it must not wait when this is not 0.
 fn read_line_carry() { return _rl_len - _rl_pos; }
+# read_line_refill_set (0.63.2): a surface's hook, called before each read of fd 0; 1 ends the line with -1. The read sits past a signal the
+# surface holds: a line begun in a pipe, its newline still to come, made the REPL deaf to Ctrl-C. What was begun is dropped, and so is the
+# rest of it when that comes: half a line is not one to run. read_line_whole says that no rest will come: a terminal has dropped it.
+var _rl_refill = 0;
+var _rl_skip = 0;                 # 1 while the rest of a dropped line is still to come
+fn read_line_refill_set(fp) { _rl_refill = fp; return 0; }
+fn read_line_whole() { _rl_skip = 0; return 0; }
 fn read_line(buf, maxlen) {
     var i = 0;
     var ret = 0 - 2;
     while (ret == (0 - 2)) {
         if (_rl_pos >= _rl_len) {
             _rl_pos = 0;
+            _rl_len = 0;
+            if (_rl_refill != 0) {
+                if (fncall0(_rl_refill) == 1) { if (i > 0) { _rl_skip = 1; } return 0 - 1; }
+            }
             _rl_len = sys_read(0, &_rl_buf, 4095);           # 0.56.4: not the raw call: AGNOS reads a fourth argument, and a stale one is a read that does not wait
             # A read error (negative) is treated as EOF intentionally: with no
             # buffered input there is nothing to recover, so we end the line /
@@ -1016,11 +1043,12 @@ fn read_line(buf, maxlen) {
             while (_rl_pos < _rl_len && stop == 0) {
                 var ch = load8(&_rl_buf + _rl_pos);
                 _rl_pos = _rl_pos + 1;
-                if (ch == 10) {
+                if ((ch == 10) && (_rl_skip == 1)) { _rl_skip = 0; }
+                elif (ch == 10) {
                     store8(buf + i, 0);
                     ret = i;
                     stop = 1;
-                } else {
+                } elif (_rl_skip == 0) {
                     if (i < (maxlen - 1)) {
                         store8(buf + i, ch);
                         i = i + 1;

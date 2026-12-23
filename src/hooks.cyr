@@ -13,7 +13,7 @@
 #
 # THE EVENTS, and why only these four. Peers ship dozens; thoth ships the four that correspond to real
 # decision points it already has, because an event that fires where nothing can act on it is dead weight:
-#   session_start   once, before the first turn        — inject context, warm a cache, announce a policy
+#   session_start   once, before the first turn        — write what the first turn reads, start a gateway, announce a policy
 #   pre_tool        before EVERY gated tool executes   — CAN BLOCK (the load-bearing one)
 #   post_tool       after a tool has run               — react: lint, log, notify
 #   session_end     once, at exit                      — flush, clean up, report
@@ -22,6 +22,10 @@
 # on the command line — a tool name or a shell command is attacker-influenced text, and splicing it into a
 # command string would be exactly the injection this file exists to help prevent). It is bounded by a
 # wall-clock timeout and its stdout/stderr is captured and shown.
+# What a hook prints is for the operator. The model is never given it: a hook tells the model something by writing a file it reads.
+#
+# session_start runs from the surface, once it is up and can stop a command, and nothing is asked of hoosh and no turn begins before
+# it is over (0.63.2: it ran before the terminal was taken, and all it said was left on the screen underneath).
 #
 # 0.45.6: "in the environment" is literal now. The facts are handed to the child as its environment BLOCK
 # (`exec_shell_capture_env`: `THOTH_EVENT=…`, `THOTH_TOOL=…`, `THOTH_ARGS=…` as `KEY=value` strings, byte for
@@ -143,9 +147,9 @@ fn _hook_run_cut(cmd, event, tool, args, args_cut) {
     if (_hook_last_clamped == 1) {
         store64(&_hook_envp + nenv * 8, _hook_env + off); nenv = nenv + 1;
         off = _hook_env_put(_hook_env, off, HOOK_ENV_CAP, "THOTH_ARGS_TRUNCATED", "1");
-        ui_emit(ROLE_RED, "  [hook "); emit(event);
-        ui_emit(ROLE_RED, "] THOTH_ARGS was too large to pass in full");
-        ui_emit(ROLE_FAINT, " — THOTH_ARGS_TRUNCATED=1 is exported"); oprintln("");
+        note_emit_role(ROLE_RED, "  [hook "); note_emit(event);
+        note_emit_role(ROLE_RED, "] THOTH_ARGS was too large to pass in full");
+        note_emit_role(ROLE_FAINT, " — THOTH_ARGS_TRUNCATED=1 is exported"); note_println("");
     }
     store64(&_hook_envp + nenv * 8, 0);
 
@@ -161,9 +165,9 @@ fn _hook_run_cut(cmd, event, tool, args, args_cut) {
         log_begin("hook"); log_kv_str("event", event); log_kv_str("result", "could_not_run"); log_commit(SK_WARN);
         return 0 - 1;
     }
-    _hook_fired = _hook_fired + 1;
+    if (exec_capture_unbegun() == 0) { _hook_fired = _hook_fired + 1; }
     if (load64(&st + 8) == 1) {
-        ui_emit(ROLE_RED, "  [hook "); emit(event); ui_emit(ROLE_RED, "] timed out"); oprintln("");
+        note_emit_role(ROLE_RED, "  [hook "); note_emit(event); note_emit_role(ROLE_RED, "] timed out"); note_println("");
         # ⚠ 0.43.2: a TIMEOUT is its own outcome (-2), distinct from "could not spawn" (-1). They used to
         # share -1 and therefore shared a verdict, which made "the security control did not finish"
         # identical to "the security control approved". hooks_pre_tool now denies on -2.
@@ -176,8 +180,12 @@ fn _hook_run_cut(cmd, event, tool, args, args_cut) {
         ui_emit(ROLE_MUTED, "  [hook "); emit(event); ui_emit(ROLE_MUTED, "] interrupted"); ui_emit(ROLE_FAINT, " — stopped before it finished"); oprintln("");
         return 0 - 4;
     }
-    if (n > 0) {
-        ui_emit(ROLE_FAINT, "  [hook "); emit(event); ui_emit(ROLE_FAINT, "] ");
+    var kept = n;
+    while ((n > 0) && (load8(_hook_buf + n - 1) == 10)) { n = n - 1; }   # 0.63.2: its own line end, or a blank row follows the report
+    store8(_hook_buf + n, 0);
+    # 0.63.2: with no screen a report is on stderr when the hook failed: it says why. That of one that did its work stays unsaid there
+    if ((n > 0) && ((code != 0) || (out_mode() != OUT_NULL))) {
+        note_emit_role(ROLE_FAINT, "  [hook "); note_emit(event); note_emit_role(ROLE_FAINT, "] ");
         # hook output is a program's stdout — same C0 policy as every other untrusted-bytes-to-terminal path
         var i = 0;
         while (i < n) {
@@ -188,33 +196,53 @@ fn _hook_run_cut(cmd, event, tool, args, args_cut) {
             store8(_hook_buf + i, b);
             i = i + 1;
         }
-        emit(_hook_buf);
-        oprintln("");
-        if (exec_capture_total() > n) { ui_emit(ROLE_FAINT, "  (the first "); ofmt_int(n); ui_emit(ROLE_FAINT, " of "); ofmt_int(exec_capture_total()); ui_emit(ROLE_FAINT, " bytes)"); oprintln(""); }   # 0.53.3: it stopped with no mark
+        note_println(_hook_buf);
+        if (exec_capture_total() > kept) {                      # 0.53.3: it stopped with no mark
+            note_emit_role(ROLE_FAINT, "  (the first "); note_emit_int(kept); note_emit_role(ROLE_FAINT, " of "); note_emit_int(exec_capture_total());
+            note_emit_role(ROLE_FAINT, " bytes)"); note_println("");
+        }
     }
     return code;
 }
 
-# hooks_session_start / hooks_session_end: fire-and-report. A non-zero exit is announced but never fatal —
-# a session must not be unstartable because a notification script is broken.
-fn hooks_session_start() {
-    var c = config_hook_session_start();
-    if (c == 0) { return 0; }
-    if (load8(c) == 0) { return 0; }
-    if (shell_supported() == 0) { return 0; }
-    var rc = _hook_run(c, "session_start", "", "");
-    if (rc > 0) { ui_emit(ROLE_FAINT, "  [hook session_start] exited "); ofmt_int(rc); ui_emit(ROLE_FAINT, " (continuing)"); oprintln(""); }
+# _hook_say_exit: the exit code of a hook that decides nothing, when it is not 0 (0.63.2: post_tool's and session_end's were said nowhere).
+# `then` is what thoth does about it.
+fn _hook_say_exit(event, rc, then) {
+    if (rc <= 0) { return 0; }
+    note_emit_role(ROLE_FAINT, "  [hook "); note_emit_role(ROLE_FAINT, event); note_emit_role(ROLE_FAINT, "] exited ");
+    note_emit_int(rc);
+    note_emit_role(ROLE_FAINT, then); note_println("");
     return 0;
 }
 
-# 0.50.1: returns _hook_run's outcome (the exit code, -2 timed out, -1 could not run) — main.cyr ignores it; the
-# window fires this after its surface is gone and names the one outcome that would otherwise be silent there.
+# hooks_session_start / hooks_session_end: fire-and-report. A non-zero exit is announced but never fatal —
+# a session must not be unstartable because a notification script is broken.
+# hooks_session_start_set: 1 when there is a session_start hook that can run here. A surface asks before it probes and greets.
+# _hook_start_due (0.63.2): 1 until the hook has run, or was asked for and there is none. While it is due, session_end has nothing to take down: `thoth &`, ended
+# in the background before its session began, ran the second and never the first.
+var _hook_start_due = 1;
+fn hooks_session_start_set() {
+    var c = config_hook_session_start();
+    if (c != 0) { if ((load8(c) != 0) && (shell_supported() == 1)) { return 1; } }
+    _hook_start_due = 0;
+    return 0;
+}
+fn hooks_session_start() {
+    if (hooks_session_start_set() == 0) { return 0; }
+    _hook_start_due = 0;
+    _hook_say_exit("session_start", _hook_run(config_hook_session_start(), "session_start", "", ""), " (continuing)");
+    return 0;
+}
+
 fn hooks_session_end() {
+    if ((_hook_start_due == 1) && (hooks_session_start_set() == 1)) { return 0; }
     var c = config_hook_session_end();
     if (c == 0) { return 0; }
     if (load8(c) == 0) { return 0; }
     if (shell_supported() == 0) { return 0; }
-    return _hook_run(c, "session_end", "", "");
+    var rc = _hook_run(c, "session_end", "", "");
+    _hook_say_exit("session_end", rc, "");
+    return rc;
 }
 
 # hooks_pre_tool: 1 = proceed, 0 = BLOCKED by the hook. THE load-bearing event.
@@ -259,7 +287,7 @@ fn hooks_pre_tool(tool, args) {
     var rc = _hook_run(c, "pre_tool", tool, args);
     if (rc < 0) {                                           # -2 timed out / -4 stopped / -1 could not run: no answer -> DENY
         _hook_blocked = _hook_blocked + 1;
-        ui_emit(ROLE_RED, "  [hook pre_tool] BLOCKED "); note_emit_label(tool);
+        note_emit_role(ROLE_RED, "  [hook pre_tool] BLOCKED "); note_emit_label(tool);
         if (rc == (0 - 2)) { note_println(" (the hook timed out — degrading closed)"); }
         elif (rc == (0 - 4)) { note_println(" (the hook was interrupted before it answered — degrading closed)"); }   # 0.52.0 (F7)
         else { note_println(" (the hook could not be run — degrading closed)"); }
@@ -273,8 +301,8 @@ fn hooks_pre_tool(tool, args) {
     if (rc == 0) { return 1; }                              # the hook allowed it
     _hook_blocked = _hook_blocked + 1;
     # 0.45.2: the tool name is the model's (S6) — drawn through the label policy on every surface
-    ui_emit(ROLE_RED, "  [hook pre_tool] BLOCKED "); note_emit_label(tool);
-    ui_emit(ROLE_FAINT, " (exit "); ofmt_int(rc); note_println(")");
+    note_emit_role(ROLE_RED, "  [hook pre_tool] BLOCKED "); note_emit_label(tool);
+    note_emit_role(ROLE_FAINT, " (exit "); note_emit_int(rc); note_println(")");
     log_begin("hook"); log_kv_str("event", "pre_tool"); log_kv_str("tool", tool);
     log_kv_int("blocked", 1); log_commit(SK_WARN);
     return 0;
@@ -290,6 +318,6 @@ fn hooks_post_tool_cut(tool, args, args_cut) {
     if (c == 0) { return 0; }
     if (load8(c) == 0) { return 0; }
     if (shell_supported() == 0) { return 0; }
-    _hook_run_cut(c, "post_tool", tool, args, args_cut);
+    _hook_say_exit("post_tool", _hook_run_cut(c, "post_tool", tool, args, args_cut), " (continuing)");
     return 0;
 }

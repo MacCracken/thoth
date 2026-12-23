@@ -47,6 +47,12 @@ faked.** Concretely:
   existing `src/diff.cyr` is the `/write` old→new LCS diff and is **never**
   promoted into a git diff.
 
+> **Update (2026-12-22, 0.63.2): a part of a sum.** The rule above asks whether a producer has data. A sum can have some and lack some: the tokens and the
+> cost of a session whose replies did not all come with a count, or a price. **What is there is then not told as the whole.** A field a program reads (`tokens` and
+> `cost` in `--json`, `tokens` in `--events`, the editor's cost) is left out or `null`, and `uncounted` says how many replies are missing. A person loses more
+> when the figure goes, so the status bars keep it with a `+` after it, at least this much, and `/state` and `/context` say in words what it lacks.
+> `[budget]` goes on with the part: a ceiling that acts late is better than none, and it says that it does.
+
 ## Consequences
 
 - **Positive** — a new contributor adding the next producer inherits the rule:

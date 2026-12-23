@@ -238,6 +238,59 @@ fn _kc_has(word, i) {
     store8(&w + o, 0);
     return _t_count_sub(_kc_log, _kc_n, &w, o);
 }
+# _kc_said: `/compact` as typed, or 0 for the automatic one, and how often it said `says`.
+fn _kc_said(line, says) {
+    out_mode_set(OUT_RING); feed_init();
+    if (line != 0) { cmd_compact(line); } else { hoosh_compact_auto(); }
+    feed_flush_pending(); out_mode_set(OUT_NULL);
+    var n = _t_ag_feed_plain_count(says);
+    feed_init();
+    return n;
+}
+# _kc_no_room: `n` messages of `size`, and then a question so big that every one of them was left out to make room for it. It got no answer.
+fn _kc_no_room(fail_at, n, size) {
+    _kc_reset(fail_at);
+    var i = 0;
+    while (i <= n) { _kc_msg(i, size); i = i + 1; }
+    ctx_history_evict(1000000000);
+    session_history_pop_last();
+    return hoosh_compact_floor();
+}
+# what /compact does with messages that are not sent already (0.63.2)
+fn _kc_left_out() {
+    var sv_tools = _cfg_hoosh_tools;
+    var tools = 0;
+    while (tools < 2) {
+        _cfg_hoosh_tools = tools;
+        assert_eq(_kc_no_room(0, 14, 100), 14, "premise: none of 14 messages is sent any more");
+        assert_eq(_kc_said("/compact", "compacted 14 message(s) into a recap; keeping the newest 0 verbatim."), 1, "/compact says how many are kept, not how many it was asked to keep");
+        assert_eq(session_recap_covers() * 100 + hoosh_compact_floor(), 1414, "...and the recap covers the six that it would have kept: they were in neither");
+        assert_eq(_kc_has("HEAD", 13) * 10 + _hoosh_has_recap(hoosh_ctx_evicted()), 11, "...has read the last of them, and goes with the next question");
+        assert_eq(_kc_said("/compact", "already compacted to that point (0 recent messages kept)."), 1, "...and a second one has nothing to do");
+        _kc_no_room(0, 14, 100);
+        _kc_msg(14, 100); _kc_msg(15, 100);
+        assert_eq(_kc_said("/compact", "compacted 14 message(s) into a recap; keeping the newest 2 verbatim."), 1, "an exchange that came after is kept");
+        _kc_no_room(0, 4, 100);
+        assert_eq(_kc_said("/compact", "compacted 4 message(s) into a recap; keeping the newest 0 verbatim."), 1, "four messages are something to compact, when none of them is sent");
+        _kc_no_room(2, 14, 4000);
+        assert_eq(_kc_said("/compact", " The rest is as it was."), 1, "one that stops part way does not say that the rest is sent");
+        _kc_no_room(2, 14, 4000);
+        var sv_at = _cfg_hoosh_compact_at;
+        _cfg_hoosh_compact_at = 1; hoosh_compact_mark_clear(); session_add_tokens(100);
+        assert_eq(_kc_said(0, " — the rest is as it was]"), 1, "...nor does the automatic one");
+        _cfg_hoosh_compact_at = sv_at; hoosh_compact_mark_clear();
+        tools = tools + 1;
+    }
+    # without tools the byte budget leaves messages out before a question moves the floor
+    _cfg_hoosh_tools = 0;
+    _kc_reset(0);
+    var i = 0;
+    while (i < 4) { _kc_msg(i, 12000); i = i + 1; }
+    assert_eq(hoosh_ctx_evicted() * 10 + hoosh_compact_floor(), 20, "premise: two of four fit, and nothing was compacted");
+    assert_eq(_kc_said("/compact 3", "compacted 2 message(s) into a recap; keeping the newest 2 verbatim."), 1, "/compact 3 has both that do not fit in the recap");
+    _cfg_hoosh_tools = sv_tools;
+    return 0;
+}
 fn test_kept_compact() {
     test_group("a recap covers only what it was shown (hoosh.cyr, 0.56.2)");
     var sv_hist = _cfg_hoosh_history; var sv_url = _cfg_hoosh_url; var sv_at = _cfg_hoosh_compact_at; var sv_bt = _cfg_budget_tokens;
@@ -297,6 +350,20 @@ fn test_kept_compact() {
     while (i < 90) { _kc_msg(i, 100); i = i + 1; }
     assert_eq(_hoosh_history_start(HOOSH_REQ_CAP), 0, "premise: every message left is sent");
     assert_eq(_hoosh_has_recap(0), 1, "...and what came before them is still told");
+    # a second /compact that asks for less than the first one did (0.63.2)
+    _kc_reset(0);
+    i = 0;
+    while (i < 20) { _kc_msg(i, 100); i = i + 1; }
+    hoosh_compact_now(2);
+    _kc_msg(20, 100); _kc_msg(21, 100);
+    var calls = _kc_calls;
+    out_mode_set(OUT_RING); feed_init();
+    cmd_compact("/compact 6");
+    feed_flush_pending(); out_mode_set(OUT_NULL);
+    assert_eq(hoosh_compact_floor() * 100 + _kc_calls - calls, 1800, "/compact 6 after /compact 2 moves nothing back behind the recap");
+    assert_eq(_hoosh_has_recap(_hoosh_history_start(HOOSH_REQ_CAP)), 1, "...which is still sent (it was not, nor what it stands for)");
+    assert_eq(_t_ag_feed_plain_count("already compacted to that point (4 recent messages kept)."), 1, "...and says how many messages are");
+    _kc_left_out();
     # /retry after /compact
     _kc_reset(0);
     i = 0;
@@ -304,6 +371,16 @@ fn test_kept_compact() {
     hoosh_compact_now(4);
     session_rewind_to_last_user();
     assert(session_recap() != 0, "a rewind above the recap leaves it (the messages under the floor went unsent and unsaid, 0.56.0)");
+    # ...and after a question whose room was made and which got no answer (0.63.2)
+    _kc_reset(0);
+    i = 0;
+    while (i < 7) { _kc_msg(i, 100); i = i + 1; }
+    ctx_history_evict(1000000);
+    session_history_pop_last();
+    assert_eq(hoosh_compact_floor(), 6, "premise: nothing of the six messages is sent any more");
+    session_rewind_to_last_user();
+    session_history_append("user", "again", 5);
+    assert_eq(ctx_from(), 4, "/retry sends the question it asks again");
     # compact_at counts from the last one
     _kc_reset(0);
     _cfg_hoosh_compact_at = 500;
@@ -638,6 +715,53 @@ fn test_kept_env() {
     return 0;
 }
 
+fn test_kept_memory() {
+    test_group("a message there is no memory for is said not to be kept (session.cyr, 0.63.2)");
+    var sv_max = ALLOC_MAX; var sv_path = _sess_path; var sv_fail = _sess_init_failed;
+    var n = 100000;
+    var big = alloc(n + 1); memset(big, 98, n); store8(big + n, 0);
+    var sv_mode = out_mode(); out_mode_set(OUT_RING); feed_init();
+    session_reset(); session_history_clear();
+    session_history_append("user", "go", 2);
+    ALLOC_MAX = 65536;
+    assert_eq(session_history_append("assistant", big, n), 0 - 1, "a reply no memory is left for");
+    assert_streq(_kp_last(), SESS_NO_ROOM, "...has a line in its place, which the model reads too");
+    session_history_reason_last_set(big, n);
+    assert_eq(session_history_reason_len(1), 0, "...and no thinking, when there is none for that");
+    assert_eq(session_history_append("user", big, n), 0 - 1, "a message of the operator's");
+    assert_eq(session_history_append("assistant", "ok", 2), 0, "a short reply still has room");
+    ALLOC_MAX = sv_max;
+    feed_flush_pending();
+    assert_eq(_t_ag_feed_plain_count("  out of memory: this reply is not kept in the conversation. Start thoth again to free some."), 1, "...the operator is told");
+    assert_eq(_t_ag_feed_plain_count("  out of memory: this message is not kept"), 1, "...of each");
+    assert_eq(session_history_append("assistant", big, n), 0, "one there is memory for");
+    assert_eq(strlen(_kp_last()), n, "...is kept whole");
+    # a store read with too little memory is not written over
+    out_mode_set(OUT_NULL);
+    xmkdir("build/.thoth_t_kept", 0x1c0);
+    var p = "build/.thoth_t_kept/memory";
+    xunlink(p); xunlink("build/.thoth_t_kept/memory.lock");
+    session_reset(); session_history_clear();
+    assert_eq(sess_persist_init(p), 0, "premise: a fresh store binds");
+    session_history_append("user", "go", 2); session_history_append("assistant", big, n);
+    sess_persist_save();
+    session_reset(); session_history_clear();
+    ALLOC_MAX = 65536;
+    assert(sess_persist_init(p) < 0, "a store with a message there is no memory for");
+    assert_eq(sess_persist_init_failed(), SESS_BAD_READ, "...was not read whole");
+    session_history_append("user", "more", 4);
+    sess_persist_save();
+    ALLOC_MAX = sv_max;
+    session_reset(); session_history_clear();
+    assert_eq(sess_persist_init(p), 2, "...and is not written over");
+    assert_eq(strlen(_kp_last()), n, "...so the message is still there");
+    session_reset(); session_history_clear();
+    xunlink(p); xunlink("build/.thoth_t_kept/memory.lock");
+    _sess_path = sv_path; _sess_init_failed = sv_fail;
+    feed_init(); out_mode_set(sv_mode);
+    return 0;
+}
+
 fn test_kept() {
     test_kept_mend();
     test_kept_args();
@@ -646,6 +770,7 @@ fn test_kept() {
     test_kept_agents_md();
     test_kept_rewind();
     test_kept_store();
+    test_kept_memory();
     test_kept_env();
     return 0;
 }

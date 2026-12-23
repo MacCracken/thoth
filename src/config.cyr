@@ -32,7 +32,7 @@ var _cfg_hoosh_timeout_ms = 0 - 1;  # 0.44.2: [hoosh].timeout_ms — socket read
 var _cfg_hoosh_context_tokens = 0 - 1;   # 0.58.0: input tokens one request may hold; -1/absent = the model's window, at most CTX_TOKENS
 var _cfg_hoosh_prompt_cache = 1;         # 0.59.0: [hoosh].prompt_cache: 0 = off, 1 = the provider's five minutes, 2 = an hour
 var _cfg_hoosh_carry_tokens = 0 - 1;     # 0.58.0: ...of which finished turns' tool work may start a turn with; -1/absent = half, 0 = none is kept
-var _cfg_hoosh_compact_at = 0 - 1;  # 0.40.0 (T1-5): auto-compact once session tokens cross this; -1/absent = off
+var _cfg_hoosh_compact_at = 0 - 1;  # auto-compact each time this many tokens have been spent since the last compaction; -1/absent = off
 var _cfg_redact_enabled = 1;        # 0.40.0 (T1-3): [redact].enabled — DEFAULT ON (see config_redact_enabled)
 var _cfg_guard_enabled = 1;         # 0.41.0 (T2-3): [guard].enabled — DEFAULT ON (see config_guard_enabled)
 var _cfg_toolpin_enabled = 1;       # 0.42.0 (T3): [toolpin].enabled — DEFAULT ON (see config_toolpin_enabled); 0.51.0: GLOBAL-ONLY (a repo cannot switch the defence off)
@@ -379,9 +379,35 @@ var _cfg_lsource = 0;    # 0 none · 1 <dir>/.thoth/config.cyml · 3 legacy ./th
 var _cfg_lglobal_lvl = 0 - 1;
 fn _cfg_local_global_lvl() { _cfg_local_path(); return _cfg_lglobal_lvl; }
 
+# _cfg_wait_writer (0.63.2): a config that is a FIFO is read when somebody writes it, and its open waits for that past every key and every signal the
+# surface holds. So a /reload waits here first, in steps, as for the network. 1 when that was stopped: then nothing opens it.
+var _cfg_left = 0;               # 1 from there to the next /reload
+fn _cfg_wait_writer(path) {
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    if ((path == 0) || (net_poll_bound() == 0)) { return 0; }        # before a surface the signals end thoth, as they do
+    var st[256];
+    if (sys_stat(path, &st) != 0) { return 0; }
+    if ((load32(&st + STAT_MODE) & 0xF000) != 0x1000) { return 0; }
+    if (_cfg_left == 1) { return 1; }
+    var fd = sys_open(path, _fd_o_nonblock(), 0);
+    if (fd < 0) { return 0; }
+    var gen = net_poll_first();
+    var r = 0;
+    while ((r == 0) || (r == (0 - 4))) {
+        r = fd_wait_ready(fd, 0, 50);
+        if ((r != 1) && (net_poll_now() != gen)) { _cfg_left = 1; r = 1; }
+    }
+    sys_close(fd);
+    return _cfg_left;
+    #endif
+    #endif
+    return 0;
+}
 # _cfg_there: 1 when a config file is at `path`, in the directory `dir`, also one that may not be read (EACCES), which file_exists calls absent: it is
 # named and not passed over. With a home that may not be entered either (a container's user, HOME=/root) nothing says that there is one.
 fn _cfg_there(path, dir) {
+    if (_cfg_wait_writer(path) == 1) { return 1; }
     if (file_exists(path) == 1) { return 1; }
     #ifndef CYRIUS_TARGET_WIN
     #ifndef CYRIUS_TARGET_AGNOS
@@ -390,6 +416,39 @@ fn _cfg_there(path, dir) {
     #endif
     #endif
     return 0;
+}
+# _cfg_shut (0.63.2): of a file _cfg_there found: 0 when it can be read, 1 when it may not be, 2 when nothing says
+# whether there is one: its directory may not be entered, or the one a link there leads into.
+fn _cfg_shut(path) {
+    if (_cfg_wait_writer(path) == 1) { return 0; }
+    if (file_exists(path) == 1) { return 0; }
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    var st[256];
+    if (sys_stat(path, &st) != 0) { return 2; }
+    #endif
+    #endif
+    return 1;
+}
+# _cfg_same_dir (0.63.2): 1 when `dir` is the directory of the file `path`, 0 when not, -1 where nothing tells. The
+# first 16 bytes of a stat hold the device and the inode wherever thoth has one.
+fn _cfg_same_dir(dir, path) {
+    if (path == 0) { return 0; }
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    var n = strlen(path);
+    while ((n > 1) && (load8(path + n - 1) != 47)) { n = n - 1; }
+    var up = alloc(n + 1);
+    if (up == 0) { return 0; }
+    memcpy(up, path, n);
+    store8(up + n, 0);
+    var a[256];
+    var b[256];
+    if ((sys_stat(dir, &a) != 0) || (sys_stat(up, &b) != 0)) { return 0; }
+    return memeq(&a, &b, 16);
+    #endif
+    #endif
+    return 0 - 1;
 }
 # _cfg_global_path: `$HOME/.thoth/config.cyml` if it exists, else 0.
 fn _cfg_global_path() {
@@ -412,6 +471,7 @@ var CFG_SAME_CAP = 32768;
 fn _cfg_same_bytes(a, b) { return _cfg_same_bytes_cap(a, b, CFG_SAME_CAP); }
 fn _cfg_same_bytes_cap(a, b, cap) {
     if ((a == 0) || (b == 0)) { return 0; }
+    if ((_cfg_wait_writer(a) == 1) || (_cfg_wait_writer(b) == 1)) { return 0; }
     var ba = alloc(cap);
     var na = file_read_all(a, ba, cap);
     if ((na < 0) || (na >= cap)) { return 0; }
@@ -473,16 +533,37 @@ fn _cfg_foreign(path) {
     return 0;
 }
 
+# _cfg_closed (0.63.2): the file the walk passed because nothing says whether it is there, while another project's is
+# used, or 0. `sudo thoth` leaves a `.thoth` that others may not enter (0700), with its checkpoints and no config.
+var _cfg_closed = 0;
+# _cfg_walk_end: with no other one found, that is the project's file.
+fn _cfg_walk_end() {
+    if ((_cfg_closed != 0) && (_cfg_lpath_c == 0)) {
+        _cfg_lpath_c = _cfg_closed; _cfg_lsource = 1;
+        _cfg_closed = 0;
+    }
+    return _cfg_lpath_c;
+}
 fn _cfg_local_path() {
     if (_cfg_lpath_done == 1) { return _cfg_lpath_c; }
     _cfg_lpath_done = 1;
+    _cfg_closed = 0;
     _cfg_lpath_c = 0;
     _cfg_lsource = 0;
     _cfg_lglobal_lvl = 0 - 1;
     var lvl = 0;
     while (lvl < 40) {
-        var cand = _cfg_join2(_cfg_updir(lvl, _cfg_walk_dir), "config.cyml");
-        if (file_exists(cand) == 1) {
+        var dir = _cfg_updir(lvl, _cfg_walk_dir);
+        var cand = _cfg_join2(dir, "config.cyml");
+        if (_cfg_there(cand, dir) == 1) {
+            # 0.63.2: a project's file that may not be read is its layer all the same: the walk ends here and the file
+            # is named. It was passed over, its denies with it, and /state said there was none. The global one, met
+            # from below, is the global, also when it may not be read or is too long to compare below.
+            var shut = _cfg_shut(cand);
+            # What the walk ends at may still leave ./thoth.cyml the project's (`break`), but not where this directory
+            # has a config.cyml of its own: in the home itself, and beside a project's copy of the global one.
+            var home = _cfg_same_dir(dir, _cfg_global_path());
+            if (home == 1) { _cfg_lglobal_lvl = lvl; if (lvl == 0) { return _cfg_walk_end(); } break; }
             # 0.45.3: the limitation above, closed for the case that matters. From `~/Repos/<x>` with no nearer
             # config the walk reached `../../.thoth/config.cyml` — the GLOBAL file — and named it as the local layer
             # too (`config ../../.thoth/config.cyml + /home/x/.thoth/config.cyml — local wins per key`). A candidate
@@ -491,20 +572,30 @@ fn _cfg_local_path() {
             # walk ends here, because nothing above $HOME's own config is this project's. Identity by bytes, not by
             # path: the floor still has no realpath/getcwd, and $PWD is display-grade (see project_root_display).
             # The LEVEL is recorded for the root walk, which has no bytes of its own to go by.
-            if (_cfg_same_bytes(cand, _cfg_global_path()) == 1) { _cfg_lglobal_lvl = lvl; return 0; }
-            if (_cfg_foreign(cand) == 0) {
-                _cfg_lpath_c = cand; _cfg_lsource = 1;
-                return _cfg_lpath_c;
+            if (_cfg_same_bytes(cand, _cfg_global_path()) == 1) {
+                _cfg_lglobal_lvl = lvl;
+                if ((lvl == 0) || (home == 0)) { return _cfg_walk_end(); }
+                break;
             }
-            _cfg_foreign_path = cand;
+            var whose = cand;
+            if (shut == 2) { whose = dir; }
+            if (_cfg_foreign(whose) == 0) {
+                if ((shut == 2) && ((_cfg_in_use_here() == 0) || (_cfg_same_str(_cfg_lo_from, cand) == 0))) {
+                    if (_cfg_closed == 0) { _cfg_closed = cand; }
+                } else {                                      # ...but one that was read here stays the project's
+                    _cfg_lpath_c = cand; _cfg_lsource = 1;
+                    return _cfg_lpath_c;
+                }
+            }
+            elif (shut < 2) { _cfg_foreign_path = cand; }     # what is behind another's closed door, nobody knows
         }
         lvl = lvl + 1;
     }
-    if (file_exists(CONFIG_PATH) == 1) {
+    if (_cfg_there(CONFIG_PATH, ".") == 1) {
         if (_cfg_foreign(CONFIG_PATH) == 0) { _cfg_lpath_c = CONFIG_PATH; _cfg_lsource = 3; }
         else { _cfg_foreign_path = CONFIG_PATH; }
     }
-    return _cfg_lpath_c;
+    return _cfg_walk_end();
 }
 
 # config_path: the config file a message should NAME — the local layer when there is one, else the
@@ -530,6 +621,7 @@ fn config_local_path() { return _cfg_local_path(); }
 # operator created the .thoth/config.cyml that /state had just told them to create — the cache made the
 # advice unfollowable without a restart.
 fn config_path_recheck() {
+    _cfg_left = 0;
     _cfg_path_c = 0; _cfg_source = 0;
     _cfg_gpath_done = 0; _cfg_gpath_c = 0;      # 0.43.3: BOTH layers re-resolve, or /reload sees a stale pair
     _cfg_lpath_done = 0; _cfg_lpath_c = 0; _cfg_lsource = 0; _cfg_lglobal_lvl = 0 - 1;
@@ -539,6 +631,7 @@ fn config_path_recheck() {
 # config_source: 0 = none · 1 = a local .thoth/config.cyml · 2 = the GLOBAL ~/.thoth/config.cyml only
 # · 3 = the legacy ./thoth.cyml. Describes the file config_path() names, not the whole layered set.
 fn config_source() { config_path(); return _cfg_source; }
+fn config_left() { return _cfg_left; }
 
 # config_root: the resolved `.thoth/` home dir (cstr) or 0 (none) — for /state.
 fn config_root() { return _thoth_root_resolve(); }
@@ -665,6 +758,21 @@ fn _cfg_bool(pairs, key, dflt) {
     return dflt;
 }
 
+# _cfg_switch (0.63.2): _cfg_bool for the setting `name` ("shell.enabled"). A value that is neither true nor false was
+# taken as the default without a word.
+fn _cfg_switch(pairs, name, dflt) {
+    var key = name + strchr(name, 46) + 1;                        # no dot is -1: the whole name
+    var v = 0;
+    if (pairs != 0) { v = bayan_toml_get_by_cstr(pairs, key); }
+    if (v != 0) {
+        if ((str_eq_cstr(v, "true") == 0) && (str_eq_cstr(v, "false") == 0)) {
+            if (dflt == 1) { _cfg_note_why(name, " (neither true nor false; taken as true)"); }
+            else { _cfg_note_why(name, " (neither true nor false; taken as false)"); }
+        }
+    }
+    return _cfg_bool(pairs, key, dflt);
+}
+
 # --- LAYERED LOOKUP (0.43.3): local over global ---------------------------------
 #
 # Config is TWO files now: `~/.thoth/config.cyml` is the base and the nearest `.thoth/config.cyml`
@@ -691,10 +799,9 @@ fn _cfg2_str(l, g, key) {
     if (v != 0) { return v; }
     return _cfg_str(g, key);
 }
-fn _cfg2_bool(l, g, key, dflt) {
-    if (_cfg_has(l, key) == 1) { return _cfg_bool(l, key, dflt); }
-    if (_cfg_has(g, key) == 1) { return _cfg_bool(g, key, dflt); }
-    return dflt;
+fn _cfg2_bool(l, g, name, dflt) {
+    if (_cfg_has(l, name + strchr(name, 46) + 1) == 1) { return _cfg_switch(l, name, dflt); }
+    return _cfg_switch(g, name, dflt);
 }
 fn _cfg2_int(l, g, key) {
     if (_cfg_has(l, key) == 1) { return _cfg_int(l, key); }
@@ -714,12 +821,12 @@ fn _cfg2_int_global_only(l, g, key, label) {
 # _cfg2_bool_global_only (0.51.0): a BOOL authority key — read from the global layer only; a local layer that
 # names it is reported as suppressed (unless it names the global's own value — the _cfg2_str_global_only rule).
 fn _cfg2_bool_global_only(l, g, key, label, dflt) {
-    var gv = _cfg_bool(g, key, dflt);
+    var gv = _cfg_switch(g, label, dflt);
     if (_cfg_has(l, key) == 1) {
         var lv = _cfg_bool(l, key, dflt);
         var same = 0;
         if ((lv == gv) && (_cfg_has(g, key) == 1)) { same = 1; }
-        if (same == 0) { _cfg_note_suppressed(label); }
+        if (same == 0) { _cfg_note_suppressed(label); } else { _cfg_switch(l, label, dflt); }
     }
     return gv;
 }
@@ -729,10 +836,10 @@ fn _cfg2_bool_global_only(l, g, key, label, dflt) {
 # value that moves the switch the other way is ignored and named. A clone could switch [guard] (injection marking) and
 # [redact] (secret scrubbing) OFF, and [subagent] ON (which multiplies spend) — the defences exist for the clone's own
 # content, and "a local layer may only tighten what the operator's global config grants" is 0.52.6's rule.
-fn _cfg2_bool_safe(l, g, key, label, dflt, safe) {
-    var gv = _cfg_bool(g, key, dflt);
-    if (_cfg_has(l, key) == 0) { return gv; }
-    var lv = _cfg_bool(l, key, dflt);
+fn _cfg2_bool_safe(l, g, name, label, dflt, safe) {
+    var gv = _cfg_switch(g, name, dflt);
+    if (_cfg_has(l, name + strchr(name, 46) + 1) == 0) { return gv; }
+    var lv = _cfg_switch(l, name, dflt);
     if (lv == gv) { return gv; }
     if (lv == safe) { return lv; }
     _cfg_note_suppressed(label);
@@ -1207,6 +1314,7 @@ fn config_alias_lookup(name) {
 # CMD_UNKNOWN_SLASH path is byte-identical to a build with no [alias] support).
 fn config_alias_count() { return _alias_n; }
 
+var _shell_glob_over = 0;        # 1 when one of the two loads below left a pattern out (0.63.2)
 # _shell_glob_table_load: fill `tbl` (SHELL_GLOB_MAX cstr slots) from a [shell.deny]/[shell.allow]
 # section's pairs, taking each pair's VALUE as the glob pattern (the key is an arbitrary label).
 # Blank values are skipped; the table caps at SHELL_GLOB_MAX. Returns the count. Same section-of-
@@ -1225,6 +1333,7 @@ fn _shell_glob_table_load(pairs, tbl) {
                 c = c + 1;
             }
         }
+        else { _shell_glob_over = 1; }
         i = i + 1;
     }
     return c;
@@ -1248,6 +1357,7 @@ fn _shell_glob_array_load(arr, tbl) {
                 c = c + 1;
             }
         }
+        else { _shell_glob_over = 1; }
         i = i + 1;
     }
     return c;
@@ -1450,11 +1560,15 @@ fn _shell_globs_load2(sh_l, lo, sh_g, gl) {
     # DELETING the operator's deny-list — precisely the inversion ADR-0019 forbids ("a deny only removes
     # authority, so merging can only tighten"). Filling from the trusted side first makes the overflow
     # drop LOCAL entries, which is the fail-safe direction, and the drop is announced rather than silent.
+    var most = " (more than 64 patterns; the rest ignored)";
+    _shell_glob_over = 0;
     var dn = _shell_glob_decl(sh_g, gl, "deny", _shell_deny);
     if (dn < 0) { dn = 0; }
+    if (_shell_glob_over == 1) { _cfg_note_why("shell.deny", most); }
+    _shell_glob_over = 0;
     var ln = _shell_glob_decl(sh_l, lo, "deny", _shell_scratch);
     if (ln < 0) { ln = 0; }
-    var dropped = 0;
+    var dropped = _shell_glob_over;
     var i = 0;
     while (i < ln) {
         var g = load64(_shell_scratch + i * 8);
@@ -1479,12 +1593,14 @@ fn _shell_globs_load2(sh_l, lo, sh_g, gl) {
     # below called that "allows nothing"; the verdict disagreed), and `allow = ["*"]` did the same by replacement.
     # A local list can now only NARROW: an empty or absent one adds no filter and removes none.
     if (_shell_allow_loc == 0) { _shell_allow_loc = alloc(SHELL_GLOB_MAX * 8); }
+    _shell_glob_over = 0;
     var an = _shell_glob_decl(sh_g, gl, "allow", _shell_allow);
     if (an < 0) { an = 0; }
     _shell_allow_n = an;
     var lan = _shell_glob_decl(sh_l, lo, "allow", _shell_allow_loc);
     if (lan < 0) { lan = 0; }
     _shell_allow_loc_n = lan;
+    if (_shell_glob_over == 1) { _cfg_note_why("shell.allow", most); }
     return 0;
 }
 
@@ -1533,7 +1649,7 @@ fn _shell_globs_load(shell, sections) {
 # So every key in a known table is checked against that table's inventory, and every unknown one is
 # COLLECTED and ANNOUNCED. This is a spell-checker, not a validator: it never refuses to load, never
 # changes a value, and an unknown key still behaves exactly as before. It only breaks the silence.
-var CFG_UNKNOWN_MAX = 16;
+var CFG_UNKNOWN_MAX = 48;    # 0.63.2: was 16. The seventeen on/off settings may be told of here as well
 var _cfg_unknown = 0;        # CFG_UNKNOWN_MAX cstr ptrs ("<section>.<key>")
 var _cfg_unknown_n = 0;
 fn config_unknown_count() { return _cfg_unknown_n; }
@@ -1662,6 +1778,40 @@ fn _cfg_note_unknown(what) {
     return 0;
 }
 
+# _cfg_note_why (0.63.2): "<name><why>" among them.
+fn _cfg_note_why(name, why) {
+    var cap = strlen(name) + strlen(why) + 1;
+    var out = alloc(cap);
+    if (out == 0) { return 0; }
+    store8(out + _append_cstr_cap(out, _append_cstr_cap(out, 0, cap, name), cap, why), 0);
+    return _cfg_note_unknown(out);
+}
+# _cfg_scan_twice (0.63.2): a setting that is set twice in table `nm` has lost one of its values, every pattern of a
+# `deny` with it. In [shell.deny] and [shell.allow] a name is only a label, and in [alias] the first is read. A key is
+# compared with the 256 after it, for the reason below.
+fn _cfg_scan_twice(nm, pairs) {
+    if ((streq(nm, "shell.deny") == 1) || (streq(nm, "shell.allow") == 1)) { return 0; }
+    var why = " (set twice; only the last is read)";
+    if (streq(nm, "alias") == 1) { why = " (set twice; only the first is read)"; }
+    var n = vec_len(pairs);
+    var j = 0;
+    while (j < n) {
+        var key = bayan_toml_pair_key(vec_get(pairs, j));
+        var twice = 0;
+        var e = j + 1;
+        while ((e < n) && (e <= j + 256) && (twice == 0)) {
+            twice = str_eq(bayan_toml_pair_key(vec_get(pairs, e)), key);
+            e = e + 1;
+        }
+        if (twice == 1) {
+            var k = str_cstr(key);
+            if (_cfg_known_key(nm, k) == 1) { _cfg_note_why(_cfg_join_dot(nm, k), why); }
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+
 # _cfg_scan_unknown: walk every section/key of ONE parsed layer and note what is not recognised.
 #
 # ⚠ 0.44.3 — THE ROOT SECTION IS NOT A TABLE. bayan's TOML parser returns an unnamed section holding
@@ -1704,13 +1854,16 @@ fn _cfg_scan_unknown(sections) {
             # 0.53.3 (W-11): every reader takes the FIRST [shell], so a second one's allow and deny were dropped without a
             # word. Compared against the first 256 tables only: a hostile file holds 100,000.
             var e = 0;
+            var read = 1;
             while ((e < i) && (e < 256)) {
                 if (streq(str_cstr(bayan_toml_section_name(vec_get(sections, e))), nm) == 1) {
                     _cfg_note_unknown(_cfg_join_dot(nm, "* (a repeated table; only the first is read)"));
                     e = i;
+                    read = 0;
                 }
                 e = e + 1;
             }
+            if (read == 1) { _cfg_scan_twice(nm, pairs); }
         }
         i = i + 1;
     }
@@ -1789,6 +1942,15 @@ fn _cfg_scan_str(b, p, n, one) {
     return 0 - 1 - at;
 }
 
+# _cfg_name_byte: 1 for a byte of a bare name, the dot that joins two of them included.
+fn _cfg_name_byte(c) {
+    if (((c >= 48) && (c <= 57)) || ((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122))) { return 1; }
+    if ((c == 95) || (c == 45) || (c == 46)) { return 1; }
+    return 0;
+}
+
+fn _cfg_quote(c) { if ((c == 34) || (c == 39)) { return 1; } return 0; }
+
 # _cfg_key_line: 1 when the line at p starts `name =`. Inside an array that is the next setting, and not an element.
 fn _cfg_key_line(b, p, n) {
     var any = 0;
@@ -1796,7 +1958,7 @@ fn _cfg_key_line(b, p, n) {
         var c = load8(b + p);
         if (c == 61) { return any; }
         if ((c == 32) || (c == 9)) { p = p + 1; }
-        elif (((c >= 48) && (c <= 57)) || ((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122)) || (c == 95) || (c == 45) || (c == 46)) { any = 1; p = p + 1; }
+        elif (_cfg_name_byte(c) == 1) { any = 1; p = p + 1; }
         elif ((c == 34) || (c == 39)) {
             p = _cfg_scan_str(b, p, n, 0);
             if (p < 0) { return 0; }
@@ -1846,18 +2008,422 @@ fn _cfg_scan_nest(b, p, n) {
     return p;
 }
 
-# _cfg_open_at: where in the header the first string or array that never closes begins, or -1 (bayan_toml_parse's walk). One left open over
-# lines ends at the next `"""` there is, the opening one of a later string, whose own last one then stands where a name belongs. No name
-# begins with three quotes: that is damage as well, and _cfg_open_name is 1 for it.
-var _cfg_open_name = 0;
+# --- what else bayan drops without a word (0.63.2) ----------------------------------------------------------------
+# Two items of a list with no comma between them are one pattern that matches nothing, a line with no `=` is skipped,
+# and so is what follows a value on its line. Where a setting or an item is lost for certain the file is damaged, as
+# with what never closes. Text that sets nothing is told among the keys thoth does not know, and thoth goes on. What
+# bayan reads as it was meant is not mentioned, valid TOML or not.
+var CFG_D_OPEN = 0;              # a string or an array that never closes
+var CFG_D_THREE = 1;             # three quotes where a name belongs
+var CFG_D_COMMA = 2;             # an item of a list with no comma behind it
+var CFG_D_EQ = 3;                # a setting with no `=`
+var CFG_D_HEAD = 4;              # a table's name with no `[`: its settings go to the table above
+var CFG_D_LIST = 5;              # a list with no `[`: only its first item is read
+var CFG_D_TAIL = 6;              # a setting or an item behind a value, or behind a table's name
+var CFG_D_LINE = 7;              # a setting in the unquoted value before it, or in a table's name
+var CFG_D_ITEM = 8;              # an item outside a list
+var CFG_D_SLASH = 9;             # a backslash that takes in the next line
+var CFG_D_STRAY = 10;            # `==`, `=>`
+var CFG_D_CURLY = 11;            # a typographic quote, which quotes nothing
+var CFG_D_DASH = 12;             # `---` above the settings, or the `[[entries]]` that CYML splits at as well
+var CFG_D_NUL = 13;              # a NUL byte, which ends the text it stands in
+var CFG_D_SPACE = 14;            # a no-break space or its like, which is text to bayan, beside a quote or a bracket
+var _cfg_open_kind = 0;          # which of them _cfg_open_at stopped at
+var _cfg_open_sets = 0;          # 1 when it passed a setting
+var _cfg_odd_n = 0;              # how many lines it passed that set nothing, or have text behind what they set,
+var _cfg_odd_at = 0;             # ...where the first of them stands,
+var _cfg_odd_what = 0;           # ...and what it has: 0 no setting, 1 text behind a value, 2 behind a table's name
+
+# _cfg_curly: 1 when a typographic quote stands at p (U+2018 to U+201F).
+fn _cfg_curly(b, p, n) {
+    if (p + 2 >= n) { return 0; }
+    if (((load8(b + p) & 255) != 0xE2) || ((load8(b + p + 1) & 255) != 0x80)) { return 0; }
+    var c = load8(b + p + 2) & 255;
+    if ((c >= 0x98) && (c <= 0x9F)) { return 1; }
+    return 0;
+}
+# _cfg_opens: 1 when a quote of any sort or a bracket stands at p.
+fn _cfg_opens(b, p, n) {
+    if (p >= n) { return 0; }
+    var c = load8(b + p);
+    if ((_cfg_quote(c) == 1) || (c == 91) || (c == 123)) { return 1; }
+    return _cfg_curly(b, p, n);
+}
+# _cfg_space: how many bytes a space at p has that looks like a blank and is text to bayan: a no-break one, one of no
+# width, the wide one of CJK text. 0 when there is none.
+fn _cfg_space(b, p, n) {
+    if (p + 1 >= n) { return 0; }
+    var c = ((load8(b + p) & 255) << 8) | (load8(b + p + 1) & 255);
+    if (c == 0xC2A0) { return 2; }
+    if (p + 2 >= n) { return 0; }
+    c = (c << 8) | (load8(b + p + 2) & 255);
+    if ((c == 0xE280AF) || (c == 0xE38080) || (c == 0xEFBBBF) || ((c >= 0xE28080) && (c <= 0xE2808F))) { return 3; }
+    return 0;
+}
+# _cfg_past_space: behind such a space at p and the blanks around it, the byte `m` among them, or p when there is none.
+fn _cfg_past_space(b, p, n, m) {
+    var w = _cfg_space(b, p, n);
+    if (w == 0) { return p; }
+    while (w > 0) {
+        p = p + w;
+        w = _cfg_space(b, p, n);
+        if ((w == 0) && (p < n)) { w = _cfg_only(b, p, p + 1, m); }
+    }
+    return p;
+}
+# _cfg_space_opens: 1 when one stands at p and hides the quote or the bracket behind it. _cfg_space_ends: 1 when one
+# stands behind an item of a list, and then its end or the next one.
+fn _cfg_space_opens(b, p, n, m) {
+    var t = _cfg_past_space(b, p, n, m);
+    if (t == p) { return 0; }
+    return _cfg_opens(b, t, n);
+}
+fn _cfg_space_ends(b, p, n) {
+    var t = _cfg_past_space(b, p, n, 10);
+    if ((t == p) || (t >= n)) { return 0; }
+    var c = load8(b + t);
+    if ((c == 44) || (c == 93) || (c == 35)) { return 1; }
+    return _cfg_opens(b, t, n);
+}
+# _cfg_quote_next: 1 when the next thing at p is a quote.
+fn _cfg_quote_next(b, p, n) {
+    p = _cfg_blanks(b, p, n);
+    if (p >= n) { return 0; }
+    return _cfg_quote(load8(b + p));
+}
+# _cfg_only: 1 when b[p, e) holds nothing but blanks and the byte `m`.
+fn _cfg_only(b, p, e, m) {
+    while (p < e) {
+        var c = load8(b + p);
+        if ((c != m) && (c != 32) && (c != 9) && (c != 13)) { return 0; }
+        p = p + 1;
+    }
+    return 1;
+}
+
+# _cfg_name_to: the name in b[p, e) as bayan joins it, near enough to look it up: without its blanks and quotes. `dst`
+# has 64 bytes, and a longer one ends at a whole character.
+fn _cfg_name_to(dst, b, p, e) {
+    var o = 0;
+    while ((p < e) && (o < 63)) {
+        var c = load8(b + p);
+        if ((c != 32) && (c != 9) && (_cfg_quote(c) == 0)) { store8(dst + o, c); o = o + 1; }
+        p = p + 1;
+    }
+    while ((p < e) && (o > 0) && ((load8(b + p) & 0xC0) == 0x80)) { p = p - 1; o = o - 1; }
+    store8(dst + o, 0);
+    return o;
+}
+# _cfg_name_end: where the name at p ends, bare or quoted.
+fn _cfg_name_end(b, p, n) {
+    if (p < n) { if (_cfg_quote(load8(b + p)) == 1) { return _cfg_scan_str(b, p, n, 1); } }
+    while (p < n) {
+        if (_cfg_name_byte(load8(b + p)) == 0) { return p; }
+        p = p + 1;
+    }
+    return p;
+}
+# _cfg_key_here: 1 when b[p, e) is the name of a setting thoth knows in `table`.
+fn _cfg_key_here(b, p, e, table) {
+    var w[64];
+    _cfg_name_to(&w, b, p, e);
+    if (_cfg_known_key(table, &w) == 1) { return 1; }
+    return 0;
+}
+
+# _cfg_mark_quote: 1 when a mark that may have been meant for a comma stands at p, and behind blanks a quote: the key
+# beside it, or Shift held on from the quote. With no blank it may be text inside quotes: `"*cat "./x"*"`.
+fn _cfg_mark_quote(b, p, e) {
+    if (strchr("./<>:|", load8(b + p)) < 0) { return 0; }
+    if (_cfg_blanks(b, p + 1, e) == p + 1) { return 0; }
+    return _cfg_quote_next(b, p + 1, e);
+}
+# _cfg_list_at: where in the closed list b[p, e) an item ends that has no comma behind it, or where a typographic quote
+# opens one, or -1. bayan splits at commas alone and takes the outer quotes off what is between: `"a" "b"` is the one
+# pattern `a" "b`, and so is `"a". "b"`. An item with quotes inside its own, `"*echo "x"*"`, comes out as it was meant.
+fn _cfg_list_at(b, p, e) {
+    var st = 0;                  # 0 before an item, 1 behind a quoted or bracketed one, 2 in bare text, 3 below it
+    var q = 0;                   # the quote the item began with, or 0
+    var last = p;                # its last byte so far
+    var deep = 0;                # in how many lists or inline tables of its own
+    p = p + 1;
+    while (p < e) {
+        var c = load8(b + p);
+        var to = p + 1;
+        var bad = 0;
+        if (c == 35) { to = _cfg_eol(b, p, e); }
+        elif (_cfg_quote(c) == 1) { to = _cfg_scan_str(b, p, e, 0); }
+        if (c == 10) { if ((deep == 0) && (st == 2)) { st = 3; } }
+        elif ((c == 35) || (c == 32) || (c == 9) || (c == 13)) { }
+        elif (deep > 0) {
+            if ((c == 91) || (c == 123)) { deep = deep + 1; }
+            elif ((c == 93) || (c == 125)) { deep = deep - 1; last = p; }
+        }
+        elif ((c == 44) || (c == 93)) {
+            if ((st > 1) && (q != 0) && (load8(b + last) != q)) { bad = 1; }              # `"a"x`: it keeps its quotes
+            st = 0;
+            q = 0;
+        }
+        else {
+            if (st == 0) {
+                if (_cfg_curly(b, p, e) == 1) { _cfg_open_kind = CFG_D_CURLY; return p; }
+                if (_cfg_space_opens(b, p, e, 10) == 1) { _cfg_open_kind = CFG_D_SPACE; return p; }
+                st = 2;
+                if (_cfg_quote(c) == 1) { st = 1; q = c; }
+                if ((c == 91) || (c == 123)) { st = 1; }
+            }
+            elif (st == 3) { bad = 1; }
+            elif ((st == 1) && (_cfg_space_ends(b, p, e) == 1)) { _cfg_open_kind = CFG_D_SPACE; return p; }
+            elif ((st == 1) && ((_cfg_quote(c) == 1) || (c == 59) || (p > last + 1))) { bad = 1; }
+            elif ((st == 1) && (_cfg_mark_quote(b, p, e) == 1)) { bad = 1; }
+            else { st = 2; }
+            if ((c == 91) || (c == 123)) { deep = 1; }
+            if (bad == 0) { last = to - 1; }
+        }
+        if (bad == 1) { _cfg_open_kind = CFG_D_COMMA; return last; }
+        p = to;
+    }
+    return 0 - 1;
+}
+
+# _cfg_scan_bare: over the unquoted value at p (_toml_parse_value_a's last branch), or -1 - at. In an open `"` a
+# backslash takes in the byte behind it, the end of the line too.
+fn _cfg_scan_bare(b, p, n) {
+    var q = 0;
+    while (p < n) {
+        var c = load8(b + p);
+        if (c == 10) { return p; }
+        if (q == 0) {
+            if ((c == 35) || (c == 44) || (c == 125)) { return p; }
+            if (_cfg_quote(c) == 1) { q = c; }
+        }
+        elif (c == q) { q = 0; }
+        elif ((c == 92) && (q == 34) && (p + 1 < n)) {
+            p = p + 1;
+            if (load8(b + p) == 10) {
+                var t = _cfg_blanks(b, p + 1, n);
+                if (t < n) { c = load8(b + t); } else { c = 10; }
+                if ((c != 10) && (c != 13) && (c != 35)) { _cfg_open_kind = CFG_D_SLASH; return 0 - 1 - (p - 1); }
+            }
+        }
+        p = p + 1;
+    }
+    return p;
+}
+
+# _cfg_sets: 1 when b[p, e) begins with a setting thoth knows in `table`, and its `=`.
+fn _cfg_sets(b, p, e, table) {
+    var to = _cfg_name_end(b, p, e);
+    if (to <= p) { return 0; }
+    var eq = _cfg_blanks(b, to, e);
+    if (eq >= e) { return 0; }
+    if (load8(b + eq) != 61) { return 0; }
+    return _cfg_key_here(b, p, to, table);
+}
+# _cfg_line_missing: where in the unquoted value b[p, e) of a setting in `table` the next one begins, for want of a line
+# break (`timeout_ms = 1000 deny = [...]`), or -1. Not where any word is a name ([alias]).
+fn _cfg_line_missing(b, p, e, table) {
+    if (_cfg_known_key(table, "") != 0) { return 0 - 1; }
+    while (p < e) {
+        var c = load8(b + p);
+        p = p + 1;
+        if ((c == 32) || (c == 9) || (c == 59)) { if (_cfg_sets(b, p, e, table) == 1) { return p; } }
+    }
+    return 0 - 1;
+}
+
+# _cfg_tail: what stands at p up to the end of the line, behind a value in `table` that begins with `v`, or behind the
+# table's name (`v` 0). bayan drops it all: 0 nothing but marks, 1 words, or the kind of damage when a setting or an
+# item goes with it.
+fn _cfg_tail(b, p, n, v, table) {
+    var t = p;                                                    # past the marks
+    var comma = 0;
+    var c = 32;
+    while ((c == 44) || (c == 32) || (c == 9) || (c == 13) || (c == 93) || (c == 125) || (c == 41)) {
+        if (c == 44) { comma = 1; }
+        if (t >= n) { return 0; }
+        c = load8(b + t);
+        t = t + 1;
+    }
+    t = t - 1;
+    if ((c == 10) || (c == 35)) { return 0; }
+    var e = t;                                                    # the end of it: of the line, or a comment
+    var last = 0;                                                 # its last byte
+    var again = 0;                                                # 1 when the quote of the value stands in it
+    var open = 0;                                                 # a quote that closes no more on this line, nor does
+    # ...a later one of its kind: that is not looked for again
+    var d = c;
+    while ((e < n) && (d != 10) && (d != 35)) {
+        if ((d != 32) && (d != 9) && (d != 13)) { last = d; }
+        if (d == v) { again = 1; }
+        var x = 0;
+        if ((_cfg_quote(d) == 1) && (d != open)) {                                       # a `#` in a string is none
+            x = _cfg_scan_str(b, e, n, 1);
+            if (x < 0) { open = d; }
+        }
+        if (x > 0) { e = x; } else { e = e + 1; }
+        if (e < n) { d = load8(b + e); }
+    }
+    if (c == 59) {                                                                       # it begins a comment elsewhere
+        if (_cfg_only(b, t, e, 59) == 1) { return 0; }
+        if (_cfg_sets(b, _cfg_blanks(b, t + 1, e), e, table) == 1) { return CFG_D_TAIL; }
+        return 1;
+    }
+    if ((_cfg_quote(c) == 1) && (_cfg_only(b, t, e, c) == 1)) { return 1; }              # quotes with nothing in them
+    if (_cfg_key_line(b, t, n) == 1) { return CFG_D_TAIL; }
+    if (v == 0) { return 1; }
+    var item = _cfg_quote(c);
+    if ((c == 91) || (c == 123)) { item = _cfg_quote_next(b, t + 1, n); }
+    if ((last == 93) && (v != 91) && ((item == 1) || (comma == 1))) { return CFG_D_LIST; }
+    if (item == 1) { return CFG_D_TAIL; }
+    if ((t == p) && (again == 1) && (c != 47)) { return CFG_D_TAIL; }                    # `"say "hi" to"`
+    return 1;
+}
+
+# _cfg_like_value: 1 when what stands at p could be a value: a quote, a bracket, a digit, true, false, or a colon
+# before one.
+fn _cfg_like_value(b, p, n) {
+    if (p >= n) { return 0; }
+    var c = load8(b + p);
+    if ((_cfg_quote(c) == 1) || (c == 91) || (c == 123) || (c == 58) || ((c >= 48) && (c <= 57))) { return 1; }
+    var w[64];
+    _cfg_name_to(&w, b, p, _cfg_name_end(b, p, n));
+    if ((streq(&w, "true") == 1) || (streq(&w, "false") == 1)) { return 1; }
+    return 0;
+}
+# _cfg_no_eq: what the line at `line` is, whose name ends at p and has no `=`. bayan drops it: 0 nothing but marks, 1
+# words, or the kind of damage when it is a setting of thoth's in `table`, the name of a table of thoth's, or an item
+# of a list.
+fn _cfg_no_eq(b, line, p, n, table) {
+    var c = load8(b + line);
+    var f = 10;                                                   # the byte behind the name
+    if (p < n) { f = load8(b + p); }
+    if ((c == 93) || (c == 125) || (c == 44)) {                   # `], "b"]`
+        var t = _cfg_tail(b, line, n, 91, table);
+        if (t > 1) { return CFG_D_ITEM; }
+        return t;
+    }
+    if (c == 45) {
+        if ((p == line + 3) && ((f == 10) || (f == 13))) {        # a `---` behind a byte order mark cuts nothing off
+            if ((load8(b + line + 1) == 45) && (load8(b + line + 2) == 45)) { return 0; }
+        }
+        return 1;
+    }
+    if (f == 93) {
+        var w[64];
+        _cfg_name_to(&w, b, line, p);
+        if (_cfg_known_key(&w, "") >= 0) { return CFG_D_HEAD; }
+    }
+    var e = _cfg_name_end(b, line, n);
+    if ((e > line) && (_cfg_known_key(table, "") == 1)) {         # any word is a name here ([alias]): what is not
+        e = _cfg_blanks(b, e, n);                                 # ...`name "text"` and no more is prose
+        if (e < n) { if (load8(b + e) == 58) { e = e + 1; } }
+        if (_cfg_quote_next(b, e, n) == 1) {
+            e = _cfg_blanks(b, e, n);
+            var q = _cfg_scan_str(b, e, n, 0);
+            if (q > 0) { if (_cfg_tail(b, q, n, load8(b + e), table) == 0) { return CFG_D_EQ; } }
+        }
+    }
+    elif ((e > line) && (_cfg_key_here(b, line, e, table) == 1)) {
+        if (_cfg_like_value(b, _cfg_blanks(b, e, n), n) == 1) { return CFG_D_EQ; }
+    }
+    if (_cfg_quote(c) == 0) { return 1; }
+    if ((f == 44) || (f == 93) || (_cfg_quote(f) == 1) || (f == 10) || (f == 13) || (f == 35)) { return CFG_D_ITEM; }
+    return 1;
+}
+
+# _cfg_brace_items: 1 when the braces at p hold items and no settings: `{"a", "b"}`, a list elsewhere, is one text here.
+fn _cfg_brace_items(b, p, e) {
+    if (_cfg_quote_next(b, p + 1, e) == 0) { return 0; }
+    p = _cfg_scan_str(b, _cfg_blanks(b, p + 1, e), e, 0);
+    if (p < 0) { return 0; }
+    p = _cfg_blanks(b, p, e);
+    if (p >= e) { return 0; }
+    if ((load8(b + p) == 44) || (load8(b + p) == 125)) { return 1; }
+    return 0;
+}
+# _cfg_rest_at: where the damage is in what bayan skips of the line at `line`, or -1. `body` is the end of what it
+# reads of it, `head` 1 for a table's name, which goes into `table`, `vat` where a setting's value begins, or 0.
+# `under` is 1 below a setting with no value.
+fn _cfg_rest_at(b, line, body, n, head, vat, under, table) {
+    var at = line;
+    var bad = 0;
+    if (head == 1) {
+        var nm = line + 1;
+        if (nm < n) { if (load8(b + nm) == 91) { nm = nm + 1; } }
+        _cfg_name_to(table, b, nm, body);
+        bad = _cfg_tail(b, body, n, 0, table);
+        if (bad > 1) {
+            at = body;
+            if (load8(b + body) != 93) { bad = 1; if (_cfg_key_line(b, body, n) == 1) { bad = CFG_D_LINE; } }
+        }
+        var item = 0;                                             # a list on the line below its name
+        if (body < n) { if (load8(b + body) == 44) { item = 1; } }
+        if ((under == 1) && (_cfg_known_key(table, "") < 0)) { item = item | _cfg_quote_next(b, nm, n); }
+        if (item == 1) { bad = CFG_D_ITEM; at = line; }
+    }
+    elif (vat == 0) { bad = _cfg_no_eq(b, line, body, n, table); }
+    elif (vat < n) {
+        var v = load8(b + vat);
+        var text = streq(table, "alias");                         # a macro's words are its value, in any brackets
+        if ((v == 61) || (v == 62)) { bad = CFG_D_STRAY; at = vat; }
+        elif (_cfg_curly(b, vat, n) == 1) { bad = CFG_D_CURLY; at = vat; }
+        elif (_cfg_space_opens(b, vat, n, 32) == 1) { bad = CFG_D_SPACE; at = vat; }
+        elif ((_cfg_quote(v) == 1) || (v == 91) || (v == 123)) {
+            bad = _cfg_tail(b, body, n, v, table);
+            if (bad == CFG_D_TAIL) { at = body - 1; }
+            if ((v == 123) && (text == 0) && (_cfg_brace_items(b, vat, body) == 1)) { bad = CFG_D_LIST; at = line; }
+        }
+        else {
+            bad = _cfg_tail(b, body, n, v, table);
+            if (bad == CFG_D_TAIL) { at = body; }
+            var item = 0;                                         # `("a")`
+            if ((v == 40) && (text == 0)) { item = _cfg_quote_next(b, vat + 1, body); }
+            if (item == 1) { bad = CFG_D_LIST; at = line; }
+            var next = _cfg_line_missing(b, vat, body, table);
+            if (next >= 0) { bad = CFG_D_LINE; at = next; }
+        }
+    }
+    if (bad > 1) { _cfg_open_kind = bad; return at; }
+    if (bad == 0) { return 0 - 1; }
+    if (_cfg_odd_n == 0) {
+        _cfg_odd_at = line;
+        _cfg_odd_what = head * 2;
+        if (vat != 0) { _cfg_odd_what = 1; }
+    }
+    _cfg_odd_n = _cfg_odd_n + 1;
+    return 0 - 1;
+}
+
+# _cfg_open_at: where in the header the first damage is, or -1 (bayan_toml_parse's walk). A string left open over lines
+# ends at the next `"""` there is, the opening one of a later string, whose own last one then stands where a name
+# belongs. No name begins with three quotes: that is damage as well (CFG_D_THREE).
 fn _cfg_open_at(b, n) {
+    var at = _cfg_walk(b, n);
+    var nul = 0;
+    while (nul < n) {
+        if (load8(b + nul) == 0) {
+            if ((at >= 0) && (at < nul)) { return at; }
+            _cfg_open_kind = CFG_D_NUL;
+            return nul;
+        }
+        nul = nul + 1;
+    }
+    return at;
+}
+fn _cfg_walk(b, n) {
     var p = 0;
-    _cfg_open_name = 0;
+    var table[64];                                                # the table the lines are in
+    store8(&table, 0);
+    var under = 0;
+    _cfg_open_kind = CFG_D_OPEN;
+    _cfg_open_sets = 0;
+    _cfg_odd_n = 0;
     while (p < n) {
         var c = load8(b + p);
         if ((c == 10) || (c == 13) || (c == 32) || (c == 9)) { p = p + 1; }
         elif (c == 35) { p = _cfg_eol(b, p, n); }
-        elif (_cfg_three(b, p, n) == 1) { _cfg_open_name = 1; return p; }
+        elif (_cfg_three(b, p, n) == 1) { _cfg_open_kind = CFG_D_THREE; return p; }
         else {
             var line = p;
             var head = 0;                                         # a table's `[name]` line, or a setting
@@ -1888,26 +2454,40 @@ fn _cfg_open_at(b, n) {
                     if ((p < n) && (load8(b + p) == 46)) { more = 1; p = p + 1; }
                 }
             }
+            var body = p;                                         # the end of what bayan reads: the name, or the value
+            var vat = 0;                                          # where the value begins
+            var none = 0;                                         # 1 when there is an `=` and no value
             if ((head == 0) && (named == 1) && (p < n) && (load8(b + p) == 61)) {
+                _cfg_open_sets = 1;
                 p = _cfg_blanks(b, p + 1, n);
+                vat = p;
+                body = p;
+                none = 1;
                 if (p < n) {
                     var v = load8(b + p);
-                    var from_v = p;
-                    if ((v == 34) || (v == 39)) { p = _cfg_scan_str(b, p, n, 0); }
-                    elif ((v == 91) || (v == 123)) { p = _cfg_scan_nest(b, p, n); }
-                    if (p < 0) { return 0 - 1 - p; }
-                    if (_cfg_three(b, from_v, n) == 1) {          # ...or that later string is on one line: its text then follows this end
-                        p = _cfg_blanks(b, p, n);
-                        if (p < n) { var af = load8(b + p); if ((af != 10) && (af != 13) && (af != 35)) { return from_v; } }
+                    if ((v != 10) && (v != 13) && (v != 35)) { none = 0; }
+                    if ((v == 34) || (v == 39)) { p = _cfg_scan_str(b, p, n, 0); body = p; }
+                    elif ((v == 91) || (v == 123)) { p = _cfg_scan_nest(b, p, n); body = p; }
+                    else { body = _cfg_scan_bare(b, p, n); }
+                    if (body < 0) { return 0 - 1 - body; }
+                    if (v == 91) { var item = _cfg_list_at(b, vat, body); if (item >= 0) { return item; } }
+                    if (_cfg_three(b, vat, n) == 1) {             # ...or that later string is on one line, and its text
+                        p = _cfg_blanks(b, p, n);                 # ...follows this end
+                        var af = 10;
+                        if (p < n) { af = load8(b + p); }
+                        if ((af != 10) && (af != 13) && (af != 35)) { return vat; }
                     }
                 }
             }
             elif (head == 0) { p = line; }
-            while ((p < n) && (load8(b + p) != 10) && (load8(b + p) != 35)) {     # what follows a value on its line is not read, nor is a line with no `=`:
-                if (_cfg_three(b, p, n) == 1) { _cfg_open_name = 1; return p; }   # ...three quotes there end such a later string, behind its last words
-                p = p + 1;
+            while ((p < n) && (load8(b + p) != 10) && (load8(b + p) != 35)) {   # what bayan skips of the line: three
+                if (_cfg_three(b, p, n) == 1) { _cfg_open_kind = CFG_D_THREE; return p; }     # ...quotes there end such
+                p = p + 1;                                                                    # ...a later string
             }
-            p = _cfg_eol(b, p, n);
+            p = _cfg_rest_at(b, line, body, n, head, vat, under, &table);
+            if (p >= 0) { return p; }
+            under = none;
+            p = _cfg_eol(b, body, n);
         }
     }
     return 0 - 1;
@@ -1946,6 +2526,7 @@ var _cfg_local_unreadable = 0;
 # 0.63.1: what was wrong with the global file and with the local one, for every surface that tells of it, or 0.
 var _cfg_bad_g = 0;
 var _cfg_bad_l = 0;
+var _cfg_bad_c = 0;              # 0.63.2: ...and with the one the walk passed (_cfg_closed)
 var _cfg_in_use = 0;             # 1 once a config was read: a reload that fails leaves it as it was
 var _cfg_unbound = 0;            # 1 for good once a damaged file kept thoth from having one: what is bound at the start ([hoosh].url, [tron]) stays unset
 var _cfg_local_on = 0;           # 1 while a local layer is part of what is in use
@@ -1953,31 +2534,35 @@ var _cfg_lo_last = 0;            # ...that layer as it was parsed
 var _cfg_lo_from = 0;            # ...the path of its file, when that had no damage
 var _cfg_lo_part = 0;            # what can be read of a damaged local file
 var _cfg_lo_kept = 0;            # 1 while the file has been damaged since, and this is what stands for it
-fn _cfg_refuse(path, is_global, what) {
+fn _cfg_bad_words(path, what) {
     var name = config_path_display(path);
     var cap = strlen(name) + strlen(what) + 1;
     var s = alloc(cap);
-    if (s == 0) { s = "a config file could not be read"; }
-    else {
-        store8(s + _append_cstr_cap(s, _append_cstr_cap(s, 0, cap, name), cap, what), 0);
-        clean_line_n(s, cap - 1);
-    }
+    if (s == 0) { return "a config file could not be read"; }
+    store8(s + _append_cstr_cap(s, _append_cstr_cap(s, 0, cap, name), cap, what), 0);
+    clean_line_n(s, cap - 1);
+    return s;
+}
+fn _cfg_refuse(path, is_global, what) {
+    var s = _cfg_bad_words(path, what);
     if (is_global == 1) { _cfg_parse_refused = 1; _cfg_bad_g = s; }
     else { _cfg_local_unreadable = 1; _cfg_bad_l = s; }
     return 0;
 }
 # config_bad_at: what is wrong with the config, or 0: 0 the global file and why it was not used, 1 the local one, 2 that this process was started without one and has it
-# too late. config_bad_so: what that means for the session.
-var CFG_BAD_N = 3;
+# too late, 3 one the walk passed (0.63.2). config_bad_so: what that means for the session.
+var CFG_BAD_N = 4;
 fn config_bad_at(i) {
     if (i == 0) { return _cfg_bad_g; }
     if (i == 1) { return _cfg_bad_l; }
+    if (i == 3) { return _cfg_bad_c; }
     if ((_cfg_unbound == 1) && (_cfg_parse_ok == 1)) { return "thoth was started without its config"; }
     return 0;
 }
 fn config_bad_any() { if ((_cfg_bad_g != 0) || (_cfg_bad_l != 0)) { return 1; } return 0; }
 fn config_bad_so(i) {
     if (i == 2) { return "start thoth again to use it"; }
+    if (i == 3) { return "the next config found is used"; }
     if (_cfg_parse_ok == 0) {
         if (_cfg_unbound == 1) { return "thoth is unconfigured until it is repaired and thoth is started again"; }
         return "the config loaded before stays in use";
@@ -2008,35 +2593,169 @@ fn _cfg_read_refused(path, is_global) {
     elif ((fd == (0 - 2)) || (fd == (0 - 20))) { return 0; }   # ENOENT, ENOTDIR: simply not there
     return _cfg_refuse(path, is_global, " could not be read");
 }
-# _cfg_open_words: ", line 12: the [ is never closed", for what opens at `at` in the header `hp` of the file at `path`. bayan trims a
-# header that a `---` ends (`cut` 1), so the blank lines before it are counted from the file. A string over lines may well be closed behind the `---`.
-fn _cfg_open_words(path, hp, n, at, cut) {
+# _cfg_line_of: the line `at` is on, as an editor counts it. bayan trims a header that a `---` ends, so the blank lines
+# above it are counted from the file.
+fn _cfg_line_of(path, hp, at) {
     var line = 1;
     var i = 0;
     while (i < at) { if (load8(hp + i) == 10) { line = line + 1; } i = i + 1; }
-    if ((load8(hp) & 255) > 32) {
+    if (_cfg_only(hp, 0, 1, 10) == 0) {
         var top[4096];
         var tn = file_read_all(path, &top, 4096);
         i = 0;
-        while ((i < tn) && ((load8(&top + i) & 255) <= 32)) { if (load8(&top + i) == 10) { line = line + 1; } i = i + 1; }
+        while ((i < tn) && (_cfg_only(&top, i, i + 1, 10) == 1)) {
+            if (load8(&top + i) == 10) { line = line + 1; }
+            i = i + 1;
+        }
     }
-    var out = alloc(64);
+    return line;
+}
+# _cfg_open_words: ", line 12: the [ is never closed", for the damage at `at` in the header `hp` of the file at `path`.
+# A string over lines may well be closed behind the `---` that ends the header (`cut` 1).
+fn _cfg_open_words(path, hp, n, at, cut) {
+    var out = alloc(128);
     if (out == 0) { return " could not be read"; }
-    var o = _append_cstr_cap(out, 0, 64, ", line ");
-    o = _append_int_cap(out, o, 64, line);
-    if (_cfg_open_name == 1) { o = _append_cstr_cap(out, o, 64, ": a "); } else { o = _append_cstr_cap(out, o, 64, ": the "); }
-    var q = load8(hp + at);
-    var three = _cfg_three(hp, at, n);
-    store8(out + o, q); o = o + 1;
-    if (three == 1) { store8(out + o, q); store8(out + o + 1, q); o = o + 2; }
-    if (_cfg_open_name == 1) { o = _append_cstr_cap(out, o, 64, " where a setting belongs"); }
-    elif ((three == 1) && (cut == 1)) { o = _append_cstr_cap(out, o, 64, " is not closed before the ---"); }
-    else { o = _append_cstr_cap(out, o, 64, " is never closed"); }
+    var k = _cfg_open_kind;
+    var lead = ": the ";
+    var mark = 1;                                                 # bytes of the file between the two; -1 the name there
+    var rest = " is never closed";
+    if (_cfg_three(hp, at, n) == 1) { mark = 3; if (cut == 1) { rest = " is not closed before the ---"; } }
+    if (k == CFG_D_THREE) { lead = ": a "; rest = " where a setting belongs"; }
+    elif (k == CFG_D_COMMA) { lead = ": a comma is missing in the list"; mark = 0; }
+    elif (k == CFG_D_EQ) { lead = ": there is no = after "; mark = 0 - 1; }
+    elif (k == CFG_D_HEAD) { lead = ": there is no [ before "; mark = 0 - 1; }
+    elif (k == CFG_D_LIST) { lead = ": the list has no opening ["; mark = 0; }
+    elif (k == CFG_D_TAIL) { lead = ": the text after the "; rest = " is lost"; }
+    elif (k == CFG_D_LINE) { lead = ": there is no line break before "; mark = 0 - 1; }
+    elif (k == CFG_D_ITEM) { lead = ": a list item outside a list"; mark = 0; }
+    elif (k == CFG_D_SLASH) { lead = ": the \\ at its end takes in the next line"; mark = 0; }
+    elif (k == CFG_D_STRAY) { lead = ": a stray "; rest = " before the value"; }
+    elif (k == CFG_D_CURLY) { lead = ": a "; mark = 3; rest = " where a \" belongs"; }
+    elif (k == CFG_D_DASH) {
+        lead = ": the --- hides every setting below it";
+        if (load8(hp + at) != 45) { lead = ": the [[entries]] hides every setting below it"; }
+        mark = 0;
+    }
+    elif (k == CFG_D_NUL) { lead = ": a NUL byte in it"; mark = 0; }
+    elif (k == CFG_D_SPACE) { lead = ": a space beside a quote or a bracket is not a plain one"; mark = 0; }
+    var o = _append_cstr_cap(out, 0, 128, ", line ");
+    o = _append_int_cap(out, o, 128, _cfg_line_of(path, hp, at));
+    o = _append_cstr_cap(out, o, 128, lead);
+    var i = 0;
+    while (i < mark) { store8(out + o, load8(hp + at + i)); o = o + 1; i = i + 1; }
+    if (mark < 0) {
+        var w[64];
+        i = _cfg_name_end(hp, at, n);
+        if (k == CFG_D_HEAD) { while (load8(hp + i) != 93) { i = i + 1; } }       # `pricing."m"]` has two parts
+        _cfg_name_to(&w, hp, at, i);
+        o = _append_cstr_cap(out, o, 128, &w);
+    }
+    if (mark > 0) { o = _append_cstr_cap(out, o, 128, rest); }
     store8(out + o, 0);
     return out;
 }
+# _cfg_odd_words: "~/.thoth/config.cyml, line 9 (not a setting)", for the lines _cfg_open_at passed that set nothing,
+# as one entry of the list of what is ignored: a file that is prose from top to bottom is one thing to say.
+var _cfg_odd_g = 0;              # the global file's, and the local one's
+var _cfg_odd_l = 0;
+fn _cfg_odd_words(path, hp) {
+    if (_cfg_odd_n == 0) { return 0; }
+    var what = " (not a setting)";
+    if (_cfg_odd_what == 1) { what = " (the text after its value)"; }
+    if (_cfg_odd_what == 2) { what = " (the text after the table's name)"; }
+    if (_cfg_odd_n > 1) { what = " more (text that sets nothing)"; }
+    return _cfg_at_words(path, hp, _cfg_odd_at, _cfg_odd_n - 1, what);
+}
+fn _cfg_at_words(path, hp, at, more, what) {
+    var name = config_path_display(path);
+    var cap = strlen(name) + 96;
+    var out = alloc(cap);
+    if (out == 0) { return 0; }
+    var o = _append_cstr_cap(out, 0, cap, name);
+    o = _append_cstr_cap(out, o, cap, ", line ");
+    o = _append_int_cap(out, o, cap, _cfg_line_of(path, hp, at));
+    if (more > 0) {
+        o = _append_cstr_cap(out, o, cap, " and ");
+        o = _append_int_cap(out, o, cap, more);
+    }
+    store8(out + _append_cstr_cap(out, o, cap, what), 0);
+    return out;
+}
+# _cfg_below (0.63.2): the first setting behind the header b[0, from) of a file of n bytes, or -1. CYML has notes there, and
+# reads none of it: dashes drawn between two tables took the deny list under them, and nobody said so. A sample in a fence
+# is notes. The table goes on over a `---`, as whoever drew it means it.
+var _cfg_below_g = 0;            # what to say of the global file's, and of the local one's
+var _cfg_below_l = 0;
+fn _cfg_below(b, from, n) {
+    var table[64];
+    store8(&table, 0);
+    var fence = 0;
+    var p = 0;
+    while (p < n) {
+        var e = _cfg_eol(b, p, n);
+        var at = _cfg_blanks(b, p, e);
+        var c = 0;
+        if (at < e) { c = load8(b + at); }
+        if (c == 96) {
+            if (at + 3 <= e) { if (memeq(b + at, "```", 3) == 1) { fence = 1 - fence; } }
+        } elif ((c == 91) && (fence == 0)) {
+            while ((at < e) && (load8(b + at) == 91)) { at = at + 1; }
+            var to = at;
+            while ((to < e) && (load8(b + to) != 93)) { to = to + 1; }
+            _cfg_name_to(&table, b, at, to);
+        } elif ((p >= from) && (fence == 0)) {
+            if (_cfg_sets(b, at, e, &table) == 1) { return at; }
+        }
+        p = e + 1;
+    }
+    return 0 - 1;
+}
+# _cfg_below_words: the same for a parsed file, as an entry of the list of what is ignored, or 0.
+fn _cfg_below_words(path, doc, hp, hl) {
+    var n = bayan_cyml_doc_entry_count(doc);
+    if (n == 0) { return 0; }
+    if (bayan_cyml_doc_header(doc) == 0) {               # its first line is `[[entries]]`: from there
+        hp = bayan_cyml_entry_header(bayan_cyml_doc_entry(doc, 0)) - 11;
+        while (memeq(hp, "[[entries]]", 11) == 0) { hp = hp - 1; }
+    }
+    var en = bayan_cyml_doc_entry(doc, n - 1);
+    var end = bayan_cyml_entry_body(en) + bayan_cyml_entry_body_len(en);
+    if (bayan_cyml_entry_body_len(en) == 0) { end = bayan_cyml_entry_header(en) + bayan_cyml_entry_header_len(en); }
+    var at = _cfg_below(hp, hl, end - hp);
+    if (at < 0) { return 0; }
+    return _cfg_at_words(path, hp, at, 0, " (below a `---` or an `[[entries]]`, where nothing is read)");
+}
+# _cfg_under_dash: the settings below the `---` that ends the header of `doc`, up to the next one, or those of the
+# `[[entries]]` that ends it, or 0 when thoth knows none of them: notes may stand there.
+fn _cfg_under_dash(doc) {
+    var en = bayan_cyml_doc_entry(doc, 0);
+    var t = _cfg_with_known(bayan_cyml_entry_header(en), bayan_cyml_entry_header_len(en));
+    if ((t != 0) || (bayan_cyml_entry_body_len(en) == 0)) { return t; }
+    var d = bayan_cyml_parse(bayan_cyml_entry_body(en), bayan_cyml_entry_body_len(en));
+    if (d == 0) { return 0; }
+    return _cfg_with_known(bayan_cyml_doc_header(d), bayan_cyml_doc_header_len(d));
+}
+# _cfg_with_known: the header b[0, n) parsed, or 0 when no setting in it is one thoth knows.
+fn _cfg_with_known(b, n) {
+    if (b == 0) { return 0; }
+    var t = bayan_toml_parse(str_new(b, n));
+    if (t == 0) { return 0; }
+    var i = 0;
+    while (i < vec_len(t)) {
+        var nm = str_cstr(bayan_toml_section_name(vec_get(t, i)));
+        var pairs = bayan_toml_section_pairs(vec_get(t, i));
+        var j = 0;
+        while (j < vec_len(pairs)) {
+            if (_cfg_known_key(nm, str_cstr(bayan_toml_pair_key(vec_get(pairs, j)))) == 1) { return t; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
 fn _cfg_parse_sections(path, is_global) {
     if (path == 0) { return 0; }
+    if (_cfg_wait_writer(path) == 1) { return _cfg_refuse(path, is_global, " is a pipe that nobody writes"); }
     var r_t, r_v = bayan_cyml_parse_file_r(path);
     if (is_err_result(r_t) == 1) { return _cfg_read_refused(path, is_global); }
     # The value form carries the payload directly. This read used to be
@@ -2045,20 +2764,35 @@ fn _cfg_parse_sections(path, is_global) {
     var doc = r_v;
     var hp = bayan_cyml_doc_header(doc);
     var hl = bayan_cyml_doc_header_len(doc);
+    if (hp == 0) { hp = ""; }                            # its first line is `[[entries]]`: there is no header
+    var bom = 0;                                         # 0.63.2: a byte order mark is no part of a table's name
+    if (hl >= 3) { bom = memeq(hp, "\xEF\xBB\xBF", 3) * 3; }
+    hp = hp + bom;
+    hl = hl - bom;
     var open = _cfg_open_at(hp, hl);                     # 0.63.1
+    var cut = 0;
+    if (bayan_cyml_doc_entry_count(doc) > 0) { cut = 1; }
+    var under = 0;
+    if ((open < 0) && (cut == 1) && (_cfg_open_sets == 0)) { under = _cfg_under_dash(doc); }
+    if (under != 0) {                                    # 0.63.2: nothing is set above the `---`, but below it
+        open = hl;
+        while (_cfg_only(hp, open, open + 1, 10) == 1) { open = open + 1; }
+        _cfg_open_kind = CFG_D_DASH;
+    }
     if (open >= 0) {
-        var cut = 0;
-        if (bayan_cyml_doc_entry_count(doc) > 0) { cut = 1; }
         _cfg_refuse(path, is_global, _cfg_open_words(path, hp, hl, open, cut));
         if (is_global == 0) {                            # its denies and lower limits hold as far as bayan reads them. It is no config by itself
             var any = _cfg_parse_any;
-            _cfg_lo_part = _cfg_parse_header(str_new(hp, hl));
+            _cfg_lo_part = under;
+            if (under == 0) { _cfg_lo_part = _cfg_parse_header(str_new(hp, hl)); }
             _cfg_parse_any = any;
         }
         return 0;
     }
     var t = _cfg_parse_header(str_new(hp, hl));
-    if (t == 0) { _cfg_refuse(path, is_global, " could not be read"); }
+    if (t == 0) { _cfg_refuse(path, is_global, " could not be read"); return 0; }
+    if (is_global == 1) { _cfg_odd_g = _cfg_odd_words(path, hp); _cfg_below_g = _cfg_below_words(path, doc, hp, hl); }
+    else { _cfg_odd_l = _cfg_odd_words(path, hp); _cfg_below_l = _cfg_below_words(path, doc, hp, hl); }
     return t;
 }
 
@@ -2150,7 +2884,12 @@ fn config_load() {
     _cfg_local_unreadable = 0;
     _cfg_bad_g = 0;
     _cfg_bad_l = 0;
+    _cfg_bad_c = 0;
     _cfg_lo_part = 0;
+    _cfg_odd_g = 0;
+    _cfg_odd_l = 0;
+    _cfg_below_g = 0;
+    _cfg_below_l = 0;
     var gl = _cfg_parse_sections(_cfg_global_path(), 1);   # the base layer
     var lo = _cfg_parse_sections(_cfg_local_path(), 0);    # layered on top, per key
     # 0.63.1: a local layer in use whose file has become unreadable stays as it was last read: its own denies and lower limits went with it,
@@ -2168,8 +2907,9 @@ fn config_load() {
     _cfg_unknown_n = 0;                           # 0.43.5: re-scanned on every load (so /reload re-reports)
     _cfg_suppressed_n = 0;                        # 0.44.3: likewise for authority keys the local layer tried to set
     if (_cfg_foreign_path != 0) { _cfg_note_suppressed("a config file another user owns (not read as a local layer)"); }
+    _cfg_note_unknown(_cfg_below_g);              # 0.63.2: the user's own first. A project's, last, can fill the list
+    _cfg_note_unknown(_cfg_odd_g);
     _cfg_scan_unknown(gl);
-    _cfg_scan_unknown(lo);
     _price_load2(lo, gl);
     _alias_load2(lo, gl);
     var hoosh_l = _cfg_section_pairs(lo, "hoosh");   var hoosh_g = _cfg_section_pairs(gl, "hoosh");
@@ -2232,18 +2972,18 @@ fn config_load() {
     }
     # 0.45.0: sanitised at LOAD — the id is drawn as chrome on every surface, and a repo's local layer may set it.
     _cfg_hoosh_model = _cfg_label(_cfg2_str(hoosh_l, hoosh_g, "model"));
-    _cfg_hoosh_stream = _cfg2_bool(hoosh_l, hoosh_g, "stream", 1);    # default on
-    _cfg_hoosh_history = _cfg2_bool(hoosh_l, hoosh_g, "history", 1);   # default on
-    _cfg_hoosh_tools = _cfg2_bool(hoosh_l, hoosh_g, "tools", 1);        # default on
+    _cfg_hoosh_stream = _cfg2_bool(hoosh_l, hoosh_g, "hoosh.stream", 1);    # default on
+    _cfg_hoosh_history = _cfg2_bool(hoosh_l, hoosh_g, "hoosh.history", 1);   # default on
+    _cfg_hoosh_tools = _cfg2_bool(hoosh_l, hoosh_g, "hoosh.tools", 1);        # default on
     _cfg_hoosh_max_iters = _cfg2_int_capped(hoosh_l, hoosh_g, "max_iters", HOOSH_MAX_ITERS_DEFAULT, "hoosh.max_iters (a local value may only lower it)");    # -1 when absent -> default in the getter
     _cfg_hoosh_timeout_ms = _cfg_hoosh_timeout_load(hoosh_l, hoosh_g);  # 0.44.2: -1/absent -> HOOSH_TIMEOUT_MS_DEFAULT; 0.54.3: a local value may only shorten it
     _cfg_hoosh_compact_at = _cfg2_int(hoosh_l, hoosh_g, "compact_at");  # -1/absent -> off (0 from the getter)
     _cfg_hoosh_context_tokens = _cfg2_int_capped(hoosh_l, hoosh_g, "context_tokens", CTX_TOKENS, "hoosh.context_tokens (a local value may only lower it)");
     _cfg_hoosh_carry_tokens = _cfg_hoosh_carry_load(hoosh_l, hoosh_g);
     _cfg_hoosh_prompt_cache = _cfg_hoosh_cache_load(hoosh_l, hoosh_g);
-    _cfg_hoosh_parallel = _cfg2_bool(hoosh_l, hoosh_g, "parallel", 1);  # default on
+    _cfg_hoosh_parallel = _cfg2_bool(hoosh_l, hoosh_g, "hoosh.parallel", 1);  # default on
     _cfg_hoosh_spend_load(hoosh_l, hoosh_g);                      # 0.52.8 (ruling R1): reasoning + max_tokens, lower-only locally
-    _cfg_hoosh_summarize = _cfg2_bool(hoosh_l, hoosh_g, "summarize", 0);   # 0.36.4: default OFF — it spends an extra call
+    _cfg_hoosh_summarize = _cfg2_bool(hoosh_l, hoosh_g, "hoosh.summarize", 0);   # 0.36.4: default OFF: an extra call
     var daimon_l = _cfg_section_pairs(lo, "daimon");  var daimon_g = _cfg_section_pairs(gl, "daimon");
     # 0.45.0: sanitised at LOAD, as [hoosh].url above — /state, /tools and every "-> daimon" trace draw it raw.
     _cfg_daimon_url = _cfg_label(_cfg2_str(daimon_l, daimon_g, "url"));
@@ -2282,8 +3022,8 @@ fn config_load() {
     # attacker-authored `user`/`assistant` turns at the first prompt.
     _cfg_session_file = _cfg_expand_home(_cfg2_str_global_only(sess_l, sess_g, "file", "session.file"));   # [session].file — persistent conversation history (0.24.2); 0.63.1: `~/` expands
     var ui_l = _cfg_section_pairs(lo, "ui");          var ui_g = _cfg_section_pairs(gl, "ui");
-    _cfg_ui_bell = _cfg2_bool(ui_l, ui_g, "bell", 0);         # [ui].bell — BEL on turn completion (0.24.3), opt-in
-    _cfg_ui_elapsed = _cfg2_bool(ui_l, ui_g, "elapsed", 0);   # [ui].elapsed — faint per-turn elapsed line (0.24.3), opt-in
+    _cfg_ui_bell = _cfg2_bool(ui_l, ui_g, "ui.bell", 0);         # [ui].bell — BEL on turn completion (0.24.3), opt-in
+    _cfg_ui_elapsed = _cfg2_bool(ui_l, ui_g, "ui.elapsed", 0);   # [ui].elapsed: faint per-turn elapsed line, opt-in
     _cfg_ui_tier = _cfg_label(_cfg2_str(ui_l, ui_g, "tier"));  # [ui].tier — durable presentation tier (0.43.2); --tier still wins; 0.45.2: /state draws it
     _cfg_ui_theme = _cfg2_str(ui_l, ui_g, "theme");           # [ui].theme — durable colour theme (0.44.3); /theme still switches live
     var mem_l = _cfg_section_pairs(lo, "memory");     var mem_g = _cfg_section_pairs(gl, "memory");
@@ -2297,7 +3037,7 @@ fn config_load() {
     _cfg_persona = _cfg2_str(pers_l, pers_g, "name");         # startup default archetype (0.22.0); absent -> egyptian_thoth
     var proj_l = _cfg_section_pairs(lo, "project");   var proj_g = _cfg_section_pairs(gl, "project");
     _cfg_vidya_load(proj_l, proj_g);                          # [project].vidya — first-class `/allow vidya` root (0.23.1); 0.52.8: who chose it
-    _cfg_project_map = _cfg2_bool(proj_l, proj_g, "map", 1);   # 0.50.0 (F5): DEFAULT ON — a PREFERENCE (it names what the jail already lists)
+    _cfg_project_map = _cfg2_bool(proj_l, proj_g, "project.map", 1);   # 0.50.0 (F5): DEFAULT ON — a PREFERENCE (it names what the jail already lists)
     _cfg_read_roots_load2(proj_l, proj_g);                    # jail-widening: the local layer only NARROWS (0.52.6, audit E3)
     var hook_l = _cfg_section_pairs(lo, "hooks");     var hook_g = _cfg_section_pairs(gl, "hooks");
     # AUTHORITY — every one of these is a shell command thoth runs as the operator. `session_start`
@@ -2316,10 +3056,10 @@ fn config_load() {
     _cfg_toolpin_file = _cfg_global_rel(_cfg2_str_global_only(tp_l, tp_g, "file", "toolpin.file"));
     _cfg_toolpin_durable = _cfg2_bool_global_only(tp_l, tp_g, "durable", "toolpin.durable", 1);
     var sub_l = _cfg_section_pairs(lo, "subagent");   var sub_g = _cfg_section_pairs(gl, "subagent");
-    _cfg_subagent_enabled = _cfg2_bool_safe(sub_l, sub_g, "enabled", "subagent.enabled (a local layer may only turn it off)", 0, 0);   # 0.43.0 (T2-1): DEFAULT OFF — see the getter; 0.52.8 (R1): spend, safe direction only
+    _cfg_subagent_enabled = _cfg2_bool_safe(sub_l, sub_g, "subagent.enabled", "subagent.enabled (a local layer may only turn it off)", 0, 0);   # 0.43.0 (T2-1): DEFAULT OFF — see the getter; 0.52.8 (R1): spend, safe direction only
     _cfg_subagent_max_iters = _cfg2_int_capped(sub_l, sub_g, "max_iters", SUB_MAX_ITERS_DEFAULT, "subagent.max_iters (a local value may only lower it)");   # -1 when absent -> default in the getter
     var gd_l = _cfg_section_pairs(lo, "guard");       var gd_g = _cfg_section_pairs(gl, "guard");
-    _cfg_guard_enabled = _cfg2_bool_safe(gd_l, gd_g, "enabled", "guard.enabled (a local layer may only turn it on)", 1, 1);   # 0.41.0 (T2-3): DEFAULT ON — see the getter; 0.52.8 (R1, audit F4)
+    _cfg_guard_enabled = _cfg2_bool_safe(gd_l, gd_g, "guard.enabled", "guard.enabled (a local layer may only turn it on)", 1, 1);   # 0.41.0 (T2-3): DEFAULT ON — see the getter; 0.52.8 (R1, audit F4)
     var vf_l = _cfg_section_pairs(lo, "verify");      var vf_g = _cfg_section_pairs(gl, "verify");
     # AUTHORITY — the same primitive as a hook on a later trigger: a shell command thoth runs as the
     # operator after every model write. verify.cyr's own header calls it "the project's own check",
@@ -2327,16 +3067,16 @@ fn config_load() {
     _cfg_verify_command = _cfg2_str_global_only(vf_l, vf_g, "command", "verify.command");   # 0.41.0 (T2-5): 0 when unset -> feature off
     _cfg_verify_timeout_ms = _cfg2_int(vf_l, vf_g, "timeout_ms");
     var rd_l = _cfg_section_pairs(lo, "redact");      var rd_g = _cfg_section_pairs(gl, "redact");
-    _cfg_redact_enabled = _cfg2_bool_safe(rd_l, rd_g, "enabled", "redact.enabled (a local layer may only turn it on)", 1, 1);   # 0.40.0 (T1-3): DEFAULT ON — see the getter; 0.52.8 (R1, audit F4)
+    _cfg_redact_enabled = _cfg2_bool_safe(rd_l, rd_g, "redact.enabled", "redact.enabled (a local layer may only turn it on)", 1, 1);   # 0.40.0 (T1-3): DEFAULT ON — see the getter; 0.52.8 (R1, audit F4)
     var sh_l = _cfg_section_pairs(lo, "shell");       var sh_g = _cfg_section_pairs(gl, "shell");
-    _cfg_shell_enabled = _cfg2_bool(sh_l, sh_g, "enabled", 0);    # opt-in; default off (0.16.0 shell tool)
+    _cfg_shell_enabled = _cfg2_bool(sh_l, sh_g, "shell.enabled", 0);    # opt-in; default off (0.16.0 shell tool)
     _cfg_shell_timeout_ms = _cfg2_int(sh_l, sh_g, "timeout_ms");  # -1 when absent -> default in the getter
     _cfg_shell_max_timeout_ms = _cfg_shell_max_timeout_load(sh_l, sh_g);   # 0.60.0
     _cfg_shell_output_cap = _cfg2_int_capped(sh_l, sh_g, "max_output", SHELL_OUT_DEFAULT, "shell.max_output (a local value may only lower it)");  # -1 when absent -> default in the getter
     _shell_globs_load2(sh_l, lo, sh_g, gl);                       # deny UNIONS · a local allow only narrows (0.52.6)
     _cfg_shell_env_load(sh_l, sh_g);                              # AUTHORITY: which of the operator's variables a command may read (0.56.2)
     var ask_l = _cfg_section_pairs(lo, "ask");        var ask_g = _cfg_section_pairs(gl, "ask");
-    _cfg_ask_enabled = _cfg2_bool(ask_l, ask_g, "enabled", 0);    # 0.44.0 (T4-1): DEFAULT OFF — it interrupts a human
+    _cfg_ask_enabled = _cfg2_bool(ask_l, ask_g, "ask.enabled", 0);   # 0.44.0 (T4-1): DEFAULT OFF: it interrupts a human
     var bg_l = _cfg_section_pairs(lo, "budget");      var bg_g = _cfg_section_pairs(gl, "budget");
     # 0.44.3: -1/absent -> unlimited. 0.52.6 (D1): strictest-wins — the ceiling is the operator's spend authorization
     # (budget.cyr calls it "a security-shaped control"), and a clone's `max_cost_micro = 0` (or any non-number) was
@@ -2344,7 +3084,11 @@ fn config_load() {
     _cfg_budget_tokens = _cfg2_int_ceiling(bg_l, bg_g, "max_tokens", "budget.max_tokens (a local value may only lower the ceiling)");
     _cfg_budget_cost_micro = _cfg2_int_ceiling(bg_l, bg_g, "max_cost_micro", "budget.max_cost_micro (a local value may only lower the ceiling)");
     var ed_l = _cfg_section_pairs(lo, "edit");        var ed_g = _cfg_section_pairs(gl, "edit");
-    _cfg_edit_enabled = _cfg2_bool(ed_l, ed_g, "enabled", 0);     # opt-in; default off (0.31.0 edit tool)
+    _cfg_edit_enabled = _cfg2_bool(ed_l, ed_g, "edit.enabled", 0);     # opt-in; default off (0.31.0 edit tool)
+    if (_cfg_closed != 0) { _cfg_bad_c = _cfg_bad_words(_cfg_closed, " could not be read"); }
+    _cfg_note_unknown(_cfg_below_l);
+    _cfg_note_unknown(_cfg_odd_l);
+    _cfg_scan_unknown(lo);
     _cfg_parse_ok = 1;                            # 0.24.4: a layer was read + parsed (a url may or may not be set)
     _cfg_in_use = 1;
     _cfg_in_dir = _cfg_dir;
@@ -2558,7 +3302,7 @@ fn config_verify_timeout_ms() {
     return t;
 }
 
-# config_hoosh_compact_at: auto-compact once the session's token total crosses this. 0 = off (the default).
+# config_hoosh_compact_at: auto-compact each time this many tokens have been spent since the last one. 0 = off (the default).
 # 0.40.0 (T1-5).
 #
 # A TOKEN threshold, deliberately, even though thoth's framer evicts by BYTES. The byte budget is about

@@ -770,6 +770,9 @@ fn _gfeed_tools_unlanded(cmds, xbase, cy, avail) {
 }
 fn _gfeed_flow(cmds, xbase, cy0, avail, n) {
     var cy = cy0;
+    # 0.63.2: a greeting the region has no room for, with what stands under it, opens the flow without its bird, and scrolls: nothing else
+    # in the window says by itself that the policy, the log or a project's keys are not in force.
+    if (_gfeed_greeting_on(n) == 1) { cy = _gfeed_greeting(cmds, xbase, cy, avail, 0) + GFEED_GAP; }
     var i = 0;
     while (i < n) {
         # 0.46.0: the slash-command cards issued when the history was i messages long sit BEFORE message i — at the
@@ -938,6 +941,14 @@ fn _gfeed_greeting_on(n) {
     return 0;
 }
 
+# _gfeed_greet_under: what stands under the greeting: the standing notices, the startup cards (a session_start hook's report, 0.50.1), and
+# the hook, or a first command, while it runs (0.52.0). Returns the y below it. cmds == 0 measures.
+fn _gfeed_greet_under(cmds, xbase, cy, avail) {
+    cy = _gfeed_broke_notices(cmds, xbase, cy, avail);
+    if (gcmd_count() > 0) { cy = gcmd_build_anchored(cmds, xbase, cy, avail, 0, 1); }
+    return gcmd_running_build(cmds, xbase, cy, avail);
+}
+
 # gfeed_anchor_y: the y the conversation flow starts at, given its measured `total` height and the region
 # [y, y+h). Fits (total <= h - GFEED_GAP) -> anchor at the TOP (natural reading order). Overflows -> anchor the
 # BOTTOM (newest message flush to the region bottom); the returned y is above the region top so the CLIP hides
@@ -960,16 +971,21 @@ fn gfeed_build(cmds, x, y, w, h) {
     var greet = _gfeed_greeting_on(n);
     # 0.53.3 (G-12): a startup hook's report taller than the greeting leaves room for goes to the flow, which scrolls: under the
     # block only its head row showed, and a hook that exists to warn went unseen.
-    if ((greet == 1) && (gcmd_count() > 0)) {
-        if (gcmd_build_anchored(0, xbase, 0, avail, 0, 1) > (h / 3)) { greet = 0; }
+    # 0.63.2: a shorter one is laid out first, and the greeting in what is left, with a smaller bird or none if it must: it was cut at the region's
+    # edge, the last line first, which says how the hook exited. Where not even that is enough, the flow, with the greeting at its head.
+    var gh = h - GFEED_GAP;
+    if (greet == 1) {
+        if (gcmd_count() > 0) { if (gcmd_build_anchored(0, xbase, 0, avail, 0, 1) > (h / 3)) { greet = 0; } }
+        var under = _gfeed_greet_under(0, xbase, 0, avail);
+        if (under > 0) {
+            gh = gh - under;
+            if ((_gfeed_greeting(0, xbase, y + GFEED_GAP, avail, gh) + GFEED_GAP + under) > (y + h)) { greet = 0; }
+        }
     }
     if (greet == 1) {   # 0.46.0: a command card takes the greeting's place
         gscroll_reset();                                         # nothing to scroll on the empty greeting
-        endy = _gfeed_greeting(cmds, xbase, y + GFEED_GAP, avail, h - GFEED_GAP);
-        # 0.50.1: the standing notices and the startup cards (a session_start hook's report) draw UNDER the block
-        endy = _gfeed_broke_notices(cmds, xbase, endy + GFEED_GAP, avail);
-        if (gcmd_count() > 0) { endy = gcmd_build_anchored(cmds, xbase, endy, avail, 0, 1); }
-        endy = gcmd_running_build(cmds, xbase, endy, avail);  # 0.52.0 (F7): the startup hook (or a first command) still running
+        endy = _gfeed_greeting(cmds, xbase, y + GFEED_GAP, avail, gh);
+        endy = _gfeed_greet_under(cmds, xbase, endy + GFEED_GAP, avail);
     } else {
         var total = _gfeed_flow(0, xbase, 0, avail, n);          # measure-only pass (incl. a pending turn) -> total height
         var base = gfeed_anchor_y(total, y, h);                  # bottom-anchored start (scroll == 0)
@@ -1004,13 +1020,43 @@ fn _gframe_bg() { if (ui_theme() == THEME_LIGHT) { return 0xf5f0e4; } return 0x1
 # indicator — "the head as indicator". Its BASE colour reflects hoosh health (red when the gateway is DOWN,
 # else the amber accent), and it THROBS (a triangle brightness pulse) so the window feels alive at rest. The
 # eye is drawn as its OWN draw-command; gframe_build records that cell in _geye_cell, and the present loop
-# advances the phase + rewrites JUST that cell's colour each tick — so the animation costs no per-frame
+# advances the phase + rewrites JUST that cell's colour each beat — so the animation costs no per-frame
 # allocation (the frame command list is cached; only one colour word changes). PURE colour math (testable).
+# 0.63.2: it beats while the window has the focus. Without it the eye stands open and still, in its base colour: each beat is a
+# frame, which over setu copies the whole window, and on Wayland costs the compositor more than it costs thoth.
 var GEYE_STEPS = 12;
-var _geye_phase = 0;
+var GEYE_BEAT_MS = 120;           # from one step's frame to the next step
+var GEYE_REST_MS = 250;           # the longest wait of a window whose eye is still: a signal, a probe's answer, an Esc's question that lapsed
+var _geye_phase = 0;              # 0 is open
+var _geye_awake = 1;
+var _geye_due = 0;                # the clock of the next step, or 0 until geye_wait_ms sets it
 var _geye_cell = 0;
-fn geye_phase_advance() { _geye_phase = (_geye_phase + 1) % GEYE_STEPS; return 0; }
 fn geye_cell() { return _geye_cell; }
+fn geye_open() { _geye_phase = 0; return 0; }
+# geye_focus: whether the window has the focus. 1 when that has changed, and a frame is wanted.
+fn geye_focus(on) {
+    if (on == _geye_awake) { return 0; }
+    _geye_awake = on;
+    _geye_due = 0;
+    geye_open();
+    return 1;
+}
+# geye_wait_ms: how long the window may wait, from `now`. The next step is counted from the first wait after the last one's frame,
+# so a machine that takes long over a frame still rests between two.
+fn geye_wait_ms(now) {
+    if (_geye_awake == 0) { return GEYE_REST_MS; }
+    if (_geye_due == 0) { _geye_due = now + GEYE_BEAT_MS; }
+    if (now >= _geye_due) { return 0; }
+    return _geye_due - now;
+}
+# geye_beat: 1 when a step was due at `now`, and was made. By the clock, and not by a wait that ran out: a pointer that moves over
+# the window ends every wait early.
+fn geye_beat(now) {
+    if ((_geye_due == 0) || (now < _geye_due)) { return 0; }
+    _geye_due = 0;
+    _geye_phase = (_geye_phase + 1) % GEYE_STEPS;
+    return 1;
+}
 # _geye_blend: packed-XRGB linear blend c0 -> c1 by num/den, per channel.
 fn _geye_blend(c0, c1, num, den) {
     var r = ((c0 / 65536) & 255) + (((c1 / 65536) & 255) - ((c0 / 65536) & 255)) * num / den;

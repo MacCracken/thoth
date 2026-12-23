@@ -10,7 +10,9 @@
 #   RUN id status S ms M out N
 #   HEAD id <the first bytes it wrote, printable only>
 #   TAIL id <the last bytes it wrote, printable only>
-# The waits use pause#14, never sleep_ms#41, which holds the CPU from the process being waited for.
+# and, for a run about to be killed and for an ACP agent that nobody asks anything, whether it waits or polls (0.63.2):
+#   IDLE id asleep A of N ticks T
+# The waits use pause#14, not sleep_ms#41, which held the CPU from the process being waited for until agnos 1.57.7. _idle has to sleep.
 
 var RUNS_CAP = 262144;
 var TAIL_CAP = 200;
@@ -87,6 +89,36 @@ fn _listen(port) {
     _put("HOSTILE listen "); _put_int(port); _put(" -> "); _put_int(id); _put("\n");
     return id;
 }
+# _proc: the word at `at` of a process's record from proclist#99, or -1 when it is not listed. +8 is its state, where 6 is asleep in the
+# kernel, and the low half of +56 the ticks of CPU it has used.
+fn _proc(pid, at) {
+    var recs[4096];                                # 64 records of 64 bytes
+    var n = sys_proclist(&recs, 64);
+    var i = 0;
+    while (i < n) {
+        if (load64(&recs + i * 64) == pid) { return load64(&recs + i * 64 + at); }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+# _idle: what a process does while nothing happens. One that looks over and over is runnable, never asleep; one in a hot loop uses the CPU
+# too. This side sleeps between its looks: two programs in pause#14 only hand the CPU to each other, and both would read as busy.
+var IDLE_N = 50;
+fn _idle(id, pid, rfd) {
+    sys_sleep_ms(300);
+    var t0 = _proc(pid, 56) & 0xFFFFFFFF;
+    var asleep = 0;
+    var k = 0;
+    while (k < IDLE_N) {
+        _a_take(rfd);                              # one held up on a full pipe would look asleep
+        sys_sleep_ms(23);
+        if (_proc(pid, 8) == 6) { asleep = asleep + 1; }
+        k = k + 1;
+    }
+    _put("IDLE "); _put(id); _put(" asleep "); _put_int(asleep); _put(" of "); _put_int(IDLE_N);
+    _put(" ticks "); _put_int((_proc(pid, 56) & 0xFFFFFFFF) - t0); _put("\n");
+    return 0;
+}
 fn _run(id, ms, home, hn, pwd, pn, argv, an, input, inn) {
     var b[1100];
     var e[1100];
@@ -145,6 +177,7 @@ fn _run(id, ms, home, hn, pwd, pn, argv, an, input, inn) {
             var w = sys_waitpid(pid);
             if (w != (0 - 2)) { st = w; done = 1; }
             elif ((_now_ms() - t0) >= ms) {
+                _idle(id, pid, rfd);
                 sys_kill_tree(pid, 9);
                 sys_waitpid_block(pid);
                 st = 0 - 2;
@@ -281,6 +314,7 @@ fn _acp_run(id, ms, home, hn, pwd, pn, argv, an, steps, se) {
             k = k + 1;
             p = f2 + 1;
         }
+        _idle(id, pid, rfd);
         sys_close(iw);
         var done = 0;
         while (done == 0) {
@@ -342,7 +376,6 @@ fn _line(p, e) {
     var f5 = _field_end(p5, e);
     var p6 = f5 + 1;
     if (k == 65) {
-        if (_aseen == 0) { _aseen = alloc(ACP_SEEN_CAP); }
         return _acp_run(&_idbuf, _atoi(p2, f2), p3, f3 - p3, p4, f4 - p4, p5, f5 - p5, p6, e);
     }
     var inn = 0;
@@ -351,6 +384,7 @@ fn _line(p, e) {
 }
 
 _put("HOSTILE start\n");
+_aseen = alloc(ACP_SEEN_CAP);
 var fd = file_open("/etc/runs", O_RDONLY, 0);
 if (fd < 0) { _put("HOSTILE no /etc/runs\n"); }
 else {

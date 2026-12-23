@@ -10,7 +10,7 @@
 #
 # Per-repaint note: a REBUILD reuses a pool of command-list blocks (0.53.3, gdraw.cyr: `gd_pool_on`,
 # `gd_frame_rewind`), so the heap no longer grows with the frames drawn. Rebuilds are EVENT-DRIVEN (a key, a click,
-# a wheel step, a resize, a turn — the 120 ms throb tick (0.30.11) re-rasters the CACHED list without rebuilding, and
+# a wheel step, a resize, a turn — a beat of the owl's eye (0.30.11) re-rasters the CACHED list without rebuilding, and
 # pointer MOTION wakes the poll but neither queues nor rebuilds). thoth's alloc has no mark/rewind, so alloc_reset()
 # (a FULL-heap rewind) stays unusable per frame.
 
@@ -369,6 +369,7 @@ fn _gpresent_submit(win) {
 # _gpresent_line (0.60.0): run one line, `typed` 1 for the composer's own (it is cleared) and 0 for a queued one (a draft stays where it is).
 fn _gpresent_line(win, line, typed) {
     _gq_stopped = 0;
+    geye_open();                              # 0.63.2: nothing beats while a line runs, and it stood at whatever shade it had
     var cls = classify_final(line);
     if (cls == CMD_QUIT) { if (typed == 1) { gcomp_reset(); } return 0; }
     if ((cls == CMD_TASK) || (cls == CMD_RETRY) || (cls == CMD_EDIT)) {
@@ -428,13 +429,14 @@ fn gpresent_run_command(line) {
 }
 
 # _gpresent_greet (0.54.0): the greeting's model for the state of the probe. The frame lays it out, so a rebuild is all a late answer takes.
-fn _gpresent_greet() {
-    var up = GREET_PROBING;
-    if (hoosh_health_pending() == 0) {
-        up = 0;
-        if (hoosh_health() == HOOSH_HEALTH_UP) { up = 1; }
-    }
-    return greet_build(up);
+fn _gpresent_greet() { return greet_build(greet_up()); }
+
+# _gpresent_probes: is hoosh there, and what does git say (the tree's badges, the strip's field). Neither holds the first frame: the loop lands
+# a slow answer (hoosh's since 0.54.0, M-9; git's since 0.54.1).
+fn _gpresent_probes() {
+    if (git_probe_begin() == 0) { git_probe(); }
+    hoosh_health_begin();
+    return 0;
 }
 
 # _gpresent_farewell (0.63.0): where the window outlives its program (aethersafha keeps a client's window), its last frame must
@@ -489,7 +491,6 @@ fn gui_run() {
     var win = 1;
     gkeys_fn_set(gwl_win_keeps_ctrl(win));               # 0.63.0: the hints name the keys this desktop lets through
     ftree_load();                                        # populate the file-tree pane (0.30.5)
-    if (git_probe_begin() == 0) { git_probe(); }         # so the tree's git badges + the status git field have data; 0.54.1: off the first frame, landed by the loop
     ghist_bind();                                        # composer history recall ring (0.30.15) + [history].file/.size (0.50.1: bound HERE at last — main.cyr's bind sits after the `thoth gui` return)
     # 0.45.3: the greeting block's model (the framed status box beside the ibis) — built ONCE here, at this
     # front end's startup like the ask seam below, never per frame: it snapshots config + persona state and
@@ -504,7 +505,9 @@ fn gui_run() {
     # greeting's history row (both surfaces) reads the bind's outcome.
     sess_persist_init(config_session_file());
     net_poll_set(&_gwait_poll);                          # 0.54.0: every network wait pumps the window, as a command's wait does
-    hoosh_health_begin();                                # 0.54.0 (M-9): the probe no longer holds the first frame; the loop below lands a slow answer
+    var hook = hooks_session_start_set();                # 0.63.2: it may start the gateway or change the branch, so both are asked after it
+    greet_hook_set(hook);
+    if (hook == 0) { _gpresent_probes(); }
     _gpresent_greet();
     gstop_set_win(win); intr_check_hook_set(&_gstop_poll);
     exec_wait_poll_set(&_gwait_poll);                    # 0.52.0 (F7): a command's wait pumps the window too (main.cyr bound the TUI's poll)
@@ -520,25 +523,28 @@ fn gui_run() {
     # painters over a terminal that has no alt screen up.
     confirm_hooks_set(0, 0);
     confirm_fit_hook_set(0);
-    # 0.50.1: the operator's session_start hook, fired for THIS front end too — main.cyr fires it for the REPL/TUI
-    # after `thoth gui` has already returned, so a configured [hooks].session_start never ran for the window
-    # (pre_tool / post_tool did, inside its turns: the lifecycle was half-wired). After every seam is claimed and
-    # the stores are bound, exactly where main.cyr fires it (after config, seams and the git probe; before any
-    # turn). Under the card bracket: the report lands in the window, never on fd 1; a silent hook (the common
-    # notify-send) records nothing and the greeting stays.
+    # 0.50.1: the operator's session_start hook, after every seam is claimed and the stores are bound, before any turn. Under the card
+    # bracket: the report lands in the window, never on fd 1; a silent hook (the common notify-send) records nothing and the greeting stays.
     # 0.52.0 (F7): AFTER the first frame. It ran before it, because a slow hook in a mapped window was a frozen
     # window that ignored close for up to [hooks].timeout_ms — worse than a late map. The wait poll pumps the
     # window now, so the window maps at once, draws the hook as running, and Esc stops it (close closes); its card,
-    # when it printed, lands with the next frame.
+    # when it printed, lands with the next frame. 0.63.2: before the probes, and before what was queued while it ran.
     _gpresent_frame(win);                                # first paint
-    gcmd_capture("[hook session_start]", &hooks_session_start);
-    _gui_dirty = 1; _gui_pending = 1;                    # the hook's card (or none), and the running row gone
     var running = 1;
+    if (hook == 1) {
+        gcmd_capture("[hook session_start]", &hooks_session_start);
+        greet_hook_set(0);
+        gesc_turn_ended(clock_now_ms());                 # 0.63.2: an Esc that stopped it is not the first of two that close the window
+        _gpresent_probes();
+        _gpresent_greet();
+        running = _gpresent_queue(win);                  # what was entered while it ran: it waited for the next line, and then went after it
+    }
+    _gui_dirty = 1; _gui_pending = 1;                    # the hook's card (or none), and the running row gone
     while ((running == 1) && (gclose_requested() == 0)) {   # 0.52.0 (F7): a close the pump read while work ran ends the loop here
-        # wait with a THROB tick (0.30.11): wake every ~120ms even when idle so the owl eye can pulse. The backend's
-        # wait (0.52.3: gwl_win_wait — it was a raw poll here) returns >0 when the window has events (service them),
-        # 0 on the timeout (advance the throb), <0 on error. gwl_win_poll_events MUST be called only when readable.
-        var tmo = 120;
+        # wait until the owl's eye is to beat (0.30.11), or 250 ms while it is still (0.63.2). The backend's wait (0.52.3:
+        # gwl_win_wait — it was a raw poll here) returns >0 when the window has events (service them), 0 on the timeout,
+        # <0 on error. gwl_win_poll_events MUST be called only when readable.
+        var tmo = geye_wait_ms(clock_now_ms());
         var rdue = gwl_win_repeat_due_in(win);               # 0.52.3: a held key wakes the loop for its next repeat
         if ((rdue >= 0) && (rdue < tmo)) { tmo = rdue; }
         var pr = gwl_win_wait(win, tmo);
@@ -555,11 +561,12 @@ fn gui_run() {
                         elif (gpointer_pump(0) == 1) { _gui_dirty = 1; _gui_pending = 1; }
                     }
                 }
-            } else {                                          # timeout -> advance the throb phase
-                geye_phase_advance();
-                if ((_gesc_at != 0) && (gesc_asked(clock_now_ms()) == 0)) { gesc_reset(); _gui_dirty = 1; }   # 0.56.3: the question lapsed
-                _gui_pending = 1;
             }
+            # 0.63.2: by the clock on every pass. Both hung on the wait's timeout, which never came while the pointer moved.
+            var now = clock_now_ms();
+            if ((_gesc_at != 0) && (gesc_asked(now) == 0)) { gesc_reset(); _gui_dirty = 1; _gui_pending = 1; }   # 0.56.3: the question lapsed
+            if (geye_focus(gwl_win_focused(win)) == 1) { _gui_pending = 1; }
+            if (geye_beat(now) == 1) { _gui_pending = 1; }
             if (hoosh_health_land() == 1) { _gpresent_greet(); _gui_dirty = 1; _gui_pending = 1; }   # 0.54.0: the probe's answer
             if (git_probe_land() == 1) { _gui_dirty = 1; _gui_pending = 1; }                         # 0.54.1: the walk's
             # 0.52.3: a held key's repeats come from the clock, not from an event — queued here, drained like a key batch
@@ -584,17 +591,15 @@ fn gui_run() {
     _gpresent_farewell(win);
     gwl_win_close(win);
     gsig_release();                                      # 0.63.1: one that came while it was closing asked for no more than that. The next ends the process, hook or not
+    exec_wait_poll_set(term_end_last());                 # 0.63.2
     # 0.50.1: the session_end hook, after the surface is gone (main.cyr fires it after tui_loop's teardown).
-    # Under OUT_NULL: the hook's stdout has no surface any more (a closed terminal's case), "could not run"
-    # reaches stderr through note_*, and the one outcome that would otherwise be silent — a timeout — is named
-    # on stderr here. Every exit path funnels here (poll error, the compositor's close, Esc, /quit); the
+    # Under OUT_NULL: the hook's stdout has no surface any more (a closed terminal's case), and one that failed
+    # says so on stderr, through note_*. Every exit path funnels here (poll error, the compositor's close, Esc, /quit); the
     # no-compositor return above fires neither hook, as session_start never fired.
     out_mode_set(OUT_NULL);
     sess_persist_finish();
     jobs_session_end();                                  # 0.60.0 (gap 13)
-    var hrc = hooks_session_end();
+    hooks_session_end();
     out_mode_set(OUT_FD1);
-    if (hrc == (0 - 2)) { emit_err("thoth gui: [hook session_end] timed out\n"); }
-    if (_gsig_got != 0) { return 128 + _gsig_got; }      # 0.63.1
-    return 0;
+    return gsig_status();                                # 0.63.1
 }

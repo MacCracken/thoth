@@ -3,6 +3,17 @@
 **Status**: Accepted
 **Date**: 2026-12-21
 
+> **Update (2026-12-22, 0.63.2):** thoth told to end by a signal is a stop too, on every surface with something to leave in order.
+>
+> - **SIGTERM and SIGHUP are held** beside SIGINT, in the line REPL and `thoth acp` as in the TUI and the window: a signalfd on Linux, a kqueue on macOS (`term_end_hold`, `src/term.cyr`). The turn is stopped and saved, jobs and a `/run`
+>   are ended, the `session_end` hook runs, and thoth exits 128 + the signal. One-shot holds neither: a script expects it gone at once.
+> - **Once told to end, every look at the seam raises the stop again.** A wait compares the stop's generation with the one it began with, so a hook or a request that starts after the signal would otherwise run its whole time.
+> - **A second SIGTERM ends thoth at once,** from one second after the first. Until then it is dropped, because `timeout` sends two, microseconds apart. SIGHUP never ends it early: a closing terminal sends one, and the end of its shell another.
+> - **A signal that was ignored at the start stays ignored** (`nohup thoth`).
+> - **A write, an open and the background are waits as well.** Output that nobody reads (`thoth < script | less`, an editor that hangs) is given up once thoth is told to end; a FIFO at `/reload` is waited for in steps; and a line REPL in the
+>   background waits there and is not stopped by the terminal, so `kill %1` ends it in order. A last save that fails is said on stderr.
+> - **A `/run` in the line REPL is waited for in steps,** and thoth ends what its shell started as well as the shell. A parent-death signal reaches the shell alone.
+
 ## Context
 
 Through 0.59.0 a turn ran with its input blank. The Esc poll read every key while a stream or a tool ran, kept the Esc and threw the rest away, so what was typed during a turn was lost (reproduced in a pty). Nothing could be said to a model until it had

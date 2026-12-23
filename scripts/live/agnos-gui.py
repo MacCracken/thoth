@@ -18,6 +18,7 @@ from agnosguest import DESKTOP, say, serial, step, wait_for          # noqa: E40
 
 WORK = os.environ.get("THOTH_GUI_WORK", "/var/tmp/thoth-agnos-gui")
 HINT = "F2: files"
+SLOW = 3                                                              # times every limit below: a step that passes never waits for its limit, and a busy machine needs it
 g = None
 
 
@@ -27,8 +28,10 @@ def look():
 
 
 def until(text, timeout=20, absent=False):
-    t0 = time.time()
-    while time.time() - t0 < timeout:
+    """Three looks at least: on a busy machine one takes longer than some of the timeouts here."""
+    t0, n = time.time(), 0
+    while n < 3 or time.time() - t0 < timeout * SLOW:
+        n += 1
         if (look().find(text) is None) == absent: return True
         time.sleep(0.05)
     return False
@@ -37,10 +40,55 @@ def until(text, timeout=20, absent=False):
 def placed(ok, timeout=15):
     """1 once the hint stands where ok() says: a new size takes the desktop a second or three, and the hint of the old one is there until then."""
     t0 = time.time()
-    while time.time() - t0 < timeout:
+    while time.time() - t0 < timeout * SLOW:
         p = look().find(HINT)
         if p and ok(p): return True
     return False
+
+
+def other(what, was, timeout=20):
+    """What what() gives once that is not `was` any more, or after the timeout."""
+    t0 = time.time()
+    now = what()
+    while now == was and time.time() - t0 < timeout * SLOW: now = what()
+    return now
+
+
+def goto(x, y):
+    """The pointer to (x, y), by way of the corner. QEMU adds a move to one the guest has not taken yet, and the corner's then swallows it: so each waits for the arrow."""
+    for dx, dy, at in ((-4000, -4000, (0, 0)), (x, y, (x, y))):
+        g.mouse(dx, dy)
+        t0 = time.time()
+        while not arrow(*at) and time.time() - t0 < 20 * SLOW: time.sleep(0.05)
+
+
+def arrow(x, y):
+    """Whether the pointer's white body is drawn with its tip at (x, y)."""
+    f = look()
+    return all(f.px[(y + 3 + r) * f.w + x + 1 + c] == 0xFFFFFF for r in range(2, 7) for c in range(1, r - 1))
+
+
+def strip(at):
+    """The pixels of the tree's row around `at`, the marker's side: they change when the row is chosen."""
+    f = look()
+    return [list(f.px[(at[1] + y) * f.w + at[0] - 24:(at[1] + y) * f.w + at[0] + 24]) for y in range(16)]
+
+
+def shades():
+    """How many colours the owl's eye shows in two seconds and a half: 1 while it is still. None when the hint, 22 letters to its right, is not there."""
+    at = look().find(HINT)
+    if at is None: return None
+    seen, t0, ground = [], None, None
+    while t0 is None or time.time() - t0 < 2.5:
+        if t0: g.hmp(f"screendump {vm.WORK}/now.ppm")                 # the first is the one the hint stands in
+        t0 = t0 or time.time()
+        raw = open(vm.WORK + "/now.ppm", "rb").read()                # the eye's cell alone: a whole Frame of this screen takes a second
+        w, h = map(int, raw.split(None, 3)[1:3])
+        rows = [len(raw) - w * h * 3 + ((at[1] + y) * w + at[0] - 176) * 3 for y in range(16)]
+        ends = raw[rows[0] - 3:rows[0]], raw[rows[-1] - 3:rows[-1]]    # beside the cell, the composer's ground. Another colour is the console, which
+        ground = ground or ends                                        # shows over the whole desktop for a moment when that logs its frame times
+        if ends == ground: seen.append(max(raw[r + x:r + x + 3] for r in rows for x in range(0, 24, 3)))
+    return len(set(seen)) if len(seen) > 5 else 0
 
 
 def clear():
@@ -61,10 +109,10 @@ def leave():
     """The desktop quits, the shell is back, and nothing on the machine fell over."""
     m = len(serial())
     g.key("ctrl-q", 3)
-    step("the desktop quits under a live window, and the shell is back", wait_for("[ASSIST] >", 40, m), serial()[m:][-300:])
+    step("the desktop quits under a live window, and the shell is back", wait_for("[ASSIST] >", 40 * SLOW, m), serial()[m:][-300:])
     m = len(serial())
     g.typ("thoth --version\n")
-    step("...and starts a program", wait_for("thoth 0.", 20, m))
+    step("...and starts a program", wait_for("thoth 0.", 20 * SLOW, m))
     log = serial().decode("latin1").lower()
     step("no fault, no panic", not any(w in log for w in ("page fault", "panic", "general protection", "killed pid", "ring-3 fault")))
 
@@ -73,8 +121,8 @@ def talk():
     say("## from the shell")
     m = len(serial())
     g.typ("thoth gui\n")
-    step("thoth gui says who starts the window, and how", wait_for("Ctrl+F2, then thoth", 40, m) and wait_for("aethersafha --spawn thoth", 2, m), serial()[m:][-300:])
-    wait_for("[ASSIST] >", 15, m + 20)
+    step("thoth gui says who starts the window, and how", wait_for("Ctrl+F2, then thoth", 40 * SLOW, m) and wait_for("aethersafha --spawn thoth", 2 * SLOW, m), serial()[m:][-300:])
+    wait_for("[ASSIST] >", 15 * SLOW, m + 20)
     time.sleep(1)
 
     say("## the desktop")
@@ -85,7 +133,7 @@ def talk():
 
     say("## keys")
     g.typ("Hello, AGNOS! it's 1+1=2?")
-    step("letters, Shift and punctuation arrive", until("Hello, AGNOS! it's 1+1=2?", 10))
+    step("letters, Shift and punctuation arrive", until("Hello, AGNOS! it's 1+1=2?", 20))
     clear()
     step("a held Backspace repeats on thoth's own clock", until(HINT, 3))
     g.typ("hello\n")
@@ -93,20 +141,20 @@ def talk():
     seen = []
     for name in ("light", "rainbow", "dark"):
         g.key("f6")
-        if until(name, 5): seen.append(name)
+        if until(name, 20): seen.append(name)
     step("F6 goes round the themes, a key this desktop lets through", seen == ["light", "rainbow", "dark"], seen)
     g.key("f2")
-    step("F2 takes the files pane away", until("etc", 5, absent=True))
+    step("F2 takes the files pane away", until("etc", 20, absent=True))
     g.key("f2")
-    step("...and brings it back", until("etc", 5))
+    step("...and brings it back", until("etc", 20))
     g.key("f3")
-    step("F3 opens the conversations", until("CONVERSATIONS", 5) or until("conversations", 1))
+    step("F3 opens the conversations", until("CONVERSATIONS", 20) or until("conversations", 1))
     g.shot("02-conversations")
     g.key("f3")
     g.typ("slow: x\n")
     step("a turn under way says Esc stops it", until("Esc: stop", 15))
     g.typ("next words")
-    step("...and the composer is live through it", until("next words", 6))
+    step("...and the composer is live through it", until("next words", 20))
     time.sleep(1)
     g.key("esc")
     step("Esc stops it", until("Esc: stop", 12, absent=True) and until("next words", 3))
@@ -135,25 +183,22 @@ def move():
     step("a long reply reaches its end", until("END-OF-REPLY", 60))
     time.sleep(2)
     a = look().find("END-OF-REPLY")
-    g.mouse(-4000, -4000, 1.5)
-    g.mouse(at[0] + 200, at[1] - 200, 1.5)
+    goto(at[0] + 200, at[1] - 200)
     g.wheel("up")
-    time.sleep(0.6)
-    f = look()
-    b = f.find("END-OF-REPLY")
+    b = other(lambda: look().find("END-OF-REPLY"), a)
     step("a notch up scrolls the feed: its end leaves the window", b is None or b[1] == a[1] + 60, (a, b))
     g.wheel("down")
-    time.sleep(0.6)
-    step("a notch down brings it back", look().find("END-OF-REPLY") == a)
+    step("a notch down brings it back", other(lambda: look().find("END-OF-REPLY"), b) == a)
     row = look().find("etc")
-    g.mouse(-4000, -4000, 1.5)
-    g.mouse(row[0] + 60, row[1] + 8, 1.5)
+    goto(row[0] + 60, row[1] + 8)
     g.shot("05-pointer")
+    was = strip(row)
     g.click()
-    time.sleep(0.5)
+    lit = other(lambda: strip(row), was)                             # a click that comes before the last one's frame is dropped, as it should be
     g.click()
+    other(lambda: strip(row), lit)                                   # the desktop sends a click to where the pointer is when it makes its frame
     g.mouse(300, 0, 0.5)                                             # off the row: the pointer is drawn over the text
-    step("a directory clicked twice opens", until("hoosh.cyml", 6))
+    step("a directory clicked twice opens", until("hoosh.cyml", 20))
     g.shot("06-opened")
 
     say("## sizes")
@@ -161,7 +206,7 @@ def move():
     step("maximized, the window is laid out again", placed(lambda p: p != at), (at, look().find(HINT)))
     g.shot("07-maximized")
     g.typ("still typing")
-    step("...and takes keys", until("still typing", 6))
+    step("...and takes keys", until("still typing", 20))
     clear()
     g.key("ctrl-f5", 1.5)
     step("...and back", placed(lambda p: p == at), (at, look().find(HINT)))
@@ -177,7 +222,7 @@ def move():
         m = len(serial())
         g.key("ctrl-f2", 1)
         g.key("down"); g.key("down"); g.key("ret")
-        if not step(f"started from the launcher ({n + 1})", wait_for("launching from the launcher:\nthoth", 5, m) and until(HINT, 60), serial()[m:][-200:]): break
+        if not step(f"started from the launcher ({n + 1})", wait_for("launching from the launcher:\nthoth", 5 * SLOW, m) and until(HINT, 60), serial()[m:][-200:]): break
         if n == 2: break
         if n == 1:
             g.typ("slow: y\n")
@@ -189,14 +234,18 @@ def move():
     m = len(serial())
     g.key("ctrl-f2", 1)
     g.key("ret")
-    step("puka opens over it", wait_for("terminal up", 60, m), serial()[m:][-200:])
+    step("puka opens over it", wait_for("terminal up", 60 * SLOW, m) and until("[ASSIST] >", 60), serial()[m:][-200:])
     time.sleep(1)
-    g.typ("zqzq")
-    time.sleep(1)
+    g.typ("zqzq")                                                    # a key before its window is in front goes to thoth, and takes the hint away
+    until("zqzq", 20)
     g.shot("09-two-windows")
+    n = shades()
+    step("...and the owl's eye is still behind it", n == 1, n)
     g.key("ctrl-tab", 1)
+    n = shades()
+    step("Ctrl+Tab gives thoth the focus back, and the eye beats", (n or 0) > 2, n)
     g.typ("mine")
-    step("Ctrl+Tab gives thoth the keys back", until("mine", 8))
+    step("...and the keys", until("mine", 20))
     g.shot("10-focus-back")
     leave()
 

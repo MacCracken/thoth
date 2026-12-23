@@ -156,7 +156,9 @@ fn _acp_write(p, n) {
     #ifndef CYRIUS_TARGET_AGNOS
     var sent = 0;
     while (sent < n) {
-        var w = sys_write(_acp_out, p + sent, n - sent);
+        var k = term_end_room(_acp_out, n - sent);            # 0.63.2: an editor that hangs reads no more
+        if (k == 0) { _acp_eof = 1; return 0; }
+        var w = sys_write(_acp_out, p + sent, k);
         if (w > 0) { sent = sent + w; }
         elif ((w == (0 - EAGAIN))) { fd_wait_ready(_acp_out, 1, 1000); }
         elif (w != (0 - 4)) { _acp_eof = 1; sent = n; }
@@ -488,20 +490,28 @@ fn _acp_take_line() {
     }
     return 0;
 }
+#ifdef CYRIUS_TARGET_AGNOS
+var _acp_in_poll = 0;             # 1 once the kernel has said that it cannot wait on _acp_in: a pipe before agnos 1.58.0, or the console
+#endif
 # _acp_read_more: read what is there, waiting up to `ms`. 1 when bytes came, 0 when none did, -1 at the end of the stream.
 fn _acp_read_more(ms) {
     _acp_rpos = 0;
     _acp_rlen = 0;
     #ifdef CYRIUS_TARGET_AGNOS
+    # 0.63.2: the read never waits, and every kernel answers it. Only "nothing yet" asks for a wait, which bytes or the last close ends.
     var t0 = clock_now_ms();
-    var waiting = 1;
-    while (waiting == 1) {
+    while (1 == 1) {
         var an = sys_read_nb(_acp_in, _acp_rbuf, ACP_RBUF_CAP);
         if (an > 0) { _acp_rlen = an; return 1; }
         if (an == 0) { return 0 - 1; }
         if ((an != (0 - 2)) && (an != (0 - 3))) { return 0 - 1; }
-        if ((clock_now_ms() - t0) >= ms) { waiting = 0; }
-        else { sys_pause(); }
+        var left = ms - (clock_now_ms() - t0);
+        if (left <= 0) { return 0; }
+        var w = 0 - 9;
+        if (_acp_in_poll == 0) { w = fd_wait_ready(_acp_in, 0, left); }
+        if (w == (0 - 4)) { return 0; }
+        if ((w == (0 - 9)) || (w == (0 - 38))) { _acp_in_poll = 1; }
+        if (w < 0) { sys_pause(); }                           # no wait to be had: a look at every tick
     }
     return 0;
     #endif
@@ -1788,7 +1798,7 @@ fn _acp_run_turn(text) {
 }
 # _acp_say_config (0.63.1): a config file that was not used, once for each time it was read: the editor may show no stderr. At every prompt when
 # none can run for it, or the prompt's own error is all there is.
-var _acp_bad_said[3];                # pointers: a load that finds a fault again makes a new string
+var _acp_bad_said[4];                # CFG_BAD_N pointers: a load that finds a fault again makes a new string
 fn _acp_say_config() {
     var i = 0;
     while (i < CFG_BAD_N) {
@@ -1923,7 +1933,12 @@ fn _acp_handle(v) {
         _acp_error(ACP_E_REQUEST, "id must be a number or a string");
         return 0;
     }
-    if (str_eq_cstr(m, "initialize") == 1) { return _acp_initialize(params); }
+    if (str_eq_cstr(m, "initialize") == 1) {
+        var first = 1 - _acp_ready;
+        _acp_initialize(params);
+        if ((first == 1) && (_acp_ready == 1)) { hooks_session_start(); }   # 0.63.2: once answered, and the next message is read when it is over
+        return 0;
+    }
     if (_acp_ready == 0) { _acp_error(ACP_E_REQUEST, "initialize comes first"); return 0; }
     if ((params == 0) || (bayan_json_v_tag(params) != JTAG_OBJ)) {
         if ((str_eq_cstr(m, "session/new") == 1) || (str_eq_cstr(m, "session/prompt") == 1) || (str_eq_cstr(m, "session/load") == 1) || (str_eq_cstr(m, "session/resume") == 1)) {
@@ -1963,6 +1978,7 @@ fn _acp_line_done() {
 }
 # _acp_pump: handle every whole line that can be had, waiting up to `ms` for the first bytes. Reaching the end of the stream ends the session.
 fn _acp_pump(ms) {
+    if (term_end_seen() != 0) { _acp_eof = 1; return 0; }     # 0.63.2: told to end is the end of the stream, with no line read after it
     var did = 0;
     while (_acp_take_line() == 1) {
         _acp_line_done();
@@ -2160,6 +2176,7 @@ fn _acp_ask() {
 
 # The wait polls: while a turn waits on the network or a command, drain stdin so a cancel is seen.
 fn _acp_poll() {
+    if (term_end_seen() != 0) { _acp_eof = 1; intr_signal(); return 0; }   # 0.63.2: before the next line, or a hook at the start held it
     if (_acp_busy == 0) { return 0; }                         # a wait outside a turn (a reload's probe) must not start another message
     if (_acp_eof == 1) { intr_signal(); return 0; }
     _acp_pump(0);
@@ -2199,7 +2216,8 @@ fn _acp_claim_stdio() {
     #endif
 }
 
-# acp_run: `thoth acp`, until the client closes stdin.
+# acp_run: `thoth acp`, until the client closes stdin, or (0.63.2) SIGTERM or SIGHUP: a prompt under way is then stopped and answered as cancelled,
+# what it did is kept, and the session ends as it does at the end of stdin. SIGINT is not held: it ends the process at once.
 fn acp_run() {
     _acp_buffers();
     out_mode_set(OUT_NULL);
@@ -2207,6 +2225,9 @@ fn acp_run() {
         emit_err("thoth: acp needs a dup2 this target does not have\n");
         return 1;
     }
+    term_end_hold();
+    term_end_writes(_acp_out);
+    term_err_drops();
     reply_observer_set(&_acp_on_reply);
     reason_sink_set(&_acp_on_reason);
     events_observer_set(&_acp_on_tool_call, &_acp_on_tool_result);
@@ -2236,11 +2257,14 @@ fn acp_run() {
             emit_err("): sessions last as long as this process\n");
         } else { sess_keep_active(conv_uid_of(conv_active())); }
     }
-    hooks_session_start();
-    while (_acp_eof == 0) { _acp_pump(1000); }
+    var idle = 1000;
+    if (term_end_held() == 1) { idle = 200; }             # how long a signal can wait to be seen, as at the line REPL's prompt
+    while (_acp_eof == 0) { _acp_pump(idle); }
+    exec_wait_poll_set(term_end_last());
     sess_persist_finish();
     jobs_session_end();                                  # 0.60.0 (gap 13)
     hooks_session_end();
+    if (term_end_seen() != 0) { return 128 + term_end_seen(); }
     return 0;
 }
 
