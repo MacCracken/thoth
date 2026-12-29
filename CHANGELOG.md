@@ -4,6 +4,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.63.3] - 2026-12-29
+
+**The window comes from a library now, the one that puka, jalwa and crab open theirs with.** thoth's own Wayland and setu code is gone ([ADR-0031](docs/adr/0031-the-window-is-cylanders.md)). What the window shows and which keys it takes is as it was.
+
+**What changes for you:**
+
+- **On Wayland the window has a frame** where the desktop draws one, and the pointer is your desktop's own arrow, not one of thoth's.
+- **On aethersafha the window opens at 960 × 600**, as it does on Wayland. It was 960 × 540. Without graphics memory, where a buffer holds 2 MiB, it is 915 × 572.
+- **Dragging the window's edge on aethersafha is smoother.** The picture took a new size at most five times a second, because the buffer before it could be gone too early. It takes each one now.
+
+### Changed
+
+- **`gwindow.cyr` is an adapter of 242 lines over cylander 0.2.1,** which is vendored with takhti 0.1.0 and setu 0.10.0 (was 0.9.1). `gsetu.cyr` is gone. `scripts/sync-cylander.sh` and `scripts/sync-takhti.sh` are new.
+- **The suites hold 10,732 assertions,** 189 fewer: the wire formats are tested in cylander.
+- **`scripts/live/setu-drive.py`** looks whether a buffer that was replaced is still there, instead of timing how soon the next came.
+
 ## [0.63.2] - 2026-12-23
 
 **A config that lost a comma no longer loses your deny list with it, and closing the terminal no longer loses the turn.** This is repair batch 24, checked against hoosh 2.14.2.

@@ -835,44 +835,6 @@ fn test_gui_eye_beat() {
     return 0;
 }
 
-fn test_gui_focus() {
-    test_group("the window knows whether it has the keyboard's focus (gwindow.cyr, 0.63.2)");
-    var sv_fd = gwl_wl_fd; var sv_seat = gwl_wl_seat_oid; var sv_kbd = gwl_wl_kbd_oid; var sv_ptr = gwl_wl_ptr_oid;
-    gwl_wl_fd = 0 - 1;
-    gwl_wl_frame_oid = 0; gwl_wl_cur_sync = 0; gwl_wl_reg_id = 0; gwl_wl_xdg_oid = 0; gwl_wl_xsurf_oid = 0; gwl_wl_top_oid = 0;
-    gwl_wl_busy_oid = 0; gwl_wl_buf_oid = 0; gwl_wl_ptr_oid = 7;
-    gwl_wl_kq_head = 0; gwl_wl_kq_tail = 0; gwl_wl_rep_code = 0;
-    gwl_win_foc = 0 - 1;
-    assert_eq(gwl_win_focused(1), 1, "a desktop that has said nothing of the focus counts as giving it");
-    # the seat
-    gwl_wl_seat_oid = 9; gwl_wl_kbd_oid = 0;
-    gwl_wl_rlen = _tg_wire(0, 9, GWL_EV_SEAT_CAPS, 12); store32(&gwl_wl_rbuf + 8, 1); gwl_wl__parse();
-    assert_eq(gwl_win_focused(1), 1, "...and so does a seat with a pointer alone");
-    gwl_wl_rlen = _tg_wire(0, 9, GWL_EV_SEAT_CAPS, 12); store32(&gwl_wl_rbuf + 8, 3); gwl_wl__parse();
-    assert(gwl_wl_kbd_oid != 0, "a seat with a keyboard is asked for it");
-    assert_eq(gwl_win_focused(1), 0, "...and says when the focus comes: a window that opens without it has none");
-    # the keyboard
-    gwl_wl_kbd_oid = 9; gwl_wl_seat_oid = 0;
-    gwl_wl_rlen = _tg_wire(0, 9, 0, 16); gwl_wl__parse();
-    assert_eq(gwl_win_focused(1), 0, "the keymap, event 0, says nothing of it");
-    gwl_wl_rlen = _tg_wire(0, 9, 1, 20); gwl_wl__parse();
-    assert_eq(gwl_win_focused(1), 1, "enter, event 1, gives it");
-    gwl_wl__key_event(30, 1, 1000);
-    gwl_wl_rlen = _tg_wire(0, 9, 2, 16); gwl_wl__parse();
-    assert_eq(gwl_win_focused(1), 0, "leave, event 2, takes it");
-    assert_eq(gwl_wl__repeat_due_in(1000), 0 - 1, "...with the held key");
-    gwl_wl__key_event(30, 0, 1010);
-    assert_eq(gwl_win_focused(1), 0, "a release says nothing of the focus");
-    gwl_wl_rlen = _tg_wire(0, 9, GWL_EV_KBD_MODS, 28); gwl_wl__parse();
-    assert_eq(gwl_win_focused(1), 0, "...nor do the modifiers, which a desktop may send ahead of it");
-    gwl_wl__key_event(30, 1, 1020);
-    assert_eq(gwl_win_focused(1), 1, "a key pressed here does");
-    gwl_wl_kq_head = 0; gwl_wl_kq_tail = 0; gwl_wl_rep_code = 0; gwl_wl_mods = 0;
-    gwl_win_foc = 0 - 1;
-    gwl_wl_fd = sv_fd; gwl_wl_seat_oid = sv_seat; gwl_wl_kbd_oid = sv_kbd; gwl_wl_ptr_oid = sv_ptr; gwl_wl_rlen = 0;
-    return 0;
-}
-
 # GUI feed scrollback (0.30.14): PgUp/PgDn/End page the bottom-anchored feed; a submit snaps back to newest.
 # PURE (drives gscroll_* + gfeed_build over session_history); the present-loop dirty-repaint is main-only.
 fn test_gui_scroll() {
@@ -911,198 +873,6 @@ fn test_gui_scroll() {
     gr_raster(gframe_build(900, 400), _scbuf, 900, 400);
     _gui_ppm_dump(_scbuf, 900, 400, "/tmp/thoth_gui_scroll.ppm");
     session_history_clear(); gscroll_reset(); gcomp_reset();
-    return 0;
-}
-
-# 0.52.3: under Wayland a held key's repeat is the CLIENT's job, and the window did none — a 1.5 s hold of Backspace
-# deleted one character (live, headless Hyprland). And releases shared the 32-slot key ring with the presses, so an
-# undrained burst dropped keys ("hello from aarch64" arrived as "hello from aarch6" in the aarch64 build under qemu).
-fn test_gui_key_repeat() {
-    test_group("a held key repeats at repeat_info's rate; releases no longer fill the key ring (gwindow.cyr, 0.52.3)");
-    var sv_rate = gwl_wl_rep_rate; var sv_delay = gwl_wl_rep_delay; var sv_kbd = gwl_wl_kbd_oid;
-    gwl_wl_kq_head = 0; gwl_wl_kq_tail = 0; gwl_wl_rep_code = 0; gwl_wl_mods = 0;
-    gwl_wl_frame_oid = 0; gwl_wl_cur_sync = 0; gwl_wl_reg_id = 0; gwl_wl_ptr_oid = 0; gwl_wl_buf_oid = 0; gwl_wl_busy_oid = 0;
-    gwl_wl_kbd_oid = 9;
-    var rec[24];
-    var o = _tg_wire(0, 9, GWL_EV_KBD_REPEAT_INFO, 16);
-    store32(&gwl_wl_rbuf + 8, 40); store32(&gwl_wl_rbuf + 12, 250);
-    gwl_wl_rlen = o; gwl_wl__parse();
-    assert_eq(gwl_wl_rep_rate, 40, "repeat_info's rate is read off the wire");
-    assert_eq(gwl_wl_rep_delay, 250, "...and its delay");
-    gwl_wl__key_event(30, 1, 1000);
-    assert_eq(gwl_wl_pop_key(&rec), 1, "a press is queued");
-    assert_eq(load64(&rec + 8), 1, "...as a press");
-    assert_eq(gwl_wl__repeat_due_in(1000), 250, "the held key's first repeat is due after the delay");
-    assert_eq(gwl_wl__repeat_tick(1249), 0, "nothing repeats before the delay");
-    assert_eq(gwl_wl__repeat_tick(1250), 1, "the first repeat comes at the delay");
-    assert_eq(gwl_wl_pop_key(&rec), 1, "...queued");
-    assert_eq(load64(&rec), 30, "...the held key");
-    assert_eq(load64(&rec + 8), 2, "...as a repeat");
-    var k = 0; var t = 1251;
-    while (t <= 2250) { k = k + gwl_wl__repeat_tick(t); t = t + 1; }
-    assert_eq(k, 40, "then 40 in the next second (one every 25 ms)");
-    gwl_wl_kq_head = 0; gwl_wl_kq_tail = 0;
-    assert_eq(gwl_wl__repeat_tick(9000), GWL_REP_CATCHUP, "a late tick catches up at most GWL_REP_CATCHUP, never a flood after a stall");
-    assert_eq(gwl_wl__repeat_tick(9001), 0, "...and the backlog past that is dropped, not owed");
-    gwl_wl__key_event(30, 0, 9002);
-    gwl_wl_kq_head = 0; gwl_wl_kq_tail = 0;
-    assert_eq(gwl_wl__repeat_tick(20000), 0, "the key's release ends its repeat");
-    assert_eq(gwl_wl__repeat_due_in(20000), 0 - 1, "...and nothing is due");
-    gwl_wl__key_event(30, 0, 20001);
-    assert_eq(gwl_wl_kq_tail, 0, "a release queues nothing (nothing reads one)");
-    gwl_wl__key_event(42, 1, 30000);
-    gwl_wl_kq_head = 0; gwl_wl_kq_tail = 0;
-    assert_eq(gwl_wl__repeat_tick(40000), 0, "a held Shift never repeats");
-    gwl_wl__key_event(30, 1, 50000);
-    gwl_wl__key_event(31, 1, 50100);
-    gwl_wl_kq_head = 0; gwl_wl_kq_tail = 0;
-    gwl_wl__repeat_tick(50350);
-    assert_eq(gwl_wl_pop_key(&rec), 1, "a second key pressed while one is held");
-    assert_eq(load64(&rec), 31, "...is the one that repeats");
-    o = _tg_wire(0, 9, GWL_EV_KBD_LEAVE, 16);
-    gwl_wl_rlen = o; gwl_wl__parse();
-    assert_eq(gwl_wl__repeat_due_in(50400), 0 - 1, "the keyboard focus leaving ends the repeat");
-    gwl_wl_rep_rate = 0;
-    gwl_wl__key_event(30, 1, 60000);
-    assert_eq(gwl_wl__repeat_tick(70000), 0, "a repeat_info rate of 0 turns repeat off");
-    assert_eq(gwl_wl__repeat_due_in(70000), 0 - 1, "...nothing is due");
-    gwl_wl_kq_head = 0; gwl_wl_kq_tail = 0; gwl_wl_rep_rate = 25; gwl_wl_rep_code = 0;
-    var i = 0;
-    while (i < 255) { gwl_wl__key_event(30, 1, 0); gwl_wl__key_event(30, 0, 0); i = i + 1; }
-    var got = 0;
-    while (gwl_wl_pop_key(&rec) == 1) { got = got + 1; }
-    assert_eq(got, 255, "255 keys with their releases, undrained, lose none");
-    gwl_wl_kq_head = 0; gwl_wl_kq_tail = 0; gwl_wl_rep_code = 0;
-    o = _tg_wire(0, 9, GWL_EV_KBD_KEY, 16);                        # declares 16 bytes: no key or state to read
-    store32(&gwl_wl_rbuf + 16, 30); store32(&gwl_wl_rbuf + 20, 1);
-    gwl_wl_rlen = o; gwl_wl__parse();
-    assert_eq(gwl_wl_key_pending(), 0, "a key event declaring fewer bytes than a key carries is not read past its end");
-    gwl_wl_rep_rate = sv_rate; gwl_wl_rep_delay = sv_delay; gwl_wl_kbd_oid = sv_kbd; gwl_wl_rep_code = 0;
-    gwl_wl_kq_head = 0; gwl_wl_kq_tail = 0; gwl_wl_rlen = 0;
-    return 0;
-}
-
-# 0.52.3: the window backend is chosen per build, and the wait is the backend's. The Wayland seam's calls were raw
-# x86_64-Linux numbers compiled into every lane (on AGNOS #41 is sleep_ms; aarch64 has no `poll`), and the present loop
-# waited with its own raw `poll`. On a pipe: the peek, the timed wait (aarch64 converts it to a timespec) and a ready fd.
-fn test_gui_backend() {
-    test_group("the window backend is per target, and the wait is the backend's (gwindow.cyr, 0.52.3)");
-    #ifdef CYRIUS_TARGET_LINUX
-    assert_eq(gwl_win_backend_linux(0), GWL_BACKEND_WAYLAND, "Linux has the Wayland backend");
-    assert_eq(gwl_win_backend_linux(""), GWL_BACKEND_WAYLAND, "...with an empty SETU_SOCKET too");
-    assert_eq(gwl_win_backend_linux("/run/setu"), GWL_BACKEND_SETU, "...and setu when it names a socket");
-    assert_eq(gwl_win_backend_select(), gwl_win_backend_linux(getenv("SETU_SOCKET")), "...which is where it is read from");
-    assert((gwl_win_keeps_ctrl(1) == 0) && (gwl_win_outlives(1) == 0), "a Wayland compositor passes the Ctrl chords on, and takes the window down with its program");
-    var fds[8];
-    assert_eq(sys_pipe(&fds), 0, "a pipe to wait on");
-    var rfd = load32(&fds);
-    var wfd = load32(&fds + 4);
-    var sv = gwl_wl_fd;
-    gwl_wl_fd = rfd;
-    assert_eq(gwl_win_wait(1, 0), 0, "an empty fd: a peek returns 0 at once");
-    var t0 = clock_now_ms();
-    assert_eq(gwl_win_wait(1, 60), 0, "a timed wait on an empty fd times out");
-    assert((clock_now_ms() - t0) >= 50, "...after its timeout, not at once");
-    file_write(wfd, "x", 1);
-    assert(gwl_win_wait(1, 1000) > 0, "a readable fd: the wait returns it");
-    var one[8];
-    file_read(rfd, &one, 1);
-    assert_eq(gwl_win_wait(1, 0), 0, "...and drained, a peek is empty again");
-    file_close(rfd);
-    file_close(wfd);
-    gwl_wl_fd = sv;
-    #endif
-    #ifndef CYRIUS_TARGET_LINUX
-    assert_eq(gwl_win_backend_select(), GWL_BACKEND_NONE, "macOS and Windows have no window backend: thoth gui refuses before any call");
-    assert(strlen(gwl_win_backend_none_reason()) > 20, "...and says why");
-    #endif
-    return 0;
-}
-
-# 0.52.3: the window's buffer and fd-passing calls, run for real on whatever architecture the suite runs on. On aarch64
-# the x86_64 numbers of memfd_create / ftruncate / sendmsg passed through unrenumbered (319 unknown, 77 `tee`, 46
-# `ftruncate`), so the window never had a buffer there. A socketpair stands in for the compositor: the buffer is made,
-# the memfd is really sized, and the fd that arrives on the other end IS that memfd. 0.52.4: the three go through the
-# stdlib's wrappers — cyrius 6.6.5's `sendmsg` 46 → 211 row turned 0.52.3's native aarch64 46 (ftruncate) into a
-# sendmsg, and 8 of these assertions failed under qemu-aarch64 at the 6.6.6 pin until the switch.
-fn test_gui_shm_calls() {
-    test_group("the window's buffer + fd-passing calls run as themselves on this architecture (gwindow.cyr, 0.52.3)");
-    #ifdef CYRIUS_TARGET_LINUX
-    var sv_fd = gwl_wl_fd; var sv_shm = gwl_wl_shm_oid; var sv_id = gwl_wl_next_id; var sv_buf = gwl_wl_buf_oid;
-    var sp[8];
-    assert_eq(sys_socketpair(1, 1, 0, &sp), 0, "a unix socketpair stands in for the compositor");
-    var a = load32(&sp);
-    var b = load32(&sp + 4);
-    gwl_wl_fd = a; gwl_wl_shm_oid = 5; gwl_wl_next_id = 40;
-    gwl_shm_fd = 0 - 1; gwl_shm_ptr = 0; gwl_shm_cap = 0; gwl_shm_pool = 0; gwl_shm_size = 0;
-    var ptr = gwl_shm_create(8, 4);
-    assert(ptr != 0, "the buffer is made: memfd_create, ftruncate and mmap each ran as themselves");
-    var st[160];
-    assert_eq(sys_fstat(gwl_shm_fd, &st), 0, "the memfd is a real fd");
-    assert_eq(load64(&st + 48), 8 * 4 * 4, "...sized by ftruncate to the buffer (aarch64: x86's 77 ran `tee` through 6.6.4, a native 46 runs sendmsg from 6.6.5)");
-    if (ptr != 0) { store32(ptr, 0x11223344); }
-    var iov[16];
-    var got[128];
-    store64(&iov, &got);
-    store64(&iov + 8, 128);
-    var cm[32];
-    store64(&cm, 0);
-    var mh[56];
-    store64(&mh, 0); store64(&mh + 8, 0);
-    store64(&mh + 16, &iov); store64(&mh + 24, 1);
-    store64(&mh + 32, &cm); store64(&mh + 40, 32); store64(&mh + 48, 0);
-    var n = sys_recvmsg(b, &mh, 0x40);                          # MSG_DONTWAIT: a send that never happened fails here, never hangs
-    assert(n >= 16, "the compositor's end receives the create_pool request");
-    assert_eq(load32(&got), 5, "...addressed to wl_shm");
-    assert_eq(load32(&got + 4) & 0xFFFF, GWL_OP_SHM_CREATE_POOL, "...as create_pool");
-    assert_eq(load32(&cm + 16 - 4), 1, "...with SCM_RIGHTS ancillary data (sendmsg ran as itself; on aarch64 x86's 46 ran ftruncate)");
-    var passed = load32(&cm + 16);
-    var st2[160];
-    assert_eq(sys_fstat(passed, &st2), 0, "the passed fd is live");
-    assert_eq(load64(&st2 + 8), load64(&st + 8), "...and it IS the memfd (the same inode)");
-    file_close(passed);
-    if (ptr != 0) { syscall(GWL_NR_MUNMAP, gwl_shm_ptr, gwl_shm_size); }
-    file_close(gwl_shm_fd);
-    file_close(a); file_close(b);
-    gwl_shm_fd = 0 - 1; gwl_shm_ptr = 0; gwl_shm_cap = 0; gwl_shm_pool = 0; gwl_shm_size = 0;
-    gwl_wl_fd = sv_fd; gwl_wl_shm_oid = sv_shm; gwl_wl_next_id = sv_id; gwl_wl_buf_oid = sv_buf;
-    #endif
-    return 0;
-}
-
-# 0.52.1: the present gate waits on the buffer that was ATTACHED. A configure landing while a frame was in flight made
-# the resize destroy that buffer and create another; its release arrived addressed to the old id and was ignored, so
-# gwl_win_ready never returned 1 again — the window froze at its old size (reproduced live on Hyprland through a
-# logging proxy). Wire bytes through the real parser.
-fn _tg_wire(off, oid, op, size): i64 { store32(&gwl_wl_rbuf + off, oid); store32(&gwl_wl_rbuf + off + 4, (size << 16) | op); return off + size; }
-fn test_gui_buffer_busy() {
-    test_group("the present gate follows the attached buffer across a resize (gwindow.cyr, 0.52.1)");
-    var sv_fd = gwl_wl_fd;
-    gwl_wl_frame_oid = 0; gwl_wl_frame_done = 1; gwl_wl_cur_sync = 0; gwl_wl_reg_id = 0; gwl_wl_ptr_oid = 0; gwl_wl_kbd_oid = 0;
-    gwl_wl_buf_busy = 1; gwl_wl_busy_oid = 14; gwl_wl_buf_oid = 18;        # frame on buffer 14 in flight; a resize made 18
-    assert_eq(gwl_win_ready(1), 0, "a frame in flight is not ready");
-    var o = _tg_wire(0, 14, GWL_EV_BUFFER_RELEASE, 8);
-    gwl_wl_rlen = o; gwl_wl__parse();
-    assert_eq(gwl_wl_buf_busy, 0, "the release addressed to the ATTACHED buffer clears it, though a resize replaced that buffer");
-    assert_eq(gwl_win_ready(1), 1, "...so the window presents again (it froze here)");
-    gwl_wl_buf_busy = 1;
-    o = _tg_wire(0, 18, GWL_EV_BUFFER_RELEASE, 8);                         # (the new buffer was never attached; a stray one)
-    gwl_wl_rlen = o; gwl_wl__parse();
-    assert_eq(gwl_wl_buf_busy, 1, "a release for a buffer that was never attached does not clear the wait");
-    # the server may delete the destroyed buffer without a release: its delete_id ends the wait too
-    gwl_wl_buf_busy = 1; gwl_wl_busy_oid = 14;
-    o = _tg_wire(0, GWL_WL_DISPLAY_ID, GWL_EV_DISPLAY_DELETE, 12); store32(&gwl_wl_rbuf + 8, 13);
-    gwl_wl_rlen = o; gwl_wl__parse();
-    assert_eq(gwl_wl_buf_busy, 1, "a delete_id for another object leaves the wait");
-    o = _tg_wire(0, GWL_WL_DISPLAY_ID, GWL_EV_DISPLAY_DELETE, 12); store32(&gwl_wl_rbuf + 8, 14);
-    gwl_wl_rlen = o; gwl_wl__parse();
-    assert_eq(gwl_wl_buf_busy, 0, "the delete_id for the attached buffer ends it (the server holds it no longer)");
-    gwl_wl_buf_busy = 1; gwl_wl_busy_oid = 14;
-    store32(&gwl_wl_rbuf + 8, 14);                                         # the id sits where a 12-byte message would carry it
-    o = _tg_wire(0, GWL_WL_DISPLAY_ID, GWL_EV_DISPLAY_DELETE, 8);          # ...but this one DECLARES 8: no argument to read
-    gwl_wl_rlen = o; gwl_wl__parse();
-    assert_eq(gwl_wl_buf_busy, 1, "a delete_id declaring no argument is not read past its end");
-    gwl_wl_buf_busy = 0; gwl_wl_busy_oid = 0; gwl_wl_buf_oid = 0; gwl_wl_rlen = 0; gwl_wl_fd = sv_fd;
     return 0;
 }
 
@@ -1943,105 +1713,10 @@ fn test_gui_resumed_cards() {
 
 # GUI pointer plumbing (0.49.0, F4): the frame records its rectangles as it lays them out, gframe_hit resolves a
 # surface point to a pane by those same numbers, the sidebar / tree resolve a row by the scroll origin they drew
-# with, and gpointer_click / gpointer_wheel act on the GUI state exactly as the keyboard paths do. The wire half —
-# wl_pointer events decoded from bytes — is fed wire-shaped arguments straight into gwl_wl__ptr_decode.
+# with, and gpointer_click / gpointer_wheel act on the GUI state exactly as the keyboard paths do. What the window makes of
+# cylander's events is in gwindow.cyr's cases.
 fn test_gui_pointer() {
     test_group("GUI pointer: hit-test, click-to-switch, wheel (0.49.0, F4)");
-    # --- the wire decoder: fixed 24.8, enter/motion/button/axis, the ring ---
-    assert_eq(gwl_wl_fixed_px(256 * 100), 100, "wl_fixed 100.0 -> 100 px");
-    assert_eq(gwl_wl_fixed_px(256 * 100 + 200), 100, "wl_fixed 100.78 -> 100 px (floored)");
-    assert_eq(gwl_wl_fixed_px(0xFFFFFF00), 0, "wl_fixed -1.0 -> 0 (a coordinate off the surface clamps to its edge)");
-    var args[32];
-    gwl_wl_pq_head = 0; gwl_wl_pq_tail = 0; gwl_wl_ptr_in = 0;
-    store32(&args, 77); store32(&args + 4, 9); store32(&args + 8, 256 * 300); store32(&args + 12, 256 * 40);   # enter(serial, surface, sx, sy)
-    assert_eq(gwl_wl__ptr_decode(GWL_EV_PTR_ENTER, &args), 77, "enter returns its serial (set_cursor needs it)");
-    assert_eq(gwl_wl_ptr_in, 1, "...and the pointer is in");
-    assert_eq(gwl_wl_ptr_x, 300, "...at x 300");
-    assert_eq(gwl_wl_ptr_y, 40, "...y 40");
-    assert_eq(gwl_wl_ptr_pending(), 0, "an enter queues nothing (hover is not an event the app wants)");
-    store32(&args, 5); store32(&args + 4, 256 * 310 + 128); store32(&args + 8, 256 * 45);                        # motion(time, sx, sy)
-    gwl_wl__ptr_decode(GWL_EV_PTR_MOTION, &args);
-    assert_eq(gwl_wl_ptr_x, 310, "motion moves the live position (310.5 -> 310)");
-    assert_eq(gwl_wl_ptr_pending(), 0, "...and queues nothing");
-    store32(&args, 78); store32(&args + 4, 6); store32(&args + 8, 272); store32(&args + 12, 1);                  # button(serial, time, BTN_LEFT, pressed)
-    gwl_wl__ptr_decode(GWL_EV_PTR_BUTTON, &args);
-    store32(&args + 12, 0);                                                                                       # ...released
-    gwl_wl__ptr_decode(GWL_EV_PTR_BUTTON, &args);
-    gwl_wl_axis_acc = 0;
-    store32(&args, 7); store32(&args + 4, 0); store32(&args + 8, 256 * 15);                                       # axis(time, vertical, +15.0)
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);
-    store32(&args + 4, 1);                                                                                        # a horizontal axis: ignored
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);
-    store32(&args, 0); store32(&args + 4, 0); store32(&args + 8, 0xFFFFF100);                                     # axis vertical -15.0
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);
-    store32(&args + 8, 100);                                                                                      # a touchpad's 0.39 px: accumulates, no record yet
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);                                                                   # 300/256 -> one whole px, 44 left
-    var rec[32];
-    assert_eq(gwl_wl_pop_ptr(&rec), 1, "the press is queued");
-    assert_eq(load64(&rec), GWL_PTR_BUTTON, "...as a BUTTON record");
-    assert_eq(load64(&rec + 8), 310, "...at the position of the last motion (x)");
-    assert_eq(load64(&rec + 16), 45, "...(y)");
-    assert_eq(load64(&rec + 24), 272, "...carrying BTN_LEFT");
-    assert_eq(gwl_wl_pop_ptr(&rec), 1, "the wheel step is queued (the release was not)");
-    assert_eq(load64(&rec), GWL_PTR_AXIS, "...as an AXIS record");
-    assert_eq(load64(&rec + 24), 15, "...+15 px");
-    assert_eq(load64(&rec + 8), 310, "...at the pointer's x (the wheel resolves its pane from it)");
-    assert_eq(load64(&rec + 16), 45, "...and y");
-    assert_eq(gwl_wl_pop_ptr(&rec), 1, "the negative wheel step is queued (the horizontal one was not)");
-    assert_eq(load64(&rec + 24), 0 - 15, "...-15 px");
-    assert_eq(gwl_wl_pop_ptr(&rec), 1, "three sub-pixel touchpad steps add up to one record");
-    assert_eq(load64(&rec + 24), 1, "...of 1 px");
-    assert_eq(gwl_wl_axis_acc, 44, "...with the fraction carried (300 - 256)");
-    assert_eq(load64(&rec + 8), 310, "...at the pointer's position too");
-    assert_eq(gwl_wl_pop_ptr(&rec), 0, "the ring is drained");
-    # the ring holds 31 records and drops the rest; the head wraps
-    var wi = 0;
-    store32(&args, 80); store32(&args + 4, 6); store32(&args + 8, 272); store32(&args + 12, 1);
-    while (wi < 40) { gwl_wl__ptr_decode(GWL_EV_PTR_BUTTON, &args); wi = wi + 1; }
-    var wn = 0;
-    while (gwl_wl_pop_ptr(&rec) == 1) { wn = wn + 1; }
-    assert_eq(wn, 31, "forty presses: the ring keeps 31 and drops the rest (never past its slots)");
-    gwl_wl__ptr_decode(GWL_EV_PTR_BUTTON, &args);
-    assert_eq(gwl_wl_pop_ptr(&rec), 1, "...and takes records again after the wrap");
-    assert_eq(gwl_wl_pop_ptr(&rec), 0, "...one");
-    # a short frame (a size below the event's argument bytes) is dropped, never decoded past its end
-    assert_eq(gwl_wl__ptr_need(GWL_EV_PTR_ENTER), 16, "enter carries 16 argument bytes");
-    assert_eq(gwl_wl__ptr_need(GWL_EV_PTR_BUTTON), 16, "button 16");
-    assert_eq(gwl_wl__ptr_need(GWL_EV_PTR_AXIS), 12, "axis 12");
-    assert_eq(gwl_wl__ptr_need(GWL_EV_PTR_LEAVE), 8, "leave 8");
-    gwl_wl_ptr_oid = 9; gwl_wl_rlen = 0;
-    gwl_wire_hdr_put(&gwl_wl_rbuf, 9, GWL_EV_PTR_BUTTON, 8);                     # a button frame declaring NO arguments
-    store32(&gwl_wl_rbuf + 8, 0); store32(&gwl_wl_rbuf + 12, 0); store32(&gwl_wl_rbuf + 16, 272); store32(&gwl_wl_rbuf + 20, 1);   # ...followed by press-shaped bytes
-    gwl_wl__ptr(0, GWL_EV_PTR_BUTTON);
-    assert_eq(gwl_wl_pop_ptr(&rec), 0, "a size-8 button frame queues nothing (the bytes after it are not its arguments)");
-    gwl_wire_hdr_put(&gwl_wl_rbuf, 9, GWL_EV_PTR_BUTTON, 24);
-    gwl_wl__ptr(0, GWL_EV_PTR_BUTTON);
-    assert_eq(gwl_wl_pop_ptr(&rec), 1, "...a full-size one does");
-    gwl_wl_ptr_oid = 0;
-    # the set_cursor request on the wire (composed into the send scratch; the socket is closed here, so the send
-    # fails harmlessly): 24 bytes to the wl_pointer, opcode 0, serial, our surface, hotspot 0,0
-    gwl_wl_ptr_oid = 5; gwl_wl_cur_surf = 7; gwl_wl_cur_buf = 8; gwl_wl_cur_committed = 1;
-    gwl_wl__cursor_show(77);
-    assert_eq(gwl_wire_msg_id(&gwl_wl_sbuf), 5, "set_cursor goes to the wl_pointer object");
-    assert_eq(gwl_wire_msg_op(&gwl_wl_sbuf), GWL_OP_PTR_SET_CURSOR, "...opcode 0");
-    assert_eq(gwl_wire_msg_size(&gwl_wl_sbuf), 24, "...24 bytes: header + serial + surface + two hotspot ints");
-    assert_eq(load32(&gwl_wl_sbuf + 8), 77, "...the enter's serial");
-    assert_eq(load32(&gwl_wl_sbuf + 12), 7, "...our cursor surface");
-    assert_eq(load32(&gwl_wl_sbuf + 16), 0, "...hotspot x 0");
-    assert_eq(load32(&gwl_wl_sbuf + 20), 0, "...hotspot y 0 (the arrow's tip)");
-    gwl_wl_ptr_oid = 0; gwl_wl_cur_surf = 0; gwl_wl_cur_buf = 0; gwl_wl_cur_committed = 0;
-    store32(&args, 79); store32(&args + 4, 9);
-    gwl_wl__ptr_decode(GWL_EV_PTR_LEAVE, &args);
-    assert_eq(gwl_wl_ptr_in, 0, "leave takes the pointer out");
-    # the cursor bitmap: a 12x19 ARGB arrow, opaque ink on a transparent field
-    var cur = alloc(GWL_CUR_W * GWL_CUR_H * 4);
-    gwl_wl__cursor_paint(cur);
-    assert_eq(load32(cur) & 0xFFFFFFFF, 0xFF000000, "the hotspot pixel (0,0) is opaque black");
-    assert_eq(load32(cur + (GWL_CUR_W - 1) * 4) & 0xFFFFFFFF, 0, "the top-right pixel is transparent");
-    assert_eq(load32(cur + (5 * GWL_CUR_W + 2) * 4) & 0xFFFFFFFF, 0xFFFFFFFF, "an interior pixel is opaque white");
-
     # --- the frame's hit-test over a 960x600 window with the sidebar + tree shown ---
     session_reset(); session_history_clear();
     session_history_append("user", "first", 5); session_history_append("assistant", "one", 3);
@@ -2180,106 +1855,41 @@ fn test_gui_pointer() {
     assert_eq(_gconv_first_drawn, c0, "...and the sidebar keeps its origin");
     # --- the pump: the loop's drain over the ring — everything applied, or everything discarded ---
     gfocus_set(GFOCUS_TREE);
-    gwl_wl_pq_head = 0; gwl_wl_pq_tail = 0; gwl_wl_axis_acc = 0;
-    store32(&args, 5); store32(&args + 4, 256 * 700); store32(&args + 8, 256 * 100);
-    gwl_wl__ptr_decode(GWL_EV_PTR_MOTION, &args);                       # over the feed
-    store32(&args, 81); store32(&args + 4, 6); store32(&args + 8, 272); store32(&args + 12, 1);
-    gwl_wl__ptr_decode(GWL_EV_PTR_BUTTON, &args);                       # a click on the feed -> focus the composer
-    store32(&args, 7); store32(&args + 4, 0); store32(&args + 8, 0xFFFFF100);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);                         # a wheel step toward older
+    var rec[32];
+    gwl_win_is(0);
+    _tgw_button(1, 700, 100);                                            # a click on the feed -> focus the composer
+    _tgw_wheel(15, 0, 700, 100);                                         # a notch away from the operator: toward older
     assert_eq(gpointer_pump(1), 0, "a discarding pump drains the ring and changes nothing");
     assert_eq(gfocus(), GFOCUS_TREE, "...focus untouched");
     assert_eq(gscroll(), 0, "...scroll untouched");
-    assert_eq(gwl_wl_ptr_pending(), 0, "...the ring empty");
-    store32(&args, 81); store32(&args + 4, 6); store32(&args + 8, 272); store32(&args + 12, 1);
-    gwl_wl__ptr_decode(GWL_EV_PTR_BUTTON, &args);
-    store32(&args, 7); store32(&args + 4, 0); store32(&args + 8, 0xFFFFF100);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);
+    assert_eq(gwl_win_next_pointer(0, &rec), 0, "...the ring empty");
+    _tgw_button(1, 700, 100);
+    _tgw_wheel(15, 0, 700, 100);
     assert_eq(gpointer_pump(0), 1, "an applying pump changes the view");
     assert_eq(gfocus(), GFOCUS_COMPOSER, "...the click focused the composer");
     assert_eq(gscroll(), 60, "...the wheel step scrolled three lines toward older");
-    assert_eq(gwl_wl_ptr_pending(), 0, "...and the ring is empty");
+    assert_eq(gwl_win_next_pointer(0, &rec), 0, "...and the ring is empty");
     # one view-changing click per batch: a second press in the same drain is dropped
     gfocus_set(GFOCUS_TREE); gscroll_reset();
-    store32(&args, 82); store32(&args + 4, 6); store32(&args + 8, 272); store32(&args + 12, 1);
-    gwl_wl__ptr_decode(GWL_EV_PTR_BUTTON, &args);                       # click 1: feed -> focus composer
-    gwl_wl_ptr_x = tx; gwl_wl_ptr_y = t0 + 3;
-    gwl_wl__ptr_decode(GWL_EV_PTR_BUTTON, &args);                       # click 2: a tree row — would focus the tree
+    _tgw_button(1, 700, 100);                                            # click 1: feed -> focus composer
+    _tgw_button(1, tx, t0 + 3);                                          # click 2: a tree row — would focus the tree
     assert_eq(gpointer_pump(0), 1, "two presses in one batch: the first applies");
     assert_eq(gfocus(), GFOCUS_COMPOSER, "...the second is dropped (the frame is stale after the first)");
-    # 0.52.1: the axis SOURCE picks the gain — a touchpad's delta is the distance to move (1:1); a notch is scaled. Every
-    # delta was scaled like a notch, so a two-finger scroll ran the feed four pixels per finger pixel (live, Hyprland).
-    # The source can follow the axis inside the frame (Hyprland 0.56 sends axis, axis_source, frame — seen through a
-    # logging proxy), so a v5 seat's delta is pushed at the FRAME.
-    var sv_sv = gwl_wl_seat_ver;
-    gwl_wl_seat_ver = 5;
-    gscroll_reset(); gwl_wl_pq_head = 0; gwl_wl_pq_tail = 0; gwl_wl_axis_acc = 0; gwl_wl_axis_src = 0 - 1; gwl_wl_axis_pend = 0;
-    gwl_wl_ptr_x = 700; gwl_wl_ptr_y = 100;
-    store32(&args, 7); store32(&args + 4, 0); store32(&args + 8, 0xFFFFFB00);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);                         # -5.0 px FIRST (Hyprland's order)
-    assert_eq(gwl_wl_ptr_pending(), 0, "a v5 seat's axis is held until its frame ends (the source may still come)");
-    store32(&args, 1);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS_SOURCE, &args);                  # ...then finger
-    gwl_wl__ptr_decode(GWL_EV_PTR_FRAME, &args);
-    assert_eq(gwl_wl_pop_ptr(&rec), 1, "the frame pushes the touchpad step");
-    assert_eq(load64(&rec), GWL_PTR_AXIS_FINE, "...as FINE, though its source came AFTER the axis");
-    assert_eq(load64(&rec + 24), 0 - 5, "...carrying its whole-px delta");
-    assert_eq(gwl_wl_axis_src, 0 - 1, "the frame ends the source (the next frame names its own)");
-    store32(&args, 1);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS_SOURCE, &args);                  # source FIRST (wlroots' order)
-    store32(&args, 7); store32(&args + 4, 0); store32(&args + 8, 0xFFFFFB00);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);
-    gwl_wl__ptr_decode(GWL_EV_PTR_FRAME, &args);
-    assert_eq(gwl_wl_pop_ptr(&rec), 1, "a source-first frame is pushed too");
-    assert_eq(load64(&rec), GWL_PTR_AXIS_FINE, "...as FINE");
-    store32(&args, 7); store32(&args + 4, 0); store32(&args + 8, 0xFFFFFB00);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);                         # a frame that names no source
-    gwl_wl__ptr_decode(GWL_EV_PTR_FRAME, &args);
-    assert_eq(gwl_wl_pop_ptr(&rec), 1, "an unnamed source's step is pushed");
-    assert_eq(load64(&rec), GWL_PTR_AXIS, "...as a NOTCH (the old scaling — a compositor that names none)");
-    store32(&args, 7); store32(&args + 4, 0); store32(&args + 8, 0xFFFFF100);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);                         # -15 wheel
-    store32(&args, 0);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS_SOURCE, &args);
-    gwl_wl__ptr_decode(GWL_EV_PTR_FRAME, &args);
-    assert_eq(gwl_wl_pop_ptr(&rec), 1, "a wheel notch is pushed");
-    assert_eq(load64(&rec), GWL_PTR_AXIS, "...as a NOTCH");
-    store32(&args, 7); store32(&args + 4, 0); store32(&args + 8, 0xFFFFFB00);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);
-    store32(&args, 2);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS_SOURCE, &args);                  # continuous
-    gwl_wl__ptr_decode(GWL_EV_PTR_FRAME, &args);
-    assert_eq(gwl_wl_pop_ptr(&rec), 1, "a continuous device's step is pushed");
-    assert_eq(load64(&rec), GWL_PTR_AXIS_FINE, "...as FINE");
-    gwl_wl__ptr_decode(GWL_EV_PTR_FRAME, &args);
-    assert_eq(gwl_wl_ptr_pending(), 0, "a frame with no axis pushes nothing");
-    assert_eq(gwl_wl__ptr_need(GWL_EV_PTR_AXIS_SOURCE), 4, "axis_source carries 4 bytes (a frame declaring fewer is dropped)");
-    store32(&args, 7); store32(&args + 4, 0); store32(&args + 8, 0xFFFFFB00);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);                         # -5 finger, Hyprland's order
-    store32(&args, 1);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS_SOURCE, &args);
-    gwl_wl__ptr_decode(GWL_EV_PTR_FRAME, &args);
+    # 0.52.1: a touchpad's delta is the distance to move (1:1); a notch is scaled. Every delta was scaled like a notch, so a
+    # two-finger scroll ran the feed four pixels per finger pixel (live, Hyprland).
+    gscroll_reset();
     gframe_build(960, 600);
+    _tgw_wheel(5, 1, 700, 100);
     assert_eq(gpointer_pump(0), 1, "the pump applies a touchpad step");
     assert_eq(gscroll(), 5, "...ONE to one: five finger pixels scroll the feed five pixels (it was twenty)");
-    store32(&args, 7); store32(&args + 4, 0); store32(&args + 8, 0xFFFFF100);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);                         # -15 wheel
-    store32(&args, 0);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS_SOURCE, &args);
-    gwl_wl__ptr_decode(GWL_EV_PTR_FRAME, &args);
+    _tgw_wheel(15, 0, 700, 100);
     assert_eq(gpointer_pump(0), 1, "...and a wheel notch");
     assert_eq(gscroll(), 5 + 15 * GPTR_WHEEL_GAIN, "...still three lines a notch");
-    gwl_wl_seat_ver = 3;                                                # a seat below v5 sends no frame: pushed at once
-    store32(&args, 7); store32(&args + 4, 0); store32(&args + 8, 0xFFFFF100);
-    gwl_wl__ptr_decode(GWL_EV_PTR_AXIS, &args);
-    assert_eq(gwl_wl_pop_ptr(&rec), 1, "a pre-v5 seat's step is pushed at once (no frame will come)");
-    assert_eq(load64(&rec), GWL_PTR_AXIS, "...as a NOTCH");
-    gwl_wl_seat_ver = sv_sv; gwl_wl_axis_src = 0 - 1; gwl_wl_axis_pend = 0;
     # restore the default layout + every seam this test touched
     gcomp_reset(); gscroll_reset(); gfocus_set(GFOCUS_COMPOSER);
     if (gconv_hidden() == 0) { gconv_toggle_hidden(); }
     if (gtree_hidden() == 1) { gtree_toggle_hidden(); }
-    gwl_wl_axis_acc = 0; gwl_wl_pq_head = 0; gwl_wl_pq_tail = 0; gwl_wl_ptr_x = 0; gwl_wl_ptr_y = 0; gwl_wl_ptr_in = 0; gwl_wl_rlen = 0;
+    gwl_win_is(0);
     _gconv_sel = 0; _gconv_first_drawn = 0; _gconv_rows_drawn = 0; _gtree_first_drawn = 0; _gtree_rows_drawn = 0;
     ftree_reset(); session_history_clear(); session_reset();
     return 0;
@@ -3336,86 +2946,6 @@ fn test_gcmd_running() {
     _gcmd_running_end();
     assert_eq(gfeed_build(gd_list_new(), 0, 0, 900, 600), e0, "...and gone when it returns");
     gcmd_clear();
-    return 0;
-}
-
-# test_gui_wire_bounds (0.52.6, audits B1–B3): the parser reads no field a message does not declare. A
-# wl_registry.global's name length is the compositor's u32 — the version word was read at 16 + padded(L), up to ~4 GiB
-# past the receive buffer (the audit's probe: L = 0x40000000 SIGSEGV'd). A configure's sides are bounded before
-# they size a buffer, and ping/configure read nothing a short message does not carry.
-# test_gui_seat_caps_short (0.52.8, audit G4): wl_seat.capabilities reads only the argument its message declares. 0.52.6
-# bounded ping and both configures (B3) and missed this handler: an 8-byte event read the NEXT message's object id as the
-# capability mask, and bound a keyboard and a pointer on a 3.
-fn test_gui_seat_caps_short() {
-    test_group("wl_seat.capabilities reads only the argument its message declares (gwindow.cyr, 0.52.8)");
-    var sv_fd = gwl_wl_fd; var sv_seat = gwl_wl_seat_oid; var sv_kbd = gwl_wl_kbd_oid; var sv_ptr = gwl_wl_ptr_oid;
-    gwl_wl_fd = 0 - 1;
-    gwl_wl_frame_oid = 0; gwl_wl_cur_sync = 0; gwl_wl_reg_id = 0; gwl_wl_xdg_oid = 0; gwl_wl_xsurf_oid = 0; gwl_wl_top_oid = 0;
-    gwl_wl_busy_oid = 0; gwl_wl_buf_oid = 0;
-    gwl_wl_seat_oid = 9; gwl_wl_kbd_oid = 0; gwl_wl_ptr_oid = 0;
-    var o = _tg_wire(0, 9, GWL_EV_SEAT_CAPS, 8);
-    o = _tg_wire(o, 3, GWL_EV_CALLBACK_DONE, 12);
-    store32(&gwl_wl_rbuf + 16, 0);
-    gwl_wl_rlen = o; gwl_wl__parse();
-    assert_eq(gwl_wl_kbd_oid, 0, "a capabilities event with no argument binds no keyboard (it read the next message's id 3, 0.52.7)");
-    assert_eq(gwl_wl_ptr_oid, 0, "...and no pointer");
-    gwl_wl_fd = sv_fd; gwl_wl_seat_oid = sv_seat; gwl_wl_kbd_oid = sv_kbd; gwl_wl_ptr_oid = sv_ptr; gwl_wl_rlen = 0;
-    return 0;
-}
-
-fn test_gui_wire_bounds() {
-    test_group("the wire parser reads no field a message does not declare; configure sides are bounded (gwindow.cyr, 0.52.6)");
-    var sv_reg = gwl_wl_reg_id; var sv_top = gwl_wl_top_oid; var sv_xs = gwl_wl_xsurf_oid; var sv_xdg = gwl_wl_xdg_oid;
-    var sv_cw = gwl_wl_cfg_w; var sv_ch = gwl_wl_cfg_h; var sv_ng = gwl_wl_nglobals; var sv_seat = gwl_wl_gn_seat;
-    var sv_fd = gwl_wl_fd; var sv_cfgd = gwl_wl_configured; var sv_gv = gwl_wl_gv_seat;
-    gwl_wl_frame_oid = 0; gwl_wl_cur_sync = 0; gwl_wl_ptr_oid = 0; gwl_wl_kbd_oid = 0; gwl_wl_buf_oid = 0; gwl_wl_busy_oid = 0;
-    gwl_wl_reg_id = 2; gwl_wl_xdg_oid = 0; gwl_wl_xsurf_oid = 0; gwl_wl_top_oid = 0; gwl_wl_seat_oid = 0;
-    # a global whose name length runs ~1 GiB past a 20-byte message
-    gwl_wl_nglobals = 0;
-    var o = _tg_wire(0, 2, GWL_EV_REGISTRY_GLOBAL, 20);
-    store32(&gwl_wl_rbuf + 8, 7); store32(&gwl_wl_rbuf + 12, 0x40000000); store32(&gwl_wl_rbuf + 16, 1);
-    gwl_wl_rlen = o; gwl_wl__parse();
-    assert_eq(gwl_wl_nglobals, 0, "a global whose name runs past its message is dropped, never read past (it SIGSEGV'd)");
-    assert_eq(gwl_wl__global_fits(0), 0, "...the fit check refuses it");
-    # a name of exactly the declared room, no room left for the version word
-    o = _tg_wire(0, 2, GWL_EV_REGISTRY_GLOBAL, 24);
-    store32(&gwl_wl_rbuf + 8, 7); store32(&gwl_wl_rbuf + 12, 8);
-    assert_eq(gwl_wl__global_fits(0), 0, "a name that leaves no room for the version word is refused");
-    store32(&gwl_wl_rbuf + 12, 0);
-    assert_eq(gwl_wl__global_fits(0), 0, "an empty (null) name is refused");
-    # a well-formed wl_seat global: 8 + 4 + (4 + 8) + 4 = 28
-    o = _tg_wire(0, 2, GWL_EV_REGISTRY_GLOBAL, 28);
-    store32(&gwl_wl_rbuf + 8, 11);
-    var e = gwl_wire_put_str(&gwl_wl_rbuf, 12, "wl_seat", 7);
-    store32(&gwl_wl_rbuf + e, 7);
-    gwl_wl_gn_seat = 0; gwl_wl_rlen = o; gwl_wl__parse();
-    assert_eq(gwl_wl_nglobals, 1, "a well-formed global still registers");
-    assert_eq(gwl_wl_gn_seat, 11, "...by its name");
-    assert_eq(gwl_wl_gv_seat, 7, "...with its version");
-    # configure sides: past GWL_DIM_MAX ignored, in range taken, short message read not at all
-    gwl_wl_top_oid = 5; gwl_wl_cfg_w = 960; gwl_wl_cfg_h = 600;
-    o = _tg_wire(0, 5, GWL_EV_TOPLEVEL_CONFIGURE, 20);
-    store32(&gwl_wl_rbuf + 8, 0xFFFFFFFF); store32(&gwl_wl_rbuf + 12, 0x80000000); store32(&gwl_wl_rbuf + 16, 0);
-    gwl_wl_rlen = o; gwl_wl__parse();
-    assert_eq(gwl_wl_cfg_w, 960, "a configure width past GWL_DIM_MAX is ignored");
-    assert_eq(gwl_wl_cfg_h, 600, "...and a height");
-    o = _tg_wire(0, 5, GWL_EV_TOPLEVEL_CONFIGURE, 20);
-    store32(&gwl_wl_rbuf + 8, 1280); store32(&gwl_wl_rbuf + 12, 720); store32(&gwl_wl_rbuf + 16, 0);
-    gwl_wl_rlen = o; gwl_wl__parse();
-    assert_eq(gwl_wl_cfg_w * 10000 + gwl_wl_cfg_h, 12800720, "an in-range configure is taken");
-    o = _tg_wire(0, 5, GWL_EV_TOPLEVEL_CONFIGURE, 8);
-    store32(&gwl_wl_rbuf + 8, 640); store32(&gwl_wl_rbuf + 12, 480);
-    gwl_wl_rlen = o; gwl_wl__parse();
-    assert_eq(gwl_wl_cfg_w, 1280, "a configure declaring no sides reads none");
-    assert_eq(gwl_shm_create(GWL_DIM_MAX + 1, 10), 0, "the shm buffer refuses a side past GWL_DIM_MAX before the multiply");
-    assert_eq(gwl_shm_resize(10, 0x7FFFFFFF), 0, "...on resize too");
-    gwl_wl_xsurf_oid = 6; gwl_wl_configured = 0; gwl_wl_fd = 0 - 1;
-    o = _tg_wire(0, 6, GWL_EV_XDGSURF_CONFIGURE, 8);
-    gwl_wl_rlen = o; gwl_wl__parse();
-    assert_eq(gwl_wl_configured, 0, "an xdg_surface.configure without its serial is not acked");
-    gwl_wl_reg_id = sv_reg; gwl_wl_top_oid = sv_top; gwl_wl_xsurf_oid = sv_xs; gwl_wl_xdg_oid = sv_xdg;
-    gwl_wl_cfg_w = sv_cw; gwl_wl_cfg_h = sv_ch; gwl_wl_nglobals = sv_ng; gwl_wl_gn_seat = sv_seat; gwl_wl_gv_seat = sv_gv;
-    gwl_wl_fd = sv_fd; gwl_wl_configured = sv_cfgd; gwl_wl_rlen = 0;
     return 0;
 }
 

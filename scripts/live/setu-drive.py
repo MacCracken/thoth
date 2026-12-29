@@ -119,7 +119,6 @@ class Lab:
         self.beat = 0                                       # seconds between looks at the socket: a desktop that reads once per frame
         self.desk, self.asks = None, []                     # the least and the most seconds a frame of the desktop takes, and the sizes its next one asks for
         self.due, self.shown, self.early, self.gone, self.sizes = None, None, 0, 0, 0
-        self.empty = time.time()                            # when nothing waited to be read: what is read next was sent after it
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
@@ -132,15 +131,12 @@ class Lab:
                 if self.due: self._show()
 
     def _waits(self, secs):
-        t = time.time()
-        if select.select([self.c], [], [], secs)[0]: return True
-        self.empty = t
-        return False
+        return bool(select.select([self.c], [], [], secs)[0])
 
-    def _in_time(self):
-        """Whether this desktop looked as often as thoth counts on: a buffer is there for GSU_SIZE_MS (src/gui/gsetu.cyr) after its frame was sent. On a busy
-        machine this process may come later than that, and what it misses then is no fault of thoth's."""
-        return time.time() - self.empty < 0.2
+    def _there(self):
+        """Whether the buffer in `due` can be read. setu keeps the one that a new size replaced until this side has taken the frame after it, however
+        long that is (SETU_C_OLD in src/vendor/setu.cyr)."""
+        return os.path.exists("/dev/shm/setu-buf-%d" % self.due[4])
 
     def _threads(self):
         """Every thread but the first is made with the three signals blocked, or one delivered to it ends the window on the spot. Looked at as they come and go."""
@@ -169,7 +165,7 @@ class Lab:
             self.send(CREATED, SID)
         elif w[0] == ATTACH:
             self.shape = w[3:]
-            self.early += self.due not in (None, self.shown) and self.due[4] != self.shape[4] and self._in_time()        # thoth has removed a buffer nobody has read yet
+            self.early += self.due not in (None, self.shown) and not self._there()        # thoth has removed a buffer nobody has read yet
         elif w[0] == COMMIT: self.due = self.shape
         else: self.odd.append(w)
 
@@ -180,7 +176,7 @@ class Lab:
         try:
             raw = open("/dev/shm/setu-buf-%d" % buf, "rb").read()
         except OSError:
-            self.gone += due != self.shown and self._in_time()
+            self.gone += due != self.shown
             return
         if len(raw) != fw * fh * 4 or stride != fw * 4 or fmt != 1: self.odd.append((due, len(raw)))
         if self.first is None: self.first = raw[:3]
@@ -325,13 +321,13 @@ def whole(lab, when):
 
 
 def ready(lab):
-    """The first frames: 960x540 of the background, then the greeting and the composer's hint. Nothing else runs without them."""
+    """The first frames: 960x600 of the background, then the greeting and the composer's hint. Nothing else runs without them."""
     if not lab.sees("F2: files", "Enter: send", timeout=20): raise RuntimeError("the window never came up")
     return True
 
 
 def keys(lab):
-    lab.step("the window comes up, 960 x 540, and asks for key releases too", ready(lab) and lab.raw[:2] == (960, 540) and lab.flags == 1, (lab.raw[:2], lab.flags))
+    lab.step("the window comes up, 960 x 600, and asks for key releases too", ready(lab) and lab.raw[:2] == (960, 600) and lab.flags == 1, (lab.raw[:2], lab.flags))
     lab.step("the window opens on its own ground, not on black", lab.first != b"\0\0\0", lab.first)
     lab.shot("01-first")
     for text in ("the quick brown fox jumps over lazy dogs", "THE QUICK BROWN FOX JUMPS OVER LAZY DOGS", "1234567890-=[]\\;'`,./", "!@#$%^&*()_+{}|:\"~<>?"):
@@ -449,7 +445,7 @@ def ask(lab):
     # From here every write to the shared buffer fails, and no new one can be made: a directory stands at each next name.
     base = lab.buf
     os.unlink("/dev/shm/setu-buf-%d" % base)
-    traps = ["/dev/shm/setu-buf-%d" % (base + i) for i in range(1, 400)]
+    traps = ["/dev/shm/setu-buf-%d" % (base + i) for i in range(1, 12000)]            # setu tries 256 names at a time, and cylander asks it 20 times a second
     for t in traps: os.mkdir(t)
     time.sleep(0.3)                                         # one that was sent before that is read
     n = lab.frames
@@ -587,7 +583,7 @@ def bad(lab):
     lab.raw_send(os.urandom(64))
     time.sleep(0.5)
     alive = lab.p.poll() is None
-    lab.step("none of it ends the window or moves its size", alive and lab.raw[:2] == (960, 540), (lab.p.poll(), lab.raw[:2]))
+    lab.step("none of it ends the window or moves its size", alive and lab.raw[:2] == (960, 600), (lab.p.poll(), lab.raw[:2]))
     lab.typ("fine")
     lab.step("...and the next keys are read", lab.sees("fine"))
 
@@ -758,7 +754,7 @@ def start(lab):
     time.sleep(0.3)
     lab.step("...with hoosh not asked before it is over", "GET" not in open(lab.dir + "/gateway.log").read())
     lab.go()
-    lab.step("its report is whole under the greeting, the exit code last", lab.sees("READY", "no database", "(continuing)", "type a task below") and lab.raw[:2] == (960, 540))
+    lab.step("its report is whole under the greeting, the exit code last", lab.sees("READY", "no database", "(continuing)", "type a task below") and lab.raw[:2] == (960, 600))
     lab.shot("01-start")
     lab.send(CONFIGURE, SID, 960, 330, 0)
     lab.step("...and in a window too small for both", lab.size(960, 330) and lab.sees("no database", "(continuing)"))
@@ -767,7 +763,7 @@ def start(lab):
 
 def warned(lab):
     told = "t-ron policy", "log cannot open", "input history cannot write"
-    lab.step("what the start warns of is said while the hook runs", lab.sees("[hook session_start]", *told) and lab.raw[:2] == (960, 540))
+    lab.step("what the start warns of is said while the hook runs", lab.sees("[hook session_start]", *told) and lab.raw[:2] == (960, 600))
     lab.go()
     lab.step("...and over its report", lab.sees("(continuing)", *told))
     lab.shot("01-warned")

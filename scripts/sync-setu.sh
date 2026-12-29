@@ -1,18 +1,14 @@
 #!/usr/bin/env bash
-# Re-sync the vendored setu bundle: the AGNOS display protocol and its client, which the window speaks on AGNOS, and on Linux
-# under a setu compositor (src/gui/gsetu.cyr, ADR-0030).
+# Re-sync the vendored setu bundle: the AGNOS display protocol and its client. cylander speaks it on AGNOS, and on Linux under a setu
+# compositor; nothing of thoth's own calls it.
 #
-# The bundle is self-contained over the stdlib and adds no [deps].stdlib entry. Its server half (`setu_listen`, `setu_accept`)
-# comes with it and nothing here calls it, so it leaves no code in the binary.
+# The bundle is self-contained over the stdlib and adds no [deps].stdlib entry. Take the tag that cylander's cyrius.cyml names, and
+# takhti's with it. tests/cases/vendor.cyr pins the version, and tests/cases/gwindow.cyr plays a compositor with it.
 #
-# On a new tag, re-read three things against the window: the message kinds and their arguments (src/proto.cyr), what
-# `setu_client_present` returns, and aethersafha's docs/architecture/001-setu-client-contract.md, which says what the compositor
-# does with them. tests/cases/vendor.cyr pins the version, and tests/cases/gsetu.cyr the numbers.
-#
-# Usage: ./scripts/sync-setu.sh [tag]   (default: 0.9.1)
+# Usage: ./scripts/sync-setu.sh [tag]   (default: 0.10.0)
 set -euo pipefail
 
-TAG="${1:-0.9.1}"
+TAG="${1:-0.10.0}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="$REPO_ROOT/src/vendor/setu.cyr"
 

@@ -31,7 +31,7 @@ trait-derived **role** axis (`/role`).
   and a live repo/branch + spine-health + token/cost status bar under the input.
 - **Editor integration** (`thoth acp`) — an [Agent Client Protocol](https://agentclientprotocol.com) agent over stdio, so an editor drives the same turn, gate and budget the TUI does. The model and the persona are chosen in the editor, per session, and the editor is told how full each session's context is and what it has cost. With `[session].file`, the editor can list and reopen its sessions after a restart, and they share the store with your terminal conversations. See [the guide](docs/guides/acp.md).
 - **Native desktop GUI** (`thoth gui`) — thoth's OWN sovereign Cyrius window (draw-command IR → kashi CPU rasterizer → a shared
-  buffer), over Wayland on Linux and over setu on AGNOS's own desktop, aethersafha: the same status strip,
+  buffer), on Wayland on Linux and on AGNOS's own desktop, aethersafha, through [cylander](https://github.com/MacCracken/cylander): the same status strip,
   structural-markdown replies, a per-turn thinking fold, tool-call + colored diff cards, and a conversation sidebar (Ctrl+K, F3, or a
   click — the window takes the mouse since 0.49.0: click-to-switch, click-to-focus, wheel scroll).
 - **Shell citizen** — a one-shot/argv front door (`thoth 'task'`, `git diff | thoth 'review'`), `--json` for jq/CI,

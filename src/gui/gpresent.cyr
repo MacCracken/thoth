@@ -1,8 +1,8 @@
 # src/gui/gpresent.cyr — the T3 GUI present loop (0.30.0, Phase 2).
 #
-# Drives gwindow.cyr's window seam: open a window, build+raster a frame (status strip + body) into its buffer, present, and repaint
-# on events (resize / key / click + wheel / close). The seam has two backends, Wayland and setu (ADR-0030), and this loop does not
-# know which it has. With no compositor it says so on stderr and exits nonzero: never a hang, never a fake window.
+# Drives the window (gwindow.cyr, over cylander): open one, build+raster a frame (status strip + body) into its pixels, present, and
+# repaint on events (resize / key / click + wheel / close). It is on Wayland or on aethersafha (ADR-0031), and this loop does not
+# know which. With no desktop it says so on stderr and exits nonzero: never a hang, never a fake window.
 #
 # The frame ASSEMBLY (gframe_build) is pure draw commands and unit-tested. This loop is run live: scripts/gui-live.sh (Hyprland),
 # scripts/live/setu-drive.py (a scripted setu compositor) and scripts/agnos-run.sh --gui (aethersafha on AGNOS). main-only, as it
@@ -78,7 +78,7 @@ fn _gpresent_drain_keys(win) {
             var code = load64(&rec);
             var mods = load64(&rec + 16);
             var shift = 0;
-            if ((mods & 1) != 0) { shift = 1; }              # MOD_SHIFT (gwl_wl__derive_mods)
+            if ((mods & 1) != 0) { shift = 1; }              # MOD_SHIFT: cylander's CYL_SHIFT has the same bit
             var ctrl = 0;
             if ((mods & 4) != 0) { ctrl = 1; }               # MOD_CTRL -> the pane-toggle chords (0.32.x)
             var a = gkey(code, shift, ctrl);                 # focus-aware dispatch (composer / tree nav / pane toggles)
@@ -96,7 +96,7 @@ fn _gpresent_drain_keys(win) {
 # record stale — such records are dropped, never misplaced. The stop-poll and the modal always discard.
 fn _gpresent_drop_pointer(win) { return gpointer_pump(1); }
 
-# _gpresent_keys (0.52.3, lifted out of gui_run so the clock's repeats and an event's keys take one path): drain the
+# _gpresent_keys (0.52.3): drain the
 # queued keys into the composer / the panes and act on them — 0 when the window should close (Esc, /quit), else 1.
 fn _gpresent_keys(win) {
     var act = _gpresent_drain_keys(win);
@@ -116,7 +116,7 @@ fn _gpresent_keys(win) {
 # turn's duration — the window would otherwise freeze on the static "working" frame while the reply streams. This
 # hook — registered as the front-end-agnostic interrupt seam's poll (intr_check_hook_set, 0.34.1) and called by
 # agent_turn's intr_check() at each stream frame / round / tool-call boundary (both SSE paths) — is the PUMP: on each
-# call it (a) non-blockingly drains the Wayland fd, raising the interrupt flag on the STOP key (Esc, evdev 1) so Esc
+# call it (a) non-blockingly takes the window's events, raising the interrupt flag on the STOP key (Esc, evdev 1) so Esc
 # cancels the turn, then (b) THROTTLED (~30fps, reusing the TUI's tested _stream_should_paint) and READY-gated
 # (gwl_win_ready — the scanout race the idle loop also guards), repaints the window so the growing streaming partial
 # (gfeed reads _hoosh_acc directly) shows LIVE. Non-Esc keys are drained + discarded (the TUI "mid-turn keystrokes
@@ -133,7 +133,7 @@ fn gpump_reset() { _gpump_last_ms = 0; return 0; }   # reset before a turn so th
 fn _gstop_poll() {
     if (_gstop_win == 0) { return 0; }
     gsig_look();                                                # 0.63.1
-    # (a) stop-poll: drain input for the STOP key, and keep the wl fd serviced so gwl_win_ready stays current
+    # (a) stop-poll: drain input for the STOP key, and keep the desktop answered so gwl_win_ready stays current
     if (gwl_win_wait(_gstop_win, 0) > 0) {                      # non-blocking peek; nothing queued -> skip
         var ev = gwl_win_poll_events(_gstop_win);
         # 0.52.0 (F7): the compositor's close mid-work was read here and DROPPED — the window stayed up until the turn
@@ -257,19 +257,12 @@ fn _gpresent_queue_back() {
 }
 
 # gui_ask: the blocking asker registered with ask_hook_set from gui_run. Opens the modal, pumps the
-# Wayland fd until the operator settles the question, closes.
+# window until the operator settles the question, closes.
 #
 # ⚠ THE POLL IS BLOCKING (timeout 250ms), unlike _gstop_poll's non-blocking peek. A question has no
 # deadline and a busy-spin would burn a core while a human reads; the timeout exists only so the loop
 # still repaints on a resize and can never wedge if the compositor goes quiet. Every iteration marks the
 # frame dirty and repaints ready-gated, exactly as the mid-turn pump does.
-# _gask_wait_ms (0.52.3): the modal's wait — 250 ms, or less when a held key's next repeat comes sooner.
-fn _gask_wait_ms(win) {
-    var t = 250;
-    var r = gwl_win_repeat_due_in(win);
-    if ((r >= 0) && (r < t)) { t = r; }
-    return t;
-}
 # _gask_layout_now (0.52.8, audits G2 + G6): build the frame — the modal's card and its cut — at the window's CURRENT size,
 # without waiting for the compositor's frame callback; the present follows when the window is ready.
 fn _gask_layout_now(win) {
@@ -302,10 +295,9 @@ fn gui_ask() {
         if (gclose_requested() == 1) { ask_cancel(); done = 1; }     # 0.52.0 (F7): closing already (the pump read it) — nobody will answer
         else {
             var ev = 0;
-            if (gwl_win_wait(win, _gask_wait_ms(win)) > 0) { ev = gwl_win_poll_events(win); }
+            if (gwl_win_wait(win, 250) > 0) { ev = gwl_win_poll_events(win); }
             gsig_look();                                                      # 0.63.1: before the keys are judged, or a yes typed behind the signal still ran the command
             if (gclose_requested() == 1) { continue; }
-            if (gwl_win_repeat_tick(win) > 0) { ev = ev | GWL_WIN_EV_KEY; }   # 0.52.3: a held key's repeats come from the clock
             if ((ev & GWL_WIN_EV_CLOSE) != 0) { gclose_request(); ask_cancel(); done = 1; }   # 0.52.0: and the window closes after
             # ⚠ 0.52.8 (audit G2): a new size is adopted and laid out BEFORE this batch's keys are judged. The modal never
             # adopted a resize at all: its layout and its cut stayed at the size it opened at while the compositor cropped
@@ -461,16 +453,14 @@ fn _gpresent_farewell(win) {
 }
 
 fn gui_run() {
-    # 0.52.3: a build with no window backend refuses before any call is made. Through 0.52.2 AGNOS and macOS went
-    # into the Wayland seam — on AGNOS with calls numbered for Linux (#41 is sleep_ms there) once XDG_RUNTIME_DIR was
-    # set, and otherwise with the message below naming "aethersafha on AGNOS", a path that did not exist until 0.63.0.
-    if (gwl_win_backend_select() == GWL_BACKEND_NONE) { emit_err(gwl_win_backend_none_reason()); return 0 - 1; }
+    if (gwl_win_none_reason() != 0) { emit_err(gwl_win_none_reason()); return 0 - 1; }
     # 0.53.3 (G-5): a compositor that dies mid-turn must not end the process inside a write to its socket: the pump requests the
     # close and the turn ends in order, session_end hook included. A command's own SIGPIPE is reset in its child.
     signal_ignore(SIGPIPE);
     exec_sigpipe_ignored(1);
     gd_pool_on();
-    if (gwl_win_open("thoth", 960, 600) == 0) {
+    var win = gwl_win_open(_gframe_bg());
+    if (win == 0) {
         gwl_win_open_say();
         return 0 - 1;
     }
@@ -488,7 +478,6 @@ fn gui_run() {
     # escape to fd 1 (its only stdout path is emit_err, and the turn runs under OUT_NULL; 0.50.1: the session
     # hooks run under the card bracket / OUT_NULL, and term_title_set returns at PT_DESKTOP).
     ui_force(PT_DESKTOP, CD_TRUE);
-    var win = 1;
     gkeys_fn_set(gwl_win_keeps_ctrl(win));               # 0.63.0: the hints name the keys this desktop lets through
     ftree_load();                                        # populate the file-tree pane (0.30.5)
     ghist_bind();                                        # composer history recall ring (0.30.15) + [history].file/.size (0.50.1: bound HERE at last — main.cyr's bind sits after the `thoth gui` return)
@@ -541,46 +530,37 @@ fn gui_run() {
     }
     _gui_dirty = 1; _gui_pending = 1;                    # the hook's card (or none), and the running row gone
     while ((running == 1) && (gclose_requested() == 0)) {   # 0.52.0 (F7): a close the pump read while work ran ends the loop here
-        # wait until the owl's eye is to beat (0.30.11), or 250 ms while it is still (0.63.2). The backend's wait (0.52.3:
-        # gwl_win_wait — it was a raw poll here) returns >0 when the window has events (service them), 0 on the timeout,
-        # <0 on error. gwl_win_poll_events MUST be called only when readable.
+        # wait until the owl's eye is to beat (0.30.11), or 250 ms while it is still (0.63.2), or until the window has something.
         var tmo = geye_wait_ms(clock_now_ms());
-        var rdue = gwl_win_repeat_due_in(win);               # 0.52.3: a held key wakes the loop for its next repeat
-        if ((rdue >= 0) && (rdue < tmo)) { tmo = rdue; }
         var pr = gwl_win_wait(win, tmo);
-        if (pr < 0) { running = 0; }
-        else {
-            if (pr > 0) {                                     # the wl fd is readable -> service compositor events
-                var ev = gwl_win_poll_events(win);            # also clears frame-callback / buffer-release (gwl_win_ready)
-                if ((ev & GWL_WIN_EV_CLOSE) != 0) { running = 0; }
-                else {
-                    if ((ev & GWL_WIN_EV_RESIZE) != 0) { gwl_win_resize_apply(win); _gui_dirty = 1; _gui_pending = 1; }
-                    if ((ev & GWL_WIN_EV_KEY) != 0) { running = _gpresent_keys(win); }
-                    if ((ev & GWL_WIN_EV_POINTER) != 0) {                 # 0.49.0 (F4): clicks + wheel steps
-                        if (_gui_dirty == 1) { if (gpointer_pump(2) == 1) { _gui_pending = 1; } }   # the drawn frame is stale (a key / resize this batch) -> drop
-                        elif (gpointer_pump(0) == 1) { _gui_dirty = 1; _gui_pending = 1; }
-                    }
+        if (pr > 0) {                                     # the wl fd is readable -> service compositor events
+            var ev = gwl_win_poll_events(win);            # also clears frame-callback / buffer-release (gwl_win_ready)
+            if ((ev & GWL_WIN_EV_CLOSE) != 0) { running = 0; }
+            else {
+                if ((ev & GWL_WIN_EV_RESIZE) != 0) { gwl_win_resize_apply(win); _gui_dirty = 1; _gui_pending = 1; }
+                if ((ev & GWL_WIN_EV_KEY) != 0) { running = _gpresent_keys(win); }
+                if ((ev & GWL_WIN_EV_POINTER) != 0) {                 # 0.49.0 (F4): clicks + wheel steps
+                    if (_gui_dirty == 1) { if (gpointer_pump(2) == 1) { _gui_pending = 1; } }   # the drawn frame is stale (a key / resize this batch) -> drop
+                    elif (gpointer_pump(0) == 1) { _gui_dirty = 1; _gui_pending = 1; }
                 }
             }
-            # 0.63.2: by the clock on every pass. Both hung on the wait's timeout, which never came while the pointer moved.
-            var now = clock_now_ms();
-            if ((_gesc_at != 0) && (gesc_asked(now) == 0)) { gesc_reset(); _gui_dirty = 1; _gui_pending = 1; }   # 0.56.3: the question lapsed
-            if (geye_focus(gwl_win_focused(win)) == 1) { _gui_pending = 1; }
-            if (geye_beat(now) == 1) { _gui_pending = 1; }
-            if (hoosh_health_land() == 1) { _gpresent_greet(); _gui_dirty = 1; _gui_pending = 1; }   # 0.54.0: the probe's answer
-            if (git_probe_land() == 1) { _gui_dirty = 1; _gui_pending = 1; }                         # 0.54.1: the walk's
-            # 0.52.3: a held key's repeats come from the clock, not from an event — queued here, drained like a key batch
-            if ((running == 1) && (gwl_win_repeat_tick(win) > 0)) { running = _gpresent_keys(win); }
-            # present a pending redraw ONLY when the compositor has released the buffer + acked the last frame —
-            # else a continuous throb races the scanout and the surface glitches. The release/frame events that
-            # flip gwl_win_ready arrive on the fd and are consumed by gwl_win_poll_events above.
-            if ((running == 1) && (_gui_pending == 1) && (gwl_win_ready(win) == 1)) {
-                _gpresent_frame(win);
-                _gui_pending = 0;
-                if (_gui_git_due == 1) {
-                    _gui_git_due = 0;
-                    if (git_probe_begin() == 0) { git_probe(); _gui_dirty = 1; _gui_pending = 1; }
-                }
+        }
+        # 0.63.2: by the clock on every pass. Both hung on the wait's timeout, which never came while the pointer moved.
+        var now = clock_now_ms();
+        if ((_gesc_at != 0) && (gesc_asked(now) == 0)) { gesc_reset(); _gui_dirty = 1; _gui_pending = 1; }   # 0.56.3: the question lapsed
+        if (geye_focus(gwl_win_focused(win)) == 1) { _gui_pending = 1; }
+        if (geye_beat(now) == 1) { _gui_pending = 1; }
+        if (hoosh_health_land() == 1) { _gpresent_greet(); _gui_dirty = 1; _gui_pending = 1; }   # 0.54.0: the probe's answer
+        if (git_probe_land() == 1) { _gui_dirty = 1; _gui_pending = 1; }                         # 0.54.1: the walk's
+        # present a pending redraw ONLY when the compositor has released the buffer + acked the last frame —
+        # else a continuous throb races the scanout and the surface glitches. The release/frame events that
+        # flip gwl_win_ready arrive on the fd and are consumed by gwl_win_poll_events above.
+        if ((running == 1) && (_gui_pending == 1) && (gwl_win_ready(win) == 1)) {
+            _gpresent_frame(win);
+            _gui_pending = 0;
+            if (_gui_git_due == 1) {
+                _gui_git_due = 0;
+                if (git_probe_begin() == 0) { git_probe(); _gui_dirty = 1; _gui_pending = 1; }
             }
         }
         gsig_look();                                         # 0.63.1: at the end of a pass, so a close is seen before the next wait

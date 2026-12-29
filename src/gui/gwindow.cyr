@@ -1,1176 +1,242 @@
-# src/gui/gwindow.cyr — sovereign Wayland window seam for the T3 GUI (0.30.0).
+# src/gui/gwindow.cyr — the window under the GUI, over cylander (ADR-0031).
 #
-# A self-contained Wayland client: wl_registry/compositor/shm + xdg-shell + a memfd/mmap XRGB8888
-# wl_shm buffer + evdev keyboard + (0.49.0, F4) a wl_pointer with a sovereign shm arrow cursor, over the raw
-# wire (no libwayland). PORTED verbatim from jalwa's gui/wayland.cyr (itself a puka fork), renamed jlw_->gwl_ /
-# JLW_->GWL_ / app-id -> "thoth"; thoth owns its copy (port the floor — the window substrate is FLOOR, destined to
-# extract to aethersafha later). The gwin_win_* seam (open/present_begin/present_commit/poll_events/next_key/
-# next_pointer/close/size_px) is the API gpresent.cyr drives. UNVERIFIABLE headless (needs a live compositor)
-# except the pure halves (the pointer decoder, the cursor bitmap — in the GUI suite); degrades cleanly when absent.
+# cylander opens it on a Wayland desktop, or on aethersafha over setu: always there on AGNOS, and on Linux where $SETU_SOCKET names
+# one. It has the connection, the buffers, the keys' repeats and the modifiers, and is consumed as `src/vendor/cylander.cyr`, never
+# re-implemented. What is here is the shape gpresent.cyr drives: a mask of what waits, and a ring each for the keys and the pointer,
+# because its three loops (idle, a turn, the modal) take the two at different times and drop one of them at some.
 #
-#
-#
-#
+# A present is of the window's own pixels, which keep the last frame (CYL_KEEP): the owl's eye is one cell of it.
 
-# ---- the system calls this backend makes (0.52.3; 0.52.4) ----
-# Cyrius numbers a raw `syscall(N)` in x86_64-Linux terms, and on aarch64 the compiler's emitter renumbers the ones its
-# hand-written ESYSXLAT chain has a row for: 41 becomes socket (198), 42 connect, 9/11 mmap/munmap, and `poll` (7)
-# becomes `ppoll` with the timeout converted — each measured under qemu-aarch64. (The table generated from the calls
-# BOTH stdlib syscall tables name is only the raw-literal diagnostic; it renumbers nothing.) AGNOS has its own numbering
-# and no such map (#41 is `sleep_ms` there, #7 `open`) and macOS has no Wayland, so off Linux gui_run refuses before
-# any of these is reached (gwl_win_backend_select).
-enum GwlSysNr {
-    GWL_NR_POLL = 7; GWL_NR_MMAP = 9; GWL_NR_MUNMAP = 11; GWL_NR_SOCKET = 41; GWL_NR_CONNECT = 42;
-}
-# memfd_create, ftruncate and sendmsg go through the stdlib's wrappers (sys_memfd_create / sys_ftruncate / sys_sendmsg,
-# cyrius 6.6.5), which spell each call with the number its target's peer declares. Through 6.6.4 no table named them,
-# so on aarch64 an x86_64 number passed through unrenumbered and silently — 319 "unknown syscall", 77 ran `tee`, 46 ran
-# `ftruncate` — and the window had no buffer there through 0.52.2. 0.52.3 wrote the native aarch64 numbers instead,
-# which held only while nothing renumbered them: 6.6.5 added the rows, `sendmsg` 46 → 211 among them, and the native 46
-# (ftruncate) then ran as sendmsg (qemu-aarch64 -strace: `sendmsg(5, 128, ...) = -1 EFAULT`). test_gui_shm_calls runs
-# all three for real, natively and as an aarch64 binary under qemu-aarch64.
-fn gwl_wl_sys_socket(dom, typ, proto) { return syscall(GWL_NR_SOCKET, dom, typ, proto); }
-fn gwl_wl_sys_connect(fd, addr, len) { return syscall(GWL_NR_CONNECT, fd, addr, len); }
-fn gwl_wl_sys_close(fd) { return file_close(fd); }
-
-# ================================================================
-# wire.cyr — Wayland wire-protocol codec (PURE: no syscalls; headless-testable).
-#
-# The Wayland wire format, implemented from scratch (sovereign — no libwayland).
-# A message is 32-bit-aligned, little-endian (host order on x86-64):
-#   word0 @+0 = target object id (u32)
-#   word1 @+4 = (size << 16) | (opcode & 0xFFFF)   # size = TOTAL bytes incl. header
-# then the arguments in signature order, each padded to 4 bytes:
-#   int/uint/object/new_id : 4 bytes
-#   string                 : u32 len(=strlen+1, incl NUL), bytes+NUL, pad to 4
-#   array                  : u32 byte-len, bytes, pad to 4
-#   fd                     : ZERO body bytes (rides out-of-band via SCM_RIGHTS)
-# ================================================================
-
-# ---- header ----
-fn gwl_wire_hdr_put(p, oid, opcode, size): i64 {
-    store32(p, oid);
-    store32(p + 4, (size << 16) | (opcode & 0xFFFF));
-    return 0;
-}
-fn gwl_wire_msg_id(p): i64   { return load32(p); }
-fn gwl_wire_msg_op(p): i64   { return load32(p + 4) & 0xFFFF; }
-fn gwl_wire_msg_size(p): i64 { return (load32(p + 4) >> 16) & 0xFFFF; }
-
-# ---- argument writers (return the next byte offset) ----
-fn gwl_wire_put_u32(p, off, v): i64 { store32(p + off, v); return off + 4; }
-
-fn gwl_wire_put_str(p, off, sptr, slen): i64 {   # slen = strlen (no NUL)
-    var L = slen + 1;
-    store32(p + off, L);
-    var o = off + 4;
-    var i = 0;
-    while (i < slen) { store8(p + o + i, load8(sptr + i)); i = i + 1; }
-    store8(p + o + slen, 0);                  # NUL
-    var padded = (L + 3) & (0 - 4);           # round up to 4 (~3)
-    return off + 4 + padded;
-}
-
-# ---- argument readers ----
-# A string arg at `off`: its byte length L (incl NUL) is the u32 at +off; the
-# content starts at +off+4. gwl_wire_str_next advances past it (4 + padded(L)).
-fn gwl_wire_str_len(p, off): i64  { return load32(p + off); }
-fn gwl_wire_str_ptr(p, off): i64  { return p + off + 4; }
-fn gwl_wire_str_next(off, L): i64 { return off + 4 + ((L + 3) & (0 - 4)); }
-
-# ================================================================
-# client.cyr — Wayland AF_UNIX connection + registry + xdg-shell window (sovereign).
-#
-# Connects to $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY, runs the wl_display handshake,
-# binds the globals a terminal needs (wl_compositor / wl_shm / xdg_wm_base /
-# wl_seat), and drives the xdg-shell window lifecycle (create surface, configure/
-# ack, commit). The buffer (shm) and input layers build on the object ids +
-# dispatch here. No libwayland; everything is the wire protocol over the socket.
-#
-# The wire parser is an UNTRUSTED-input boundary — every message is size/bounds-
-# checked before any field is read.
-# ================================================================
-
-enum JlwWlAbi {
-    GWL_WL_AF_UNIX        = 1;
-    GWL_WL_SOCK_STREAM    = 1;
-    GWL_WL_DISPLAY_ID     = 1;       # wl_display always has object id 1 (implicit)
-    # ---- request opcodes ----
-    GWL_OP_DISPLAY_SYNC   = 0;   GWL_OP_DISPLAY_GETREG = 1;
-    GWL_OP_REGISTRY_BIND  = 0;
-    GWL_OP_COMPOSITOR_CREATE_SURFACE = 0;
-    GWL_OP_XDG_GET_SURFACE = 2;  GWL_OP_XDG_PONG = 3;
-    GWL_OP_XDGSURF_GET_TOPLEVEL = 1; GWL_OP_XDGSURF_ACK = 4;
-    GWL_OP_TOPLEVEL_SET_TITLE = 2;   GWL_OP_TOPLEVEL_SET_APPID = 3;
-    GWL_OP_SURFACE_ATTACH = 1;   GWL_OP_SURFACE_FRAME = 3;  GWL_OP_SURFACE_COMMIT = 6;  GWL_OP_SURFACE_DAMAGE_BUFFER = 9;
-    # ---- event opcodes ----
-    GWL_EV_DISPLAY_ERROR  = 0;   GWL_EV_DISPLAY_DELETE = 1;
-    GWL_EV_REGISTRY_GLOBAL = 0;
-    GWL_EV_CALLBACK_DONE  = 0;
-    GWL_EV_XDG_PING       = 0;
-    GWL_EV_XDGSURF_CONFIGURE = 0;
-    GWL_EV_TOPLEVEL_CONFIGURE = 0; GWL_EV_TOPLEVEL_CLOSE = 1;
-    GWL_EV_BUFFER_RELEASE = 0;
-    GWL_OP_SEAT_GET_KEYBOARD = 1;
-    GWL_EV_SEAT_CAPS = 0;            # wl_seat.capabilities; POINTER bit = 1, KEYBOARD bit = 2
-    GWL_EV_KBD_ENTER = 1;          # wl_keyboard.enter (serial, surface, keys) — this window has the focus
-    GWL_EV_KBD_KEY = 3;             # wl_keyboard.key (serial,time,key,state)
-    GWL_EV_KBD_MODS = 4;           # wl_keyboard.modifiers (serial,depressed,...)
-    GWL_EV_KBD_LEAVE = 2;          # wl_keyboard.leave (serial, surface) — focus gone: a held key stops repeating
-    GWL_EV_KBD_REPEAT_INFO = 5;    # wl_keyboard.repeat_info (rate per second, delay ms), seat v4+
-    # ---- wl_pointer (0.49.0, F4) ----
-    GWL_OP_SEAT_GET_POINTER = 0;
-    GWL_OP_PTR_SET_CURSOR = 0;      # wl_pointer.set_cursor (serial, surface, hotspot_x, hotspot_y)
-    GWL_OP_PTR_RELEASE = 1;         # wl_pointer.release (since v3)
-    GWL_EV_PTR_ENTER  = 0;          # (serial, surface, surface_x fixed, surface_y fixed)
-    GWL_EV_PTR_LEAVE  = 1;          # (serial, surface)
-    GWL_EV_PTR_MOTION = 2;          # (time, surface_x fixed, surface_y fixed)
-    GWL_EV_PTR_BUTTON = 3;          # (serial, time, button, state)  BTN_LEFT = 0x110; state 1 = pressed
-    GWL_EV_PTR_AXIS   = 4;          # (time, axis, value fixed)       axis 0 = vertical; value in surface px (24.8)
-    GWL_EV_PTR_FRAME  = 5;          # (v5) the end of one logical pointer event
-    GWL_EV_PTR_AXIS_SOURCE = 6;     # (v5) (source) 0 wheel, 1 finger, 2 continuous, 3 wheel tilt — for the frame it is in
-    GWL_WL_SHM_ARGB8888 = 0;        # the cursor buffer's format (alpha, unlike the opaque window buffer)
-}
-
-var gwl_wl_fd      = 0 - 1;
-var gwl_wl_rbuf[1024];          # recv accumulation (module-global: 8192 bytes)
-var gwl_wl_rlen    = 0;
-var gwl_wl_sbuf[64];            # send scratch (512 bytes)
-var gwl_wl_next_id = 2;
-var gwl_wl_verbose = 0;         # 1 = print globals (the probe); 0 = quiet
-
-# bound-global registry names + the bound object ids
-var gwl_wl_reg_id = 0;
-var gwl_wl_gn_comp = 0; var gwl_wl_gn_shm = 0; var gwl_wl_gn_xdg = 0; var gwl_wl_gn_seat = 0;
-var gwl_wl_gv_seat = 0;
-var gwl_wl_comp_oid = 0; var gwl_wl_shm_oid = 0; var gwl_wl_xdg_oid = 0; var gwl_wl_seat_oid = 0;
-var gwl_wl_surf_oid = 0; var gwl_wl_xsurf_oid = 0; var gwl_wl_top_oid = 0;
-var gwl_wl_buf_oid = 0; var gwl_wl_kbd_oid = 0; var gwl_wl_frame_oid = 0;
-
-# dispatch flags
-var gwl_wl_cur_sync = 0; var gwl_wl_sync_done = 0;
-var gwl_wl_configured = 0; var gwl_wl_cfg_w = 0; var gwl_wl_cfg_h = 0;
-var gwl_wl_closed = 0; var gwl_wl_buf_busy = 0; var gwl_wl_frame_done = 1; var gwl_wl_nglobals = 0;
-# gwl_wl_busy_oid (0.52.1): the wl_buffer the busy flag waits on — the one last ATTACHED, which a resize may already
-# have destroyed and replaced. The flag cleared only on a release addressed to the CURRENT buffer id, so a configure
-# that landed while a frame was in flight (the resize destroys the attached buffer and makes a new one) left the
-# release addressed to the old id, ignored: gwl_win_ready never returned 1 again and the window stopped presenting
-# for good — frozen at its old size, keys taken but never drawn (reproduced live on Hyprland: a window mapped during
-# an output rescale; an interactive drag-resize races the same way). Cleared by that buffer's release, or by the
-# server's delete_id for it (the protocol's acknowledgement that it no longer holds the buffer — sent for every
-# destroyed object, so the wait cannot outlive it).
-var gwl_wl_busy_oid = 0;
-
-# pointer (0.49.0, F4): the wl_pointer object, the live surface-local position (px), and a ring of pointer
-# records (kind, x, y, arg) the app drains via gwl_win_next_pointer — BUTTON (arg = button code, on PRESS only:
-# a click is a press; releases are dropped, as is motion — the app never needs hover) and AXIS (arg = the wheel's
-# vertical value in surface px, positive = the content scrolls up). The cursor: a sovereign arrow the client draws
-# into its own ARGB shm buffer and hands the compositor on every enter (wl_pointer.set_cursor); without it the
-# cursor image over the window is undefined by the protocol — whatever the compositor last showed, or nothing
-# (what Hyprland users see over a client that never sets one).
-var gwl_wl_ptr_oid = 0;
-var gwl_wl_seat_ver = 0;                                  # the version the seat was BOUND at (the pointer's too)
-var gwl_wl_ptr_x = 0; var gwl_wl_ptr_y = 0;
-var gwl_wl_ptr_in = 0;                                    # 1 while the pointer is over the window
-var gwl_wl_axis_acc = 0;                                  # the vertical axis's unconsumed 24.8 fraction (a touchpad's fine steps add up)
-var gwl_wl_axis_src = 0 - 1;                              # 0.52.1: this frame's wl_pointer.axis_source (-1 = none sent)
-var gwl_wl_axis_pend = 0;                                 # 0.52.1: this frame's whole-px vertical delta, pushed at wl_pointer.frame
-var gwl_wl_pq[128];                                       # 32 records * 4 i64 (module-global: 1024 bytes)
-var gwl_wl_pq_head = 0; var gwl_wl_pq_tail = 0;
-var gwl_wl_cur_surf = 0; var gwl_wl_cur_buf = 0;          # the cursor surface + its ARGB buffer (0 until drawn)
-var gwl_wl_cur_fd = 0 - 1; var gwl_wl_cur_ptr = 0;
-
-# keyboard: a ring of (evdev_keycode, value, mods) records + the live mod mask. value 1 = a press, 2 = a repeat of a
-# held key; releases are not queued (0.52.3 — nothing reads one, and they took half the ring).
-# 0.52.3: 256 records, was 32 — a burst of key events a busy loop had not drained (a fast typist on a slow machine, a
-# virtual keyboard's paste) overflowed 31 slots and the rest were dropped (seen live: "hello from aarch64" typed into
-# the aarch64 build under qemu arrived as "hello from aarch6"). Past the cap a record is still dropped, never overrun.
-var gwl_wl_mods = 0;
-var GWL_KQ_CAP = 256;
-var gwl_wl_kq[768];             # 256 records * 3 i64 (module-global: 6144 bytes)
-var gwl_wl_kq_head = 0; var gwl_wl_kq_tail = 0;
-
-# ---- key repeat (0.52.3) ----
-# A Wayland compositor sends a key's press and its release and never a repeat: the CLIENT repeats a held key, at the
-# rate and after the delay wl_keyboard.repeat_info names. The window did not, so holding Backspace deleted one
-# character and holding an arrow moved one row (measured live: a 1.5 s hold gave one keystroke). A held non-modifier key
-# is remembered on its press; the loop's clock queues value-2 records at the rate once the delay passes; its release,
-# a different key's press, or the focus leaving ends it. Before repeat_info arrives (or on a seat below v4, which never
-# sends it): 25 per second after 600 ms. A rate of 0 means no repeat.
-var gwl_wl_rep_rate = 25;
-var gwl_wl_rep_delay = 600;
-var gwl_wl_rep_code = 0;        # the key held down (0 = none)
-var gwl_wl_rep_next = 0;        # the clock (ms) of its next repeat
-var GWL_REP_CATCHUP = 8;        # repeats one late tick may queue — a stalled loop never floods the composer after it
-
-# gwl_win_foc (0.63.2): 1 while this window has the keyboard's focus, 0 while it has not, -1 while nothing has said. Both backends set it.
-var gwl_win_foc = 0 - 1;
-
-# xkb 'depressed' bitmask -> puka MOD_* mask (values fixed at 1/4/2/8 here to keep
-# client.cyr independent of input.cyr — the probe includes neither).
-fn gwl_wl__derive_mods(dep): i64 {
-    var m = 0;
-    if ((dep & 1) != 0)  { m = m | 1; }    # XKB Shift   -> MOD_SHIFT(1)
-    if ((dep & 4) != 0)  { m = m | 4; }    # XKB Control -> MOD_CTRL(4)
-    if ((dep & 8) != 0)  { m = m | 2; }    # XKB Mod1/Alt-> MOD_ALT(2)
-    if ((dep & 64) != 0) { m = m | 8; }    # XKB Mod4/Super -> MOD_META(8)
-    return m;
-}
-fn gwl_wl__push_key(code, val, mods): i64 {
-    var nt = (gwl_wl_kq_tail + 1) % GWL_KQ_CAP;
-    if (nt == gwl_wl_kq_head) { return 0; }    # full: drop
-    var b = gwl_wl_kq_tail * 3;
-    store64(&gwl_wl_kq + b * 8, code);
-    store64(&gwl_wl_kq + (b + 1) * 8, val);
-    store64(&gwl_wl_kq + (b + 2) * 8, mods);
-    gwl_wl_kq_tail = nt;
-    return 0;
-}
-fn gwl_wl_pop_key(out24): i64 {                # writes code,val,mods; 1 if popped else 0
-    if (gwl_wl_kq_head == gwl_wl_kq_tail) { return 0; }
-    var b = gwl_wl_kq_head * 3;
-    store64(out24, load64(&gwl_wl_kq + b * 8));
-    store64(out24 + 8, load64(&gwl_wl_kq + (b + 1) * 8));
-    store64(out24 + 16, load64(&gwl_wl_kq + (b + 2) * 8));
-    gwl_wl_kq_head = (gwl_wl_kq_head + 1) % GWL_KQ_CAP;
-    return 1;
-}
-fn gwl_wl_key_pending(): i64 { if (gwl_wl_kq_head != gwl_wl_kq_tail) { return 1; } return 0; }
-
-fn gwl_wl_alloc_id(): i64 { var id = gwl_wl_next_id; gwl_wl_next_id = gwl_wl_next_id + 1; return id; }
-
-# ---- stdout helpers (probe visibility) ----
-fn gwl_wl__emit(s, n): i64 { file_write(1, s, n); return 0; }
-fn gwl_wl__emit_str(s): i64 { return gwl_wl__emit(s, strlen(s)); }
-fn gwl_wl__emit_uint(n): i64 {
-    if (n == 0) { return gwl_wl__emit("0", 1); }
-    var d[24];
-    var k = 0;
-    while (n > 0) { store8(&d + k, 0x30 + n % 10); n = n / 10; k = k + 1; }
-    var o[24];
-    var j = 0;
-    while (j < k) { store8(&o + j, load8(&d + k - 1 - j)); j = j + 1; }
-    return gwl_wl__emit(&o, k);
-}
-
-fn gwl_wl__streq(ptr, len, lit): i64 {
-    if (strlen(lit) != len) { return 0; }
-    var i = 0;
-    while (i < len) { if (load8(ptr + i) != load8(lit + i)) { return 0; } i = i + 1; }
-    return 1;
-}
-
-# ---- connection ----
-# GWL_WL_SUN_PATH_MAX: the real capacity of sockaddr_un.sun_path. Not a thoth choice — the kernel's
-# struct is 108 bytes there, so a longer path cannot be connected to under any circumstances.
-var GWL_WL_SUN_PATH_MAX = 107;      # 108 minus the NUL
-
-# gwl_wl__copy_cstr: append `src` at `dst + off`, never writing at or past `cap`. Returns the new
-# offset, or -1 if the source would not fit (the caller must fail closed rather than truncate a path).
-#
-# ⚠ 0.39.0 (audit A-9). This copy took NO cap: `while (load8(src+i) != 0) { store8(dst+off+i, ...) }`.
-# Its two sources are `getenv("WAYLAND_DISPLAY")` and `getenv("XDG_RUNTIME_DIR")`, and its destination
-# is `gwl_wl_connect`'s `var path[128]` — so an over-long value smashed the stack frame, saved registers
-# and return address included, on the FIRST call of `gwl_win_open`. Reproduced on the shipping binary:
-# `WAYLAND_DISPLAY=/<200 A's> thoth gui` exits 139 (SIGSEGV), and the 118..199-byte band corrupts the
-# frame silently without crashing. A control with an unrelated 5000-byte env var exits cleanly, which
-# rules out the stdlib's getenv and pins the fault here.
-#
-# Severity is bounded by the input channel — the environment is thoth's own, the binary is not setuid,
-# and no model/tool/network path reaches it — so this is a robustness and crash bug rather than a
-# privilege boundary. It is still an unbounded write, and the bound costs one parameter.
-fn gwl_wl__copy_cstr(dst, off, cap, src): i64 {
-    var i = 0;
-    while (load8(src + i) != 0) {
-        if ((off + i) >= cap) { return 0 - 1; }        # would not fit -> caller fails closed
-        store8(dst + off + i, load8(src + i));
-        i = i + 1;
-    }
-    return off + i;
-}
-fn gwl_wl__sock_path(buf, cap): i64 {
-    # Bound by the SMALLER of the caller's buffer and sun_path's real capacity: a path that cannot fit
-    # in sockaddr_un is unusable even if it fits in `buf`, so rejecting it here keeps the addr fill below
-    # in range too (that fill previously had no check of its own — the second overflow in this pair).
-    var lim = cap - 1;
-    if (lim > GWL_WL_SUN_PATH_MAX) { lim = GWL_WL_SUN_PATH_MAX; }
-    var wd = getenv("WAYLAND_DISPLAY");
-    if (wd != 0) { if (load8(wd) == 0x2F) {
-            var n = gwl_wl__copy_cstr(buf, 0, lim, wd);
-            if (n < 0) { return 0 - 1; }
-            store8(buf + n, 0); return n;
-        } }
-    var rt = getenv("XDG_RUNTIME_DIR");
-    if (rt == 0) { return 0 - 1; }
-    var n = gwl_wl__copy_cstr(buf, 0, lim, rt);
-    if (n < 0) { return 0 - 1; }
-    if (n >= lim) { return 0 - 1; }                    # no room for the separator
-    store8(buf + n, 0x2F); n = n + 1;
-    if (wd != 0) { n = gwl_wl__copy_cstr(buf, n, lim, wd); }
-    else { n = gwl_wl__copy_cstr(buf, n, lim, "wayland-0"); }
-    if (n < 0) { return 0 - 1; }
-    store8(buf + n, 0);
-    return n;
-}
-fn gwl_wl_connect(): i64 {
-    var path[128];
-    var plen = gwl_wl__sock_path(&path, 128);
-    if (plen < 0) { return 0 - 1; }                    # over-long / absent env -> degrade honestly
-    if (plen > GWL_WL_SUN_PATH_MAX) { return 0 - 1; }  # belt-and-braces before the addr fill below
-    var fd = gwl_wl_sys_socket(GWL_WL_AF_UNIX, GWL_WL_SOCK_STREAM, 0);
-    if (fd < 0) { return 0 - 1; }
-    var addr[120];
-    store8(&addr, GWL_WL_AF_UNIX); store8(&addr + 1, 0);
-    var i = 0;
-    while (i < plen) { store8(&addr + 2 + i, load8(&path + i)); i = i + 1; }
-    store8(&addr + 2 + plen, 0);
-    if (gwl_wl_sys_connect(fd, &addr, 2 + plen + 1) < 0) { gwl_wl_sys_close(fd); return 0 - 1; }
-    gwl_wl_fd = fd; gwl_wl_rlen = 0; gwl_wl_next_id = 2;
-    return fd;
-}
-
-# ---- request senders ----
-fn gwl_wl__send(size): i64 { return file_write(gwl_wl_fd, &gwl_wl_sbuf, size); }
-
-# send gwl_wl_sbuf[0..size) with one fd attached via SCM_RIGHTS ancillary data.
-fn gwl_wl__send_fd(size, fd): i64 {
-    var iov[16];
-    store64(&iov, &gwl_wl_sbuf);
-    store64(&iov + 8, size);
-    var cmsg[24];
-    store64(&cmsg, 20);                 # cmsg_len = CMSG_LEN(4)
-    store32(&cmsg + 8, 1);              # SOL_SOCKET
-    store32(&cmsg + 12, 1);             # SCM_RIGHTS
-    store32(&cmsg + 16, fd);
-    var mh[56];
-    store64(&mh, 0);
-    store32(&mh + 8, 0); store32(&mh + 12, 0);
-    store64(&mh + 16, &iov);
-    store64(&mh + 24, 1);
-    store64(&mh + 32, &cmsg);
-    store64(&mh + 40, 24);              # controllen = CMSG_SPACE(4)
-    store32(&mh + 48, 0);
-    return sys_sendmsg(gwl_wl_fd, &mh, 0);
-}
-
-fn gwl_wl_get_registry(): i64 {
-    gwl_wl_reg_id = gwl_wl_alloc_id();
-    gwl_wire_hdr_put(&gwl_wl_sbuf, GWL_WL_DISPLAY_ID, GWL_OP_DISPLAY_GETREG, 12);
-    store32(&gwl_wl_sbuf + 8, gwl_wl_reg_id);
-    gwl_wl__send(12);
-    return gwl_wl_reg_id;
-}
-fn gwl_wl_sync(): i64 {
-    gwl_wl_cur_sync = gwl_wl_alloc_id();
-    gwl_wl_sync_done = 0;
-    gwl_wire_hdr_put(&gwl_wl_sbuf, GWL_WL_DISPLAY_ID, GWL_OP_DISPLAY_SYNC, 12);
-    store32(&gwl_wl_sbuf + 8, gwl_wl_cur_sync);
-    gwl_wl__send(12);
-    return gwl_wl_cur_sync;
-}
-fn gwl_wl_bind(name, iface, ver): i64 {
-    var oid = gwl_wl_alloc_id();
-    var off = gwl_wire_put_u32(&gwl_wl_sbuf, 8, name);
-    off = gwl_wire_put_str(&gwl_wl_sbuf, off, iface, strlen(iface));
-    off = gwl_wire_put_u32(&gwl_wl_sbuf, off, ver);
-    off = gwl_wire_put_u32(&gwl_wl_sbuf, off, oid);
-    gwl_wire_hdr_put(&gwl_wl_sbuf, gwl_wl_reg_id, GWL_OP_REGISTRY_BIND, off);
-    gwl_wl__send(off);
-    return oid;
-}
-# one-arg request (new_id or object) to `target`
-fn gwl_wl__req1(target, op, arg): i64 {
-    gwl_wire_hdr_put(&gwl_wl_sbuf, target, op, 12);
-    store32(&gwl_wl_sbuf + 8, arg);
-    return gwl_wl__send(12);
-}
-fn gwl_wl__req0(target, op): i64 { gwl_wire_hdr_put(&gwl_wl_sbuf, target, op, 8); return gwl_wl__send(8); }
-fn gwl_wl__set_string(target, op, s): i64 {
-    var off = gwl_wire_put_str(&gwl_wl_sbuf, 8, s, strlen(s));
-    gwl_wire_hdr_put(&gwl_wl_sbuf, target, op, off);
-    return gwl_wl__send(off);
-}
-fn gwl_wl__pong(serial): i64 { return gwl_wl__req1(gwl_wl_xdg_oid, GWL_OP_XDG_PONG, serial); }
-
-# gwl_wl__is_modifier: 1 for the evdev modifier keys (Ctrl, Shift, Alt, Super, Caps Lock) — never repeated. PURE.
-fn gwl_wl__is_modifier(code): i64 {
-    if ((code == 29) || (code == 97)) { return 1; }        # Ctrl
-    if ((code == 42) || (code == 54)) { return 1; }        # Shift
-    if ((code == 56) || (code == 100)) { return 1; }       # Alt
-    if ((code == 125) || (code == 126)) { return 1; }      # Super
-    if (code == 58) { return 1; }                          # Caps Lock
-    return 0;
-}
-# gwl_wl__key_event (0.52.3): fold one wl_keyboard.key at clock `now` — a press is queued and (unless a modifier) becomes
-# the held key; a release queues nothing and ends that key's repeat. PURE over the ring + the repeat state.
-# 0.63.2: only the window with the focus gets a press, so one says so, also after a lost record. A release may come late.
-fn gwl_wl__key_event(key, state, now): i64 {
-    if (state == 1) {
-        gwl_win_foc = 1;
-        gwl_wl__push_key(key, 1, gwl_wl_mods);
-        if (gwl_wl__is_modifier(key) == 0) { gwl_wl_rep_code = key; gwl_wl_rep_next = now + gwl_wl_rep_delay; }
-        return 0;
-    }
-    if (key == gwl_wl_rep_code) { gwl_wl_rep_code = 0; }
-    return 0;
-}
-# gwl_wl__repeat_tick (0.52.3): queue the held key's repeats that are due at clock `now` (at most GWL_REP_CATCHUP) and
-# return how many. PURE over the ring + the repeat state.
-fn gwl_wl__repeat_tick(now): i64 {
-    if (gwl_wl_rep_code == 0) { return 0; }
-    if (gwl_wl_rep_rate <= 0) { return 0; }
-    var step = 1000 / gwl_wl_rep_rate;
-    if (step < 1) { step = 1; }
-    var n = 0;
-    while ((now >= gwl_wl_rep_next) && (n < GWL_REP_CATCHUP)) {
-        gwl_wl__push_key(gwl_wl_rep_code, 2, gwl_wl_mods);
-        gwl_wl_rep_next = gwl_wl_rep_next + step;
-        n = n + 1;
-    }
-    if (now >= gwl_wl_rep_next) { gwl_wl_rep_next = now + step; }   # the backlog past the bound is dropped, not owed
-    return n;
-}
-# gwl_wl__repeat_due_in (0.52.3): ms until the held key's next repeat at clock `now` (0 when due), or -1 when none will
-# come — the loop's wait is no longer than this. PURE.
-fn gwl_wl__repeat_due_in(now): i64 {
-    if (gwl_wl_rep_code == 0) { return 0 - 1; }
-    if (gwl_wl_rep_rate <= 0) { return 0 - 1; }
-    if (now >= gwl_wl_rep_next) { return 0; }
-    return gwl_wl_rep_next - now;
-}
-
-# wl_keyboard events. modifiers updates the live mask; key folds through gwl_wl__key_event (a press queued as an
-# (evdev_keycode, value, mods) record the app drains via gwl_win_next_key; 0.52.3: the held key's repeat);
-# repeat_info sets the repeat rate/delay (0.52.3); enter and leave move the focus (0.63.2), and leave ends a repeat.
-# wl_keyboard.key delivers the RAW evdev keycode (NOT evdev+8 — that offset is only for feeding libxkbcommon, which a
-# sovereign client doesn't use), so it goes straight to evdev__keymap. keymap is ignored (US-layout; its fd is discarded by
-# the plain read() in gwl_wl_pump). Each read is size-checked against the declared message size; enter and leave read nothing.
-fn gwl_wl__kbd(o, op): i64 {
-    var size = gwl_wire_msg_size(&gwl_wl_rbuf + o);
-    if (op == GWL_EV_KBD_MODS) { if (size >= 16) { gwl_wl_mods = gwl_wl__derive_mods(load32(&gwl_wl_rbuf + o + 12)); } return 0; }
-    if (op == GWL_EV_KBD_KEY) {
-        if (size < 24) { return 0; }
-        gwl_wl__key_event(load32(&gwl_wl_rbuf + o + 16), load32(&gwl_wl_rbuf + o + 20), clock_now_ms());
-        return 0;
-    }
-    if (op == GWL_EV_KBD_REPEAT_INFO) {
-        if (size < 16) { return 0; }
-        var rate = load32(&gwl_wl_rbuf + o + 8);
-        var delay = load32(&gwl_wl_rbuf + o + 12);
-        if ((rate >= 0) && (rate <= 1000)) { gwl_wl_rep_rate = rate; }       # u32 on the wire; a negative or absurd rate is ignored
-        if ((delay >= 0) && (delay <= 10000)) { gwl_wl_rep_delay = delay; }
-        return 0;
-    }
-    if (op == GWL_EV_KBD_ENTER) { gwl_win_foc = 1; return 0; }
-    if (op == GWL_EV_KBD_LEAVE) { gwl_win_foc = 0; gwl_wl_rep_code = 0; return 0; }
-    return 0;
-}
-
-# ---- pointer (0.49.0, F4) ----
-var GWL_PTR_BUTTON = 1;
-var GWL_PTR_AXIS = 2;          # a wheel NOTCH's delta (a wheel, a tilt, or a source the compositor did not name)
-var GWL_PTR_AXIS_FINE = 3;     # 0.52.1: a touchpad's / a continuous device's delta — already the distance the content moves
-fn gwl_wl__push_ptr(kind, x, y, arg): i64 {
-    var nt = (gwl_wl_pq_tail + 1) % 32;
-    if (nt == gwl_wl_pq_head) { return 0; }    # full: drop
-    var b = gwl_wl_pq_tail * 4;
-    store64(&gwl_wl_pq + b * 8, kind);
-    store64(&gwl_wl_pq + (b + 1) * 8, x);
-    store64(&gwl_wl_pq + (b + 2) * 8, y);
-    store64(&gwl_wl_pq + (b + 3) * 8, arg);
-    gwl_wl_pq_tail = nt;
-    return 0;
-}
-fn gwl_wl_pop_ptr(out32): i64 {                # writes kind,x,y,arg; 1 if popped else 0
-    if (gwl_wl_pq_head == gwl_wl_pq_tail) { return 0; }
-    var b = gwl_wl_pq_head * 4;
-    store64(out32, load64(&gwl_wl_pq + b * 8));
-    store64(out32 + 8, load64(&gwl_wl_pq + (b + 1) * 8));
-    store64(out32 + 16, load64(&gwl_wl_pq + (b + 2) * 8));
-    store64(out32 + 24, load64(&gwl_wl_pq + (b + 3) * 8));
-    gwl_wl_pq_head = (gwl_wl_pq_head + 1) % 32;
-    return 1;
-}
-fn gwl_wl_ptr_pending(): i64 { if (gwl_wl_pq_head != gwl_wl_pq_tail) { return 1; } return 0; }
-# gwl_wl_fixed_px: a wl_fixed (signed 24.8) wire word -> whole surface pixels (floored; never below 0 — a
-# coordinate left of / above the surface is clamped to its edge). PURE.
-fn gwl_wl_fixed_px(v): i64 {
-    var f = v & 0xFFFFFFFF;
-    if (f >= 0x80000000) { f = f - 0x100000000; }
-    if (f < 0) { return 0; }
-    return f / 256;
-}
-# gwl_wl__ptr_decode: fold ONE wl_pointer event (opcode `op`, arguments at `args`) into the position + the ring.
-# Split from the dispatch so the suite can feed it wire-shaped bytes without a compositor. PURE over its bytes.
-fn gwl_wl__ptr_decode(op, args): i64 {
-    if (op == GWL_EV_PTR_ENTER) {
-        gwl_wl_ptr_in = 1;
-        gwl_wl_ptr_x = gwl_wl_fixed_px(load32(args + 8));
-        gwl_wl_ptr_y = gwl_wl_fixed_px(load32(args + 12));
-        return load32(args);                                # the serial — set_cursor wants it
-    }
-    if (op == GWL_EV_PTR_LEAVE) { gwl_wl_ptr_in = 0; return 0; }
-    if (op == GWL_EV_PTR_MOTION) {
-        gwl_wl_ptr_x = gwl_wl_fixed_px(load32(args + 4));
-        gwl_wl_ptr_y = gwl_wl_fixed_px(load32(args + 8));
-        return 0;
-    }
-    if (op == GWL_EV_PTR_BUTTON) {
-        if (load32(args + 12) == 1) { gwl_wl__push_ptr(GWL_PTR_BUTTON, gwl_wl_ptr_x, gwl_wl_ptr_y, load32(args + 8)); }
-        return 0;
-    }
-    # 0.52.1: the axis SOURCE decides the record's kind — a finger (touchpad) or continuous source is FINE (its delta is
-    # the distance to move), anything else a NOTCH (the app scales it). Through 0.52.0 every delta was scaled like a notch,
-    # so a two-finger scroll moved the feed four pixels per pixel of finger travel (measured live on Hyprland). The protocol
-    # promises only that axis_source arrives before the frame ends — Hyprland 0.56 sends it AFTER the axis (seen through a
-    # logging proxy) — so a v5 seat's delta is held and pushed at wl_pointer.frame, when the source is known. A seat below
-    # v5 sends no frame (nor a source): its delta is pushed at once, as a notch — the 0.49.0 behaviour.
-    if (op == GWL_EV_PTR_AXIS_SOURCE) { gwl_wl_axis_src = load32(args); return 0; }
-    if (op == GWL_EV_PTR_FRAME) {
-        if (gwl_wl_axis_pend != 0) {
-            var fk = GWL_PTR_AXIS;
-            if ((gwl_wl_axis_src == 1) || (gwl_wl_axis_src == 2)) { fk = GWL_PTR_AXIS_FINE; }
-            gwl_wl__push_ptr(fk, gwl_wl_ptr_x, gwl_wl_ptr_y, gwl_wl_axis_pend);
-        }
-        gwl_wl_axis_pend = 0; gwl_wl_axis_src = 0 - 1;
-        return 0;
-    }
-    if (op == GWL_EV_PTR_AXIS) {
-        if (load32(args + 4) == 0) {                        # vertical only
-            var f = load32(args + 8) & 0xFFFFFFFF;
-            if (f >= 0x80000000) { f = f - 0x100000000; }
-            gwl_wl_axis_acc = gwl_wl_axis_acc + f;          # accumulate in 24.8 — a touchpad sends sub-pixel steps
-            var whole = gwl_wl_axis_acc / 256;              # (truncates toward zero; the fraction stays)
-            if (whole != 0) {
-                gwl_wl_axis_acc = gwl_wl_axis_acc - whole * 256;
-                if (gwl_wl_seat_ver >= 5) { gwl_wl_axis_pend = gwl_wl_axis_pend + whole; }                # held for the frame
-                else { gwl_wl__push_ptr(GWL_PTR_AXIS, gwl_wl_ptr_x, gwl_wl_ptr_y, whole); }               # no frames below v5
-            }
-        }
-        return 0;
-    }
-    return 0;                                               # axis_stop / axis_discrete: ignored
-}
-# gwl_wl__ptr_need: the argument bytes each wl_pointer event carries — a frame declaring fewer is dropped, never
-# decoded from the bytes after it (gwl_wl__parse checks only that the declared size is buffered). PURE.
-fn gwl_wl__ptr_need(op): i64 {
-    if (op == GWL_EV_PTR_ENTER) { return 16; }
-    if (op == GWL_EV_PTR_LEAVE) { return 8; }
-    if (op == GWL_EV_PTR_MOTION) { return 12; }
-    if (op == GWL_EV_PTR_BUTTON) { return 16; }
-    if (op == GWL_EV_PTR_AXIS) { return 12; }
-    if (op == GWL_EV_PTR_AXIS_SOURCE) { return 4; }
-    return 0;
-}
-fn gwl_wl__ptr(o, op): i64 {
-    var size = gwl_wire_msg_size(&gwl_wl_rbuf + o);
-    if (size < (8 + gwl_wl__ptr_need(op))) { return 0; }
-    var serial = gwl_wl__ptr_decode(op, &gwl_wl_rbuf + o + 8);
-    if (op == GWL_EV_PTR_ENTER) { gwl_wl__cursor_show(serial); }
-    return 0;
-}
-
-# ---- the cursor (0.49.0): a 12x19 arrow drawn ONCE into an ARGB8888 shm buffer on a surface of its own ----
-# Rows: '#' black, '.' white, ' ' transparent. The hotspot is the arrow's tip at (0, 0).
-fn gwl_wl__cursor_row(r): i64 {
-    if (r == 0)  { return "#           "; }
-    if (r == 1)  { return "##          "; }
-    if (r == 2)  { return "#.#         "; }
-    if (r == 3)  { return "#..#        "; }
-    if (r == 4)  { return "#...#       "; }
-    if (r == 5)  { return "#....#      "; }
-    if (r == 6)  { return "#.....#     "; }
-    if (r == 7)  { return "#......#    "; }
-    if (r == 8)  { return "#.......#   "; }
-    if (r == 9)  { return "#........#  "; }
-    if (r == 10) { return "#.....##### "; }
-    if (r == 11) { return "#..#..#     "; }
-    if (r == 12) { return "#.# #..#    "; }
-    if (r == 13) { return "##  #..#    "; }
-    if (r == 14) { return "#    #..#   "; }
-    if (r == 15) { return "     #..#   "; }
-    if (r == 16) { return "      #..#  "; }
-    if (r == 17) { return "      #..#  "; }
-    return "       ##   ";
-}
-var GWL_CUR_W = 12;
-var GWL_CUR_H = 19;
-# gwl_wl__cursor_paint: fill an ARGB8888 pixel buffer (w*h*4 bytes) with the arrow. PURE over the buffer.
-fn gwl_wl__cursor_paint(px): i64 {
-    var r = 0;
-    while (r < GWL_CUR_H) {
-        var row = gwl_wl__cursor_row(r);
-        var c = 0;
-        while (c < GWL_CUR_W) {
-            var ch = load8(row + c);
-            var v = 0;                                        # transparent
-            if (ch == 35) { v = 0xFF000000; }                 # '#': opaque black
-            if (ch == 46) { v = 0xFFFFFFFF; }                 # '.': opaque white
-            store32(px + (r * GWL_CUR_W + c) * 4, v);
-            c = c + 1;
-        }
-        r = r + 1;
-    }
-    return 0;
-}
-# gwl_wl__cursor_make: the cursor surface + buffer, once. 0 on any failure (the window then has no cursor of its
-# own — the compositor's choice, as before 0.49.0; never fatal).
-fn gwl_wl__cursor_make(): i64 {
-    if (gwl_wl_cur_surf != 0) { return 1; }
-    var size = GWL_CUR_W * GWL_CUR_H * 4;
-    var fd = sys_memfd_create("thoth-cursor", GWL_MFD_CLOEXEC);
-    if (fd < 0) { return 0; }
-    if (sys_ftruncate(fd, size) < 0) { gwl_wl_sys_close(fd); return 0; }
-    var ptr = syscall(GWL_NR_MMAP, 0, size, GWL_SHM_PROT_RW, GWL_SHM_MAP_SHARED, fd, 0);
-    if (ptr < 0) { if (ptr > (0 - 4096)) { gwl_wl_sys_close(fd); return 0; } }
-    if (ptr == (0 - 1)) { gwl_wl_sys_close(fd); return 0; }
-    gwl_wl__cursor_paint(ptr);
-    var pool = gwl_wl_alloc_id();
-    store32(&gwl_wl_sbuf + 8, pool);
-    store32(&gwl_wl_sbuf + 12, size);
-    gwl_wire_hdr_put(&gwl_wl_sbuf, gwl_wl_shm_oid, GWL_OP_SHM_CREATE_POOL, 16);
-    gwl_wl__send_fd(16, fd);
-    gwl_wl_cur_buf = gwl_wl_alloc_id();
-    store32(&gwl_wl_sbuf + 8, gwl_wl_cur_buf);
-    store32(&gwl_wl_sbuf + 12, 0);
-    store32(&gwl_wl_sbuf + 16, GWL_CUR_W);
-    store32(&gwl_wl_sbuf + 20, GWL_CUR_H);
-    store32(&gwl_wl_sbuf + 24, GWL_CUR_W * 4);
-    store32(&gwl_wl_sbuf + 28, GWL_WL_SHM_ARGB8888);
-    gwl_wire_hdr_put(&gwl_wl_sbuf, pool, GWL_OP_POOL_CREATE_BUFFER, 32);
-    gwl_wl__send(32);
-    gwl_wl__req0(pool, GWL_OP_POOL_DESTROY);                 # the buffer keeps the pool's storage alive
-    gwl_wl_cur_surf = gwl_wl_alloc_id();
-    gwl_wl__req1(gwl_wl_comp_oid, GWL_OP_COMPOSITOR_CREATE_SURFACE, gwl_wl_cur_surf);
-    gwl_wl_cur_fd = fd; gwl_wl_cur_ptr = ptr;
-    return 1;
-}
-var gwl_wl_cur_committed = 0;
-# gwl_wl__cursor_show: wl_pointer.set_cursor(serial, our surface, hotspot 0,0) — on every enter (the protocol
-# forgets the cursor between entries). The FIRST time this also gives the surface its content: set_cursor assigns
-# the cursor role, THEN the buffer is attached + committed — the order every cursor client uses.
-fn gwl_wl__cursor_show(serial): i64 {
-    if (gwl_wl_ptr_oid == 0) { return 0; }
-    if (gwl_wl__cursor_make() == 0) { return 0; }
-    store32(&gwl_wl_sbuf + 8, serial);
-    store32(&gwl_wl_sbuf + 12, gwl_wl_cur_surf);
-    store32(&gwl_wl_sbuf + 16, 0);
-    store32(&gwl_wl_sbuf + 20, 0);
-    gwl_wire_hdr_put(&gwl_wl_sbuf, gwl_wl_ptr_oid, GWL_OP_PTR_SET_CURSOR, 24);
-    gwl_wl__send(24);
-    if (gwl_wl_cur_committed == 0) {
-        store32(&gwl_wl_sbuf + 8, gwl_wl_cur_buf);
-        store32(&gwl_wl_sbuf + 12, 0);
-        store32(&gwl_wl_sbuf + 16, 0);
-        gwl_wire_hdr_put(&gwl_wl_sbuf, gwl_wl_cur_surf, GWL_OP_SURFACE_ATTACH, 20);
-        gwl_wl__send(20);
-        store32(&gwl_wl_sbuf + 8, 0); store32(&gwl_wl_sbuf + 12, 0);
-        store32(&gwl_wl_sbuf + 16, GWL_CUR_W); store32(&gwl_wl_sbuf + 20, GWL_CUR_H);
-        gwl_wire_hdr_put(&gwl_wl_sbuf, gwl_wl_cur_surf, GWL_OP_SURFACE_DAMAGE_BUFFER, 24);
-        gwl_wl__send(24);
-        gwl_wl__req0(gwl_wl_cur_surf, GWL_OP_SURFACE_COMMIT);
-        gwl_wl_cur_committed = 1;
-    }
-    return 0;
-}
-
-var GWL_DIM_MAX = 16384;        # 0.52.6 (audit B2): the largest window side a configure may ask for (1 GiB of pixels at most)
-
-# gwl_wl__global_fits (0.52.6, audit B1): 1 when the wl_registry.global at `o` holds its whole name + version word
-# inside its declared size: header 8, name 4, the string (4 + padded(L)), version 4. L counts the NUL, so L >= 1; L
-# is capped first so the padding arithmetic stays small (a message is at most 0xFFFF bytes).
-fn gwl_wl__global_fits(o): i64 {
-    var size = gwl_wire_msg_size(&gwl_wl_rbuf + o);
-    if (size < 20) { return 0; }
-    var L = gwl_wire_str_len(&gwl_wl_rbuf, o + 12);
-    if ((L < 1) || (L > size)) { return 0; }
-    if (gwl_wire_str_next(12, L) + 4 > size) { return 0; }
-    return 1;
-}
-
-# ---- event dispatch ----
-fn gwl_wl__handle(o): i64 {
-    var id = load32(&gwl_wl_rbuf + o);
-    var op = load32(&gwl_wl_rbuf + o + 4) & 0xFFFF;
-    if (id == GWL_WL_DISPLAY_ID) {
-        if (op == GWL_EV_DISPLAY_ERROR) { gwl_wl__emit_str("wl_display.error (fatal)\n"); gwl_wl_closed = 1; }
-        if (op == GWL_EV_DISPLAY_DELETE) {                  # 0.52.1: the attached buffer is gone server-side -> not busy
-            if (gwl_wire_msg_size(&gwl_wl_rbuf + o) >= 12) { if (load32(&gwl_wl_rbuf + o + 8) == gwl_wl_busy_oid) { gwl_wl_buf_busy = 0; } }
-        }
-        return 0;
-    }
-    if (id == gwl_wl_cur_sync) { if (op == GWL_EV_CALLBACK_DONE) { gwl_wl_sync_done = 1; } return 0; }
-    if (id == gwl_wl_frame_oid) { if (op == GWL_EV_CALLBACK_DONE) { gwl_wl_frame_done = 1; } return 0; }
-    if (id == gwl_wl_reg_id) {
-        # 0.52.6 (audit B1): the interface name's length is the compositor's u32 and was never checked against the
-        # message — the version word was read at rbuf + 16 + padded(L), up to ~4 GiB past the 8 KiB buffer (a
-        # crafted global SIGSEGV'd the parser). The name and the version must sit inside the declared size, the name
-        # non-empty; a global that does not fit is dropped whole, never read past its end.
-        if ((op == GWL_EV_REGISTRY_GLOBAL) && (gwl_wl__global_fits(o) == 1)) {
-            var nm = load32(&gwl_wl_rbuf + o + 8);
-            var L = gwl_wire_str_len(&gwl_wl_rbuf, o + 12);
-            var sp = gwl_wire_str_ptr(&gwl_wl_rbuf, o + 12);
-            var ver = load32(&gwl_wl_rbuf + gwl_wire_str_next(o + 12, L));
-            gwl_wl_nglobals = gwl_wl_nglobals + 1;
-            if (gwl_wl__streq(sp, L - 1, "wl_compositor")) { gwl_wl_gn_comp = nm; }
-            if (gwl_wl__streq(sp, L - 1, "wl_shm")) { gwl_wl_gn_shm = nm; }
-            if (gwl_wl__streq(sp, L - 1, "xdg_wm_base")) { gwl_wl_gn_xdg = nm; }
-            if (gwl_wl__streq(sp, L - 1, "wl_seat")) { gwl_wl_gn_seat = nm; gwl_wl_gv_seat = ver; }
-            if (gwl_wl_verbose == 1) {
-                gwl_wl__emit_str("  "); gwl_wl__emit(sp, L - 1);
-                gwl_wl__emit_str(" v"); gwl_wl__emit_uint(ver); gwl_wl__emit_str("\n");
-            }
-        }
-        return 0;
-    }
-    # 0.52.6 (audit B3): ping and both configures read their arguments only when the message declares them — the
-    # parser's contract, which the newer keyboard/pointer/delete_id handlers already kept (a short one read stale bytes).
-    if (id == gwl_wl_xdg_oid) {
-        if ((op == GWL_EV_XDG_PING) && (gwl_wire_msg_size(&gwl_wl_rbuf + o) >= 12)) { gwl_wl__pong(load32(&gwl_wl_rbuf + o + 8)); }
-        return 0;
-    }
-    if (id == gwl_wl_xsurf_oid) {
-        if ((op == GWL_EV_XDGSURF_CONFIGURE) && (gwl_wire_msg_size(&gwl_wl_rbuf + o) >= 12)) {
-            var serial = load32(&gwl_wl_rbuf + o + 8);
-            gwl_wl__req1(gwl_wl_xsurf_oid, GWL_OP_XDGSURF_ACK, serial);   # ack immediately
-            gwl_wl_configured = 1;
-        }
-        return 0;
-    }
-    if (id == gwl_wl_top_oid) {
-        if ((op == GWL_EV_TOPLEVEL_CONFIGURE) && (gwl_wire_msg_size(&gwl_wl_rbuf + o) >= 16)) {
-            var w = load32(&gwl_wl_rbuf + o + 8);
-            var h = load32(&gwl_wl_rbuf + o + 12);
-            # 0.52.6 (audit B2): a side past GWL_DIM_MAX is ignored (the size in use stays) — w*h*4 is the shm
-            # buffer's size, and an unbounded u32 side asked for a multi-GiB ftruncate + mmap or overflowed the product.
-            if ((w > 0) && (w <= GWL_DIM_MAX)) { gwl_wl_cfg_w = w; }
-            if ((h > 0) && (h <= GWL_DIM_MAX)) { gwl_wl_cfg_h = h; }
-        }
-        if (op == GWL_EV_TOPLEVEL_CLOSE) { gwl_wl_closed = 1; }
-        return 0;
-    }
-    if (id == gwl_wl_busy_oid) { if (op == GWL_EV_BUFFER_RELEASE) { gwl_wl_buf_busy = 0; } return 0; }   # 0.52.1: the ATTACHED buffer's id
-    if (id == gwl_wl_buf_oid) { return 0; }
-    if (id == gwl_wl_seat_oid) {
-        # 0.52.8 (audit G4): only an argument the message carries is read — 0.52.6 bounded ping and both configures (B3) and
-        # missed this handler: an 8-byte capabilities event read the NEXT message's bytes as the capability mask (a
-        # keyboard and a pointer were bound on a 3), or four bytes past the receive buffer at its end.
-        if ((op == GWL_EV_SEAT_CAPS) && (gwl_wire_msg_size(&gwl_wl_rbuf + o) >= 12)) {
-            var caps = load32(&gwl_wl_rbuf + o + 8);
-            if ((caps & 2) != 0) {                             # KEYBOARD capability
-                if (gwl_wl_kbd_oid == 0) {
-                    gwl_wl_kbd_oid = gwl_wl_alloc_id();
-                    gwl_wl__req1(gwl_wl_seat_oid, GWL_OP_SEAT_GET_KEYBOARD, gwl_wl_kbd_oid);
-                    gwl_win_foc = 0;                           # 0.63.2: whoever has a keyboard to give says when the focus comes
-                }
-            }
-            if ((caps & 1) != 0) {                             # POINTER capability (0.49.0)
-                if (gwl_wl_ptr_oid == 0) {
-                    gwl_wl_ptr_oid = gwl_wl_alloc_id();
-                    gwl_wl__req1(gwl_wl_seat_oid, GWL_OP_SEAT_GET_POINTER, gwl_wl_ptr_oid);
-                }
-            } else {
-                if (gwl_wl_ptr_oid != 0) {                     # the pointer went away (undock): release it, as the protocol asks
-                    if (gwl_wl_seat_ver >= 3) { gwl_wl__req0(gwl_wl_ptr_oid, GWL_OP_PTR_RELEASE); }   # release is v3+; below it, just forget the id
-                    gwl_wl_ptr_oid = 0; gwl_wl_ptr_in = 0;
-                }
-            }
-        }
-        return 0;
-    }
-    if (id == gwl_wl_kbd_oid) { return gwl_wl__kbd(o, op); }
-    if (id == gwl_wl_ptr_oid) { if (gwl_wl_ptr_oid != 0) { return gwl_wl__ptr(o, op); } }
-    return 0;
-}
-
-# Parse all complete messages currently in gwl_wl_rbuf; compact the tail. Returns 0.
-fn gwl_wl__parse(): i64 {
-    var o = 0;
-    var go = 1;
-    while (go == 1) {
-        if (o + 8 > gwl_wl_rlen) { go = 0; }
-        else {
-            var size = (load32(&gwl_wl_rbuf + o + 4) >> 16) & 0xFFFF;
-            if (size < 8) { gwl_wl_closed = 1; return 0 - 1; }
-            if (o + size > gwl_wl_rlen) { go = 0; }
-            else { gwl_wl__handle(o); o = o + size; }
-        }
-    }
-    var rem = gwl_wl_rlen - o;
-    var k = 0;
-    while (k < rem) { store8(&gwl_wl_rbuf + k, load8(&gwl_wl_rbuf + o + k)); k = k + 1; }
-    gwl_wl_rlen = rem;
-    return 0;
-}
-
-# One blocking read + parse pass. Returns 0, or -1 on EOF/error.
-fn gwl_wl_pump(): i64 {
-    var n = file_read(gwl_wl_fd, &gwl_wl_rbuf + gwl_wl_rlen, 8192 - gwl_wl_rlen);
-    if (n <= 0) { gwl_wl_closed = 1; return 0 - 1; }
-    gwl_wl_rlen = gwl_wl_rlen + n;
-    return gwl_wl__parse();
-}
-
-# Pump until our latest sync callback fires (a roundtrip barrier).
-fn gwl_wl_dispatch(): i64 {
-    while (gwl_wl_sync_done == 0) { if (gwl_wl_pump() < 0) { return 0 - 1; } }
-    return 0;
-}
-
-fn gwl_wl_close(): i64 {
-    if (gwl_wl_fd >= 0) { gwl_wl_sys_close(gwl_wl_fd); gwl_wl_fd = 0 - 1; }
-    return 0;
-}
-
-# ================================================================
-# shm.cyr — Wayland wl_shm software-present buffer (cut #1 / permanent fallback).
-#
-# A memfd-backed, mmap'd pixel buffer the compositor reads directly. This is the
-# bring-up scaffold that proves the whole Wayland client with an un-wrong buffer,
-# and the permanent CPU fallback (no-GPU / non-AMD sessions). The renderer blits
-# its frame into gwl_shm_ptr as XRGB8888; mabda GPU present (cut #2/#3) swaps in
-# later behind the same gwl_win_present_begin/commit seam. Uses gwl_wl_alloc_id /
-# gwl_wl__send / gwl_wl__send_fd / gwl_wl_sbuf / gwl_wl_shm_oid / gwl_wl_buf_oid.
-# ================================================================
-
-enum JlwShmAbi {
-    GWL_MFD_CLOEXEC      = 1;
-    GWL_SHM_PROT_RW      = 3;        # PROT_READ|PROT_WRITE
-    GWL_SHM_MAP_SHARED   = 1;
-    GWL_WL_SHM_XRGB8888  = 1;        # opaque -> compositor can skip occluders
-    GWL_OP_SHM_CREATE_POOL    = 0;
-    GWL_OP_POOL_CREATE_BUFFER = 0;
-    GWL_OP_POOL_DESTROY       = 1;   # wl_shm_pool.destroy
-    GWL_OP_BUFFER_DESTROY     = 0;   # wl_buffer.destroy
-}
-
-var gwl_shm_fd     = 0 - 1;
-var gwl_shm_ptr    = 0;
-var gwl_shm_size   = 0;
-var gwl_shm_cap    = 0;          # mapped/pool capacity (high-water; resize grows, never shrinks)
-var gwl_shm_pool   = 0;
-var gwl_shm_w = 0; var gwl_shm_h = 0; var gwl_shm_stride = 0;
-
-# Allocate a memfd of W*H*4, map it, and create the wl_shm pool + wl_buffer.
-# Returns the mapped XRGB8888 pixel pointer, or 0 on failure. Sets gwl_wl_buf_oid.
-fn gwl_shm_create(w, h): i64 {
-    if ((w <= 0) || (h <= 0) || (w > GWL_DIM_MAX) || (h > GWL_DIM_MAX)) { return 0; }   # 0.52.6 (audit B2): before the multiply
-    var stride = w * 4;
-    var size = stride * h;
-    if (size <= 0) { return 0; }
-    var fd = sys_memfd_create("jalwa-wl", GWL_MFD_CLOEXEC);
-    if (fd < 0) { return 0; }
-    if (sys_ftruncate(fd, size) < 0) { gwl_wl_sys_close(fd); return 0; }
-    var ptr = syscall(GWL_NR_MMAP, 0, size, GWL_SHM_PROT_RW, GWL_SHM_MAP_SHARED, fd, 0);
-    if (ptr == (0 - 1)) { gwl_wl_sys_close(fd); return 0; }
-    if (ptr < 0) { if (ptr > (0 - 4096)) { gwl_wl_sys_close(fd); return 0; } }
-    gwl_shm_fd = fd; gwl_shm_ptr = ptr; gwl_shm_size = size; gwl_shm_cap = size;
-    gwl_shm_w = w; gwl_shm_h = h; gwl_shm_stride = stride;
-
-    # wl_shm.create_pool(new_id, fd[SCM_RIGHTS], size)
-    gwl_shm_pool = gwl_wl_alloc_id();
-    store32(&gwl_wl_sbuf + 8, gwl_shm_pool);
-    store32(&gwl_wl_sbuf + 12, size);
-    gwl_wire_hdr_put(&gwl_wl_sbuf, gwl_wl_shm_oid, GWL_OP_SHM_CREATE_POOL, 16);
-    gwl_wl__send_fd(16, fd);
-
-    # wl_shm_pool.create_buffer(new_id, offset, w, h, stride, format)
-    gwl_wl_buf_oid = gwl_wl_alloc_id();
-    store32(&gwl_wl_sbuf + 8, gwl_wl_buf_oid);
-    store32(&gwl_wl_sbuf + 12, 0);
-    store32(&gwl_wl_sbuf + 16, w);
-    store32(&gwl_wl_sbuf + 20, h);
-    store32(&gwl_wl_sbuf + 24, stride);
-    store32(&gwl_wl_sbuf + 28, GWL_WL_SHM_XRGB8888);
-    gwl_wire_hdr_put(&gwl_wl_sbuf, gwl_shm_pool, GWL_OP_POOL_CREATE_BUFFER, 32);
-    gwl_wl__send(32);
-    return ptr;
-}
-
-# Refit the present buffer to a new window size. A wl_buffer's geometry is fixed
-# at creation, so a new buffer is always made; the backing memfd/pool are reused
-# when the new size fits the high-water capacity (the common drag case — no fd
-# churn) and grown (old mapping/fd/pool explicitly torn down — no leak) only when
-# the window exceeds every prior size. Returns the (possibly remapped) pixel
-# pointer, or 0 on failure. The caller repaints fully before presenting.
-fn gwl_shm_resize(w, h): i64 {
-    if ((w <= 0) || (h <= 0) || (w > GWL_DIM_MAX) || (h > GWL_DIM_MAX)) { return 0; }   # 0.52.6 (audit B2): before the multiply
-    var stride = w * 4;
-    var size = stride * h;
-    if (size <= 0) { return 0; }
-    if (size > gwl_shm_cap) {
-        # grow: release the old buffer/pool/mapping/fd, then build fresh at `size`.
-        if (gwl_wl_buf_oid != 0) { gwl_wl__req0(gwl_wl_buf_oid, GWL_OP_BUFFER_DESTROY); }
-        if (gwl_shm_pool != 0)   { gwl_wl__req0(gwl_shm_pool, GWL_OP_POOL_DESTROY); }
-        if (gwl_shm_ptr != 0)    { syscall(GWL_NR_MUNMAP, gwl_shm_ptr, gwl_shm_size); gwl_shm_ptr = 0; }
-        if (gwl_shm_fd >= 0)     { gwl_wl_sys_close(gwl_shm_fd); gwl_shm_fd = 0 - 1; }
-        return gwl_shm_create(w, h);
-    }
-    # within capacity: keep the mapping + pool, rebuild only the wl_buffer.
-    gwl_wl__req0(gwl_wl_buf_oid, GWL_OP_BUFFER_DESTROY);
-    gwl_wl_buf_oid = gwl_wl_alloc_id();
-    store32(&gwl_wl_sbuf + 8, gwl_wl_buf_oid);
-    store32(&gwl_wl_sbuf + 12, 0);
-    store32(&gwl_wl_sbuf + 16, w);
-    store32(&gwl_wl_sbuf + 20, h);
-    store32(&gwl_wl_sbuf + 24, stride);
-    store32(&gwl_wl_sbuf + 28, GWL_WL_SHM_XRGB8888);
-    gwl_wire_hdr_put(&gwl_wl_sbuf, gwl_shm_pool, GWL_OP_POOL_CREATE_BUFFER, 32);
-    gwl_wl__send(32);
-    gwl_shm_w = w; gwl_shm_h = h; gwl_shm_stride = stride;
-    return gwl_shm_ptr;
-}
-
-# Fill the whole buffer with one XRGB colour (store32 -> bytes B,G,R,0 on LE).
-fn gwl_shm_fill(rgb): i64 {
-    var px = rgb & 0xFFFFFF;
-    var n = gwl_shm_w * gwl_shm_h;
-    var i = 0;
-    while (i < n) { store32(gwl_shm_ptr + i * 4, px); i = i + 1; }
-    return 0;
-}
-
-# ================================================================
-# window.cyr — the cross-platform window-backend seam (generic `gwl_win_*`).
-#
-# The engine (parser/grid/terminal/fb/input) NEVER references this file — the
-# renderer hands over a pixel buffer; the backend hands back input/resize/close
-# events. The names are platform-neutral (`gwl_win_*`, never `gwl_wl_*`) so this
-# contract extracts to the future `aethersafha` crate as a MOVE, not a rewrite
-# (ADR-0002). Two backends fill it (0.63.0, ADR-0030): Wayland, above, and setu,
-# src/gui/gsetu.cyr. gwl_win_open picks one and every call below goes to it; the
-# key and pointer rings and the held key's clock are shared.
-# ================================================================
-
-enum JlwWinAbi {
+enum GwlWinEv {
     GWL_WIN_EV_NONE   = 0;
     GWL_WIN_EV_RESIZE = 1;
     GWL_WIN_EV_KEY    = 2;
     GWL_WIN_EV_CLOSE  = 4;
     GWL_WIN_EV_FRAME  = 8;
-    GWL_WIN_EV_POINTER = 16;   # 0.49.0: a click or a wheel step is queued (gwl_win_next_pointer)
-    GWL_WIN_CAP_SHM   = 0;     # gwl_win_present_begin returns a CPU pixel buffer
-    GWL_WIN_CAP_GPU   = 1;     # gwl_win_present_begin returns 0; caller records GPU draws
+    GWL_WIN_EV_POINTER = 16;   # a click or a wheel step is queued (gwl_win_next_pointer)
 }
 
-var gwl_win_w = 0;
-var gwl_win_h = 0;
+var GWL_OPEN_W = 960;
+var GWL_OPEN_H = 600;
+var GWL_LEAVE_MS = 1000;       # how long a last frame that stays on the screen has to be read (gwl_win_close)
 
-# gwl_win_backend_select (0.52.3): which window backend this process has. AGNOS: setu, the protocol of its compositor
-# (0.63.0). Linux: Wayland, or setu when $SETU_SOCKET names a compositor. Anywhere else none, and gui_run refuses before a
-# single call below is made.
-var GWL_BACKEND_NONE = 0;
-var GWL_BACKEND_WAYLAND = 1;
-var GWL_BACKEND_SETU = 2;
-var gwl_win_be = 1;                    # the backend in use: gwl_win_open sets it
-fn gwl_win_backend_linux(sock): i64 {
-    if (sock != 0) { if (load8(sock) != 0) { return GWL_BACKEND_SETU; } }
-    return GWL_BACKEND_WAYLAND;
+var gwl_win = 0;               # cylander's window; 0 while there is none
+var gwl_win_closed = 0;        # 1 once the desktop closed the window or went away
+var gwl_win_sized = 0;         # 1 while a size the desktop asks for is not taken yet
+var gwl_win_foc = 0 - 1;       # 1 while this window has the keyboard, 0 while it has not, -1 while nothing has said
+
+# keys: (evdev code, value, modifiers), value 1 a press and 2 a repeat; releases are not queued, nothing here reads one.
+# 256, so that a burst a busy loop has not taken loses none; past that one is dropped, never overrun.
+var GWL_KQ_CAP = 256;
+var gwl_kq[768];
+var gwl_kq_head = 0; var gwl_kq_tail = 0;
+# the pointer: (kind, x, y, arg)
+var GWL_PTR_BUTTON = 1;        # a press; arg is evdev's button, 272 the left one
+var GWL_PTR_AXIS = 2;          # a wheel's step; arg in pixels, down positive
+var GWL_PTR_AXIS_FINE = 3;     # a touchpad's, which is already the distance the content moves
+var GWL_PQ_CAP = 32;
+var gwl_pq[128];
+var gwl_pq_head = 0; var gwl_pq_tail = 0;
+var gwl_axis_acc = 0;          # what of a pixel the wheel has moved, in 256ths: a touchpad's fine steps add up
+
+fn gwl__push_key(code, val, mods): i64 {
+    var nt = (gwl_kq_tail + 1) % GWL_KQ_CAP;
+    if (nt == gwl_kq_head) { return 0; }
+    var b = &gwl_kq + gwl_kq_tail * 24;
+    store64(b, code);
+    store64(b + 8, val);
+    store64(b + 16, mods);
+    gwl_kq_tail = nt;
+    return 1;
 }
-fn gwl_win_backend_select(): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    return GWL_BACKEND_SETU;
-    #endif
-    #ifdef CYRIUS_TARGET_LINUX
-    return gwl_win_backend_linux(getenv("SETU_SOCKET"));
-    #endif
-    return GWL_BACKEND_NONE;
+# gwl_win_next_key: one key record into out24. 1, or 0 when there is none.
+fn gwl_win_next_key(win, out24): i64 {
+    if (gwl_kq_head == gwl_kq_tail) { return 0; }
+    memcpy(out24, &gwl_kq + gwl_kq_head * 24, 24);
+    gwl_kq_head = (gwl_kq_head + 1) % GWL_KQ_CAP;
+    return 1;
 }
-# gwl_win_backend_none_reason (0.52.3): the one line gui_run prints where there is no backend.
-fn gwl_win_backend_none_reason() {
+fn gwl__push_ptr(kind, x, y, arg): i64 {
+    var nt = (gwl_pq_tail + 1) % GWL_PQ_CAP;
+    if (nt == gwl_pq_head) { return 0; }
+    var b = &gwl_pq + gwl_pq_tail * 32;
+    store64(b, kind);
+    store64(b + 8, x);
+    store64(b + 16, y);
+    store64(b + 24, arg);
+    gwl_pq_tail = nt;
+    return 1;
+}
+# gwl_win_next_pointer: one pointer record into out32. 1, or 0 when there is none.
+fn gwl_win_next_pointer(win, out32): i64 {
+    if (gwl_pq_head == gwl_pq_tail) { return 0; }
+    memcpy(out32, &gwl_pq + gwl_pq_head * 32, 32);
+    gwl_pq_head = (gwl_pq_head + 1) % GWL_PQ_CAP;
+    return 1;
+}
+
+# gwl__take: one event of cylander's, folded into the rings and the flags. PURE over them, so the suite feeds it.
+fn gwl__take(ev): i64 {
+    var kind = cyl_event_kind(ev);
+    var v = cyl_event_value(ev);
+    if (kind == CYL_EV_CLOSE) { gwl_win_closed = 1; return 0; }
+    if (kind == CYL_EV_RESIZE) { gwl_win_sized = 1; return 0; }
+    if (kind == CYL_EV_FOCUS) { gwl_win_foc = v; return 0; }
+    if (kind == CYL_EV_KEY) {
+        if ((v == 1) || (v == 2)) { gwl__push_key(cyl_event_code(ev), v, cyl_event_mods(ev)); }
+        return 0;
+    }
+    var x = cyl_event_x(ev);                                         # below 0 while a button is held and the pointer is outside
+    var y = cyl_event_y(ev);
+    if (x < 0) { x = 0; }
+    if (y < 0) { y = 0; }
+    if (kind == CYL_EV_BUTTON) {
+        if (v == 1) { gwl__push_ptr(GWL_PTR_BUTTON, x, y, 271 + cyl_event_code(ev)); }
+        return 0;
+    }
+    if (kind == CYL_EV_WHEEL) {                                      # up is positive there
+        gwl_axis_acc = gwl_axis_acc - cyl_event_px(ev);
+        var px = gwl_axis_acc / 256;                                 # truncates toward zero; the fraction stays
+        gwl_axis_acc = gwl_axis_acc - px * 256;
+        if (px == 0) { return 0; }
+        if (cyl_event_code(ev) == 1) { gwl__push_ptr(GWL_PTR_AXIS_FINE, x, y, px); }
+        else { gwl__push_ptr(GWL_PTR_AXIS, x, y, px); }
+    }
+    return 0;
+}
+
+# gwl_win_none_reason: the line gui_run prints on a system cylander has no window for, or 0.
+fn gwl_win_none_reason() {
+    if (cyl_desktop() != CYL_ANY) { return 0; }
     #ifdef CYRIUS_TARGET_MACOS
-    return "thoth gui: no window backend on macOS - the window is Wayland on Linux, and setu on AGNOS\n";
+    return "thoth gui: no window on macOS - it is on Wayland on Linux, and on aethersafha on AGNOS\n";
     #endif
     #ifdef CYRIUS_TARGET_WIN
-    return "thoth gui: no window backend on Windows - the window is Wayland on Linux, and setu on AGNOS\n";
+    return "thoth gui: no window on Windows - it is on Wayland on Linux, and on aethersafha on AGNOS\n";
     #endif
-    return "thoth gui: no window backend on this target - the window is Wayland on Linux, and setu on AGNOS\n";
+    return "thoth gui: no window on this system - it is on Wayland on Linux, and on aethersafha on AGNOS\n";
 }
-# gwl_win_open_say (0.63.0): why gwl_win_open failed, on stderr.
+
+# gwl_win_is: `win` is the window from here on, with nothing taken from it yet.
+fn gwl_win_is(win): i64 {
+    gwl_win = win;
+    gwl_win_closed = 0;
+    gwl_win_sized = 0;
+    gwl_win_foc = 0 - 1;
+    gwl_kq_head = 0; gwl_kq_tail = 0;
+    gwl_pq_head = 0; gwl_pq_tail = 0;
+    gwl_axis_acc = 0;
+    return win;
+}
+# gwl_win_open: a window, or 0. On aethersafha a first frame of the background goes at once: one that will not show the window
+# says so only then, and nothing of the session has started yet.
+fn gwl_win_open(ground): i64 {
+    gwl_win_is(cyl_open(CYL_ANY, "thoth", "thoth", GWL_OPEN_W, GWL_OPEN_H, 0, 0, CYL_KEEP));
+    if (gwl_win == 0) { return 0; }
+    if (cyl_on(gwl_win) == CYL_SETU) {
+        gr_fb_clear(cyl_pixels(gwl_win), cyl_width(gwl_win), cyl_height(gwl_win), ground);
+        if (cyl_present(gwl_win) < 0) { cyl_close(gwl_win); gwl_win = 0; return 0; }
+    }
+    return gwl_win;
+}
+# gwl_win_open_say: why there is no window, on stderr.
 fn gwl_win_open_say(): i64 {
-    if (gwl_win_be == GWL_BACKEND_SETU) { return gsu_open_say(); }
-    emit_err("thoth gui: no Wayland compositor available.\n");
-    emit_err("  set WAYLAND_DISPLAY and run under a live Wayland compositor (Hyprland, sway / wlroots, ...).\n");
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (cyl_error() == CYL_ERR_NO_DESKTOP) {
+        emit_err("thoth gui: the window opens on the aethersafha desktop, which starts it.\n");
+        emit_err("  on the desktop: Ctrl+F2, then thoth. From this shell: aethersafha --spawn thoth\n");
+        return 0;
+    }
+    #endif
+    emit_err("thoth gui: ");
+    if (cyl_error() == CYL_OK) { emit_err("the desktop did not take the window"); }
+    else { emit_err(cyl_error_text()); }
+    emit_err("\n");
+    #ifdef CYRIUS_TARGET_LINUX
+    if (cyl_desktop() == CYL_SETU) { emit_err("  SETU_SOCKET names its socket; unset it for the Wayland window.\n"); }
+    else { emit_err("  set WAYLAND_DISPLAY and run under a live Wayland compositor (Hyprland, sway / wlroots, ...).\n"); }
+    #endif
     return 0;
 }
-# gwl_win_keeps_ctrl (0.63.0): 1 when the desktop keeps every Ctrl chord for itself, so none reaches this window.
-fn gwl_win_keeps_ctrl(win): i64 {
-    if (gwl_win_be == GWL_BACKEND_SETU) { return 1; }
-    return 0;
-}
-# gwl_win_outlives (0.63.0): 1 when the window stays on the screen after this process leaves it: aethersafha keeps a client's
-# window until the operator closes it. A Wayland compositor takes the window down with its client.
+
+# gwl_win_keeps_ctrl: 1 when the desktop keeps every Ctrl chord for itself, so none reaches this window.
+fn gwl_win_keeps_ctrl(win): i64 { return cyl_has(win, CYL_HAS_CTRL) == 0; }
+# gwl_win_outlives: 1 when the window stays on the screen after this process leaves it: aethersafha keeps a client's window until the
+# operator closes it. A Wayland compositor takes the window down with its client.
 fn gwl_win_outlives(win): i64 {
-    if ((gwl_win_be == GWL_BACKEND_SETU) && (gsu_ended() == 0)) { return 1; }
-    return 0;
+    if ((gwl_win_closed == 1) || (cyl_gone(win) == 1)) { return 0; }
+    return cyl_has(win, CYL_STAYS);
 }
-
-# gwl_win_size_last (0.63.1): before the frame such a window keeps, take the size it still waits for. 1 when the size changed.
-fn gwl_win_size_last(win): i64 {
-    if (gwl_win_be == GWL_BACKEND_SETU) { return gsu_size_last(); }
-    return 0;
-}
-
-# gwl_win_wait (0.52.3): block until the window's fd has something to read or timeout_ms passes (0 = a peek). > 0
-# readable, 0 timed out, < 0 an error. The present loop made this raw `poll` itself; the wait belongs to the backend.
-fn gwl_win_wait(win, timeout_ms): i64 {
-    if (gwl_win_be == GWL_BACKEND_SETU) { return gsu_wait(timeout_ms); }
-    var pfd[8];
-    store32(&pfd, gwl_wl_fd);
-    store16(&pfd + 4, 1);                                   # POLLIN
-    store16(&pfd + 6, 0);
-    return syscall(GWL_NR_POLL, &pfd, 1, timeout_ms);
-}
-
-# Connect, bind globals, create the xdg-shell window, wait the first configure,
-# allocate the present buffer. Returns an opaque handle (1) or 0 on failure.
-# setu opens at its own size (gsetu.cyr): its protocol has no title, and the desktop names the window.
-fn gwl_win_open(title, init_w, init_h): i64 {
-    gwl_win_be = gwl_win_backend_select();
-    if (gwl_win_be == GWL_BACKEND_SETU) { return gsu_open(); }
-    if (gwl_wl_connect() < 0) { return 0; }
-    gwl_wl_get_registry();
-    gwl_wl_sync();
-    if (gwl_wl_dispatch() < 0) { return 0; }              # enumerate + record globals
-    if (gwl_wl_gn_comp == 0) { return 0; }
-    if (gwl_wl_gn_shm == 0)  { return 0; }
-    if (gwl_wl_gn_xdg == 0)  { return 0; }
-    gwl_wl_comp_oid = gwl_wl_bind(gwl_wl_gn_comp, "wl_compositor", 4);
-    gwl_wl_shm_oid  = gwl_wl_bind(gwl_wl_gn_shm, "wl_shm", 1);
-    gwl_wl_xdg_oid  = gwl_wl_bind(gwl_wl_gn_xdg, "xdg_wm_base", 1);
-    if (gwl_wl_gn_seat != 0) {                                                     # -> capabilities -> keyboard + pointer
-        var sv = 5;                                                                # v5: wl_pointer.frame + axis_* (decoded as no-ops)
-        if ((gwl_wl_gv_seat > 0) && (gwl_wl_gv_seat < sv)) { sv = gwl_wl_gv_seat; }   # 0.49.0: never above what the compositor advertises
-        gwl_wl_seat_oid = gwl_wl_bind(gwl_wl_gn_seat, "wl_seat", sv);
-        gwl_wl_seat_ver = sv;
-    }
-
-    gwl_wl_surf_oid = gwl_wl_alloc_id();
-    gwl_wl__req1(gwl_wl_comp_oid, GWL_OP_COMPOSITOR_CREATE_SURFACE, gwl_wl_surf_oid);
-    gwl_wl_xsurf_oid = gwl_wl_alloc_id();
-    store32(&gwl_wl_sbuf + 8, gwl_wl_xsurf_oid);
-    store32(&gwl_wl_sbuf + 12, gwl_wl_surf_oid);
-    gwl_wire_hdr_put(&gwl_wl_sbuf, gwl_wl_xdg_oid, GWL_OP_XDG_GET_SURFACE, 16);
-    gwl_wl__send(16);
-    gwl_wl_top_oid = gwl_wl_alloc_id();
-    gwl_wl__req1(gwl_wl_xsurf_oid, GWL_OP_XDGSURF_GET_TOPLEVEL, gwl_wl_top_oid);
-    gwl_wl__set_string(gwl_wl_top_oid, GWL_OP_TOPLEVEL_SET_TITLE, title);
-    gwl_wl__set_string(gwl_wl_top_oid, GWL_OP_TOPLEVEL_SET_APPID, "thoth");
-    gwl_wl__req0(gwl_wl_surf_oid, GWL_OP_SURFACE_COMMIT);          # map (no buffer) -> ask configure
-
-    while (gwl_wl_configured == 0) {
-        if (gwl_wl_pump() < 0) { return 0; }
-        if (gwl_wl_closed == 1) { return 0; }
-    }
-    gwl_win_w = gwl_wl_cfg_w; gwl_win_h = gwl_wl_cfg_h;
-    if (gwl_win_w <= 0) { gwl_win_w = init_w; }
-    if (gwl_win_h <= 0) { gwl_win_h = init_h; }
-    if (gwl_shm_create(gwl_win_w, gwl_win_h) == 0) { return 0; }
-    return 1;
-}
-
-fn gwl_win_caps(win): i64 { return GWL_WIN_CAP_SHM; }
-fn gwl_win_size_px(win, out16): i64 { store64(out16, gwl_win_w); store64(out16 + 8, gwl_win_h); return 0; }
-
-# CPU path: the writable XRGB8888 buffer the renderer blits into.
-fn gwl_win_present_begin(win): i64 {
-    if (gwl_win_be == GWL_BACKEND_SETU) { return gsu_buf; }
-    return gwl_shm_ptr;
-}
-
-# attach + damage + frame (throttle) + commit. x,y,w,h = damage rect (buffer px); setu has no damage and sends it all.
-fn gwl_win_present_commit(win, x, y, w, h): i64 {
-    if (gwl_win_be == GWL_BACKEND_SETU) { gsu_present(); return 0; }
-    if (gwl_wl_closed == 1) { return 0; }             # 0.53.3 (G-5): nobody is left to commit to
-    store32(&gwl_wl_sbuf + 8, gwl_wl_buf_oid);
-    store32(&gwl_wl_sbuf + 12, 0);
-    store32(&gwl_wl_sbuf + 16, 0);
-    gwl_wire_hdr_put(&gwl_wl_sbuf, gwl_wl_surf_oid, GWL_OP_SURFACE_ATTACH, 20);
-    gwl_wl__send(20);
-    store32(&gwl_wl_sbuf + 8, x);
-    store32(&gwl_wl_sbuf + 12, y);
-    store32(&gwl_wl_sbuf + 16, w);
-    store32(&gwl_wl_sbuf + 20, h);
-    gwl_wire_hdr_put(&gwl_wl_sbuf, gwl_wl_surf_oid, GWL_OP_SURFACE_DAMAGE_BUFFER, 24);
-    gwl_wl__send(24);
-    gwl_wl_frame_oid = gwl_wl_alloc_id();
-    gwl_wl_frame_done = 0;
-    gwl_wl__req1(gwl_wl_surf_oid, GWL_OP_SURFACE_FRAME, gwl_wl_frame_oid);
-    gwl_wl__req0(gwl_wl_surf_oid, GWL_OP_SURFACE_COMMIT);
-    gwl_wl_buf_busy = 1;
-    gwl_wl_busy_oid = gwl_wl_buf_oid;                       # 0.52.1: what the flag waits on, even after a resize replaces it
-    return 0;
-}
-
-# gwl_win_ready: 1 when it is SAFE to draw + present the next frame — the compositor has RELEASED the shm buffer
-# (buf_busy==0, so drawing won't corrupt a frame mid-scanout) AND acked the previous frame callback
-# (frame_done==1, pacing to the refresh). A CONTINUOUS animation loop (the 0.30.11 eye throb) MUST gate every
-# present on this, else it races the compositor's scanout and the surface glitches; sparse event-driven
-# repaints usually pass it by luck. The releasing events wake gwl_win_wait -> gwl_win_poll_events clears them.
-fn gwl_win_ready(win): i64 {
-    if (gwl_win_be == GWL_BACKEND_SETU) { return 1; }       # a present is a copy: nothing is scanned out of the pixels drawn into
-    if (gwl_wl_frame_done == 0) { return 0; }
-    if (gwl_wl_buf_busy == 1) { return 0; }
-    return 1;
-}
-
-# Read + dispatch pending wayland events; return an OR-mask of GWL_WIN_EV_*.
-# Call only when gwl_win_wait says there is something (the Wayland read blocks).
-fn gwl_win_poll_events(win): i64 {
-    if (gwl_win_be == GWL_BACKEND_SETU) { return gsu_poll_events(); }
-    if (gwl_wl_pump() < 0) { return GWL_WIN_EV_CLOSE; }
-    var m = GWL_WIN_EV_NONE;
-    if (gwl_wl_closed == 1) { m = m | GWL_WIN_EV_CLOSE; }
-    if (gwl_wl_frame_done == 1) { m = m | GWL_WIN_EV_FRAME; }
-    if (gwl_wl_key_pending() == 1) { m = m | GWL_WIN_EV_KEY; }
-    if (gwl_wl_ptr_pending() == 1) { m = m | GWL_WIN_EV_POINTER; }
-    # The compositor configured a new size (the serial was already acked in the
-    # dispatch). Surface it once; the caller adopts it via gwl_win_resize_apply.
-    if (gwl_wl_cfg_w > 0) { if (gwl_wl_cfg_h > 0) {
-            if (gwl_wl_cfg_w != gwl_win_w) { m = m | GWL_WIN_EV_RESIZE; }
-            if (gwl_wl_cfg_h != gwl_win_h) { m = m | GWL_WIN_EV_RESIZE; }
-        } }
-    return m;
-}
-
-# Adopt the latest configured size: update gwl_win_w/gwl_win_h and refit the present
-# buffer (shm grows only past its high-water; the wl_buffer is rebuilt at the new
-# dims). After this the caller reflows the grid + renderer and repaints fully.
-# Returns 0, or -1 if the buffer refit failed.
-fn gwl_win_resize_apply(win): i64 {
-    if (gwl_win_be == GWL_BACKEND_SETU) { return gsu_resize_apply(); }
-    gwl_win_w = gwl_wl_cfg_w;
-    gwl_win_h = gwl_wl_cfg_h;
-    if (gwl_shm_resize(gwl_win_w, gwl_win_h) == 0) { return 0 - 1; }
-    return 0;
-}
-
-# gwl_win_focused (0.63.2): 0 while another window has the keyboard. A desktop that says nothing of the focus counts as giving it.
+# gwl_win_focused (0.63.2): 0 while another window has the keyboard. A desktop that says nothing of the focus counts as giving it; a
+# Wayland one says it as soon as there is a keyboard.
 fn gwl_win_focused(win): i64 {
+    if ((gwl_win_foc < 0) && (cyl_on(win) == CYL_WAYLAND)) { return cyl_focused(win); }
     if (gwl_win_foc == 0) { return 0; }
     return 1;
 }
 
-# Drain one key record: out24[+0]=evdev keycode, [+8]=value(1=press), [+16]=mods.
-# Returns 1 if a record was produced, 0 if the queue is empty.
-fn gwl_win_next_key(win, out24): i64 { return gwl_wl_pop_key(out24); }
-# gwl_win_repeat_tick / gwl_win_repeat_due_in (0.52.3): the held key's repeats on the loop's clock — queue what is due
-# (then drain as after a key event), and how long the loop may wait before the next one (-1: no key held).
-fn gwl_win_repeat_tick(win): i64 { return gwl_wl__repeat_tick(clock_now_ms()); }
-# gwl_win_keys_forget (0.53.3): drop the queued keys and the held key's repeat.
+# gwl_win_wait: block until the window has something, a held key's repeat among it, or timeout_ms passes (0 = a peek). > 0 when
+# there is something to take, 0 when not.
+fn gwl_win_wait(win, timeout_ms): i64 {
+    if (gwl_win_closed == 1) { return 1; }
+    return cyl_wait(win, timeout_ms);
+}
+# gwl_win_poll_events: take everything the desktop has said; an OR-mask of GWL_WIN_EV_*. Never waits.
+fn gwl_win_poll_events(win): i64 {
+    var ev[72];
+    var r = cyl_next(win, &ev);
+    while (r == 1) { gwl__take(&ev); r = cyl_next(win, &ev); }
+    if (r < 0) { gwl_win_closed = 1; }
+    if (gwl_win_closed == 1) { return GWL_WIN_EV_CLOSE; }
+    var m = GWL_WIN_EV_NONE;
+    if (cyl_shown(win) == 1) { m = m | GWL_WIN_EV_FRAME; }
+    if (gwl_kq_head != gwl_kq_tail) { m = m | GWL_WIN_EV_KEY; }
+    if (gwl_pq_head != gwl_pq_tail) { m = m | GWL_WIN_EV_POINTER; }
+    if (gwl_win_sized == 1) { m = m | GWL_WIN_EV_RESIZE; }
+    return m;
+}
+# gwl_win_keys_forget (0.53.3): drop every key pressed so far, read or not, and the held key's repeat. A close and a new size stay.
 fn gwl_win_keys_forget(win): i64 {
-    var rec[24];
-    while (gwl_win_next_key(win, &rec) == 1) { }
-    gwl_wl_rep_code = 0;
+    gwl_win_poll_events(win);
+    cyl_forget(win);
+    gwl_kq_head = 0; gwl_kq_tail = 0;
     return 0;
 }
-fn gwl_win_repeat_due_in(win): i64 { return gwl_wl__repeat_due_in(clock_now_ms()); }
-# Drain one pointer record (0.49.0): out32[+0]=kind (GWL_PTR_BUTTON / GWL_PTR_AXIS / GWL_PTR_AXIS_FINE), [+8]=x, [+16]=y (surface px),
-# [+24]=arg (the button code, or the wheel's vertical px). 1 if a record was produced, 0 if the queue is empty.
-fn gwl_win_next_pointer(win, out32): i64 { return gwl_wl_pop_ptr(out32); }
 
+fn gwl_win_size_px(win, out16): i64 { store64(out16, cyl_width(win)); store64(out16 + 8, cyl_height(win)); return 0; }
+# gwl_win_resize_apply: take the size asked for last. 0, or -1 when the old one stands.
+fn gwl_win_resize_apply(win): i64 { gwl_win_sized = 0; return cyl_resize(win); }
+# gwl_win_size_last (0.63.1): before the frame such a window keeps, take the size it still waits for. 1 when the size changed.
+fn gwl_win_size_last(win): i64 {
+    gwl_win_poll_events(win);
+    if (gwl_win_sized == 0) { return 0; }
+    return gwl_win_resize_apply(win) == 0;
+}
+
+# gwl_win_present_begin: the pixels to draw into, with the last frame in them, or 0 when there is no place now (gwl_win_ready).
+fn gwl_win_present_begin(win): i64 { return cyl_pixels(win); }
+# gwl_win_present_commit: show them; x, y, w, h is what changed. A frame that does not go is made again by cylander: the card that
+# asks for an authorization is presented once, and must not be the frame that was lost.
+fn gwl_win_present_commit(win, x, y, w, h): i64 { return cyl_present_part(win, x, y, w, h); }
+# gwl_win_ready: 1 when the next frame may be drawn: there is a place for it, and a Wayland desktop has shown the last one, so that
+# the owl's eye draws no faster than the screen. On aethersafha a present is a copy, and one that is owed is made anew.
+fn gwl_win_ready(win): i64 {
+    if ((cyl_on(win) == CYL_WAYLAND) && (cyl_shown(win) == 0)) { return 0; }
+    return cyl_pixels(win) != 0;
+}
+
+# gwl_win_close: leave. aethersafha reads a frame at its own next one, and nothing says when it has: it took 170 ms a frame at 2048 x
+# 2048 with no GPU. So the last frame's buffer stays for GWL_LEAVE_MS, or until the window is closed. The operator sees the frame at
+# once and waits for nothing.
 fn gwl_win_close(win): i64 {
-    if (gwl_win_be == GWL_BACKEND_SETU) { return gsu_close(); }
-    gwl_wl_close();
+    var end = clock_now_ms() + GWL_LEAVE_MS;
+    while (gwl_win_outlives(win) == 1) {
+        var left = end - clock_now_ms();
+        if (left <= 0) { break; }
+        gwl_win_wait(win, left);
+        gwl_win_poll_events(win);
+    }
+    cyl_close(win);
+    gwl_win = 0;
     return 0;
 }

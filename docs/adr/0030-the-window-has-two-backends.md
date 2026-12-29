@@ -1,6 +1,6 @@
 # 0030 — The window has two backends, Wayland and setu
 
-**Status**: Accepted
+**Status**: Superseded in part by [0031](0031-the-window-is-cylanders.md): the two backends are cylander's now. What the window does on AGNOS stands.
 **Date**: 2026-12-21
 
 > **Update (0.63.1):** two things the first cut did not know.

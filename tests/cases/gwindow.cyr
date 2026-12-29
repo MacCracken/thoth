@@ -1,0 +1,223 @@
+# tests/cases/gwindow.cyr — the window as the present loop drives it (src/gui/gwindow.cyr over cylander, ADR-0031): what becomes of an
+# event, and on Linux the whole of it over a real setu socket, with this process as the desktop. What cylander does with a desktop is
+# tested there, on both of them. scripts/live/setu-drive.py drives thoth itself, scripts/gui-live.sh on Wayland, and
+# scripts/live/agnos-gui.py on AGNOS.
+
+# _tgw_ev: hand the window one event of cylander's.
+fn _tgw_ev(kind, code, value, mods, x, y, px) {
+    var ev[72];
+    memset(&ev, 0, 72);
+    store64(&ev + CYL_E_KIND, kind);
+    store64(&ev + CYL_E_CODE, code);
+    store64(&ev + CYL_E_VALUE, value);
+    store64(&ev + CYL_E_MODS, mods);
+    store64(&ev + CYL_E_X, x);
+    store64(&ev + CYL_E_Y, y);
+    store64(&ev + CYL_E_PX, px);
+    return gwl__take(&ev);
+}
+fn _tgw_button(button, x, y) { return _tgw_ev(CYL_EV_BUTTON, button, 1, 0, x, y, 0); }
+# _tgw_wheel: `px` pixels away from the operator; fine is 1 for a touchpad.
+fn _tgw_wheel(px, fine, x, y) { return _tgw_ev(CYL_EV_WHEEL, fine, px * 8, 0, x, y, px * 256); }
+# _tgw_key: the next key record as code * 100 + value * 10 + mods, or -1.
+fn _tgw_key() {
+    var r[24];
+    if (gwl_win_next_key(0, &r) == 0) { return 0 - 1; }
+    return load64(&r) * 100 + load64(&r + 8) * 10 + load64(&r + 16);
+}
+# _tgw_ptr: the next pointer record is kind, x, y, arg.
+fn _tgw_ptr(kind, x, y, arg, what) {
+    var r[32];
+    if (gwl_win_next_pointer(0, &r) == 0) { return assert(0, what); }
+    return assert((load64(&r) == kind) && (load64(&r + 8) == x) && (load64(&r + 16) == y) && (load64(&r + 24) == arg), what);
+}
+
+fn test_gwl_events() {
+    test_group("what the window makes of cylander's events (gwindow.cyr)");
+    gwl_win_is(0);
+    # keys
+    _tgw_ev(CYL_EV_KEY, 30, 1, CYL_SHIFT, 0, 0, 0);
+    _tgw_ev(CYL_EV_KEY, 30, 2, CYL_SHIFT, 0, 0, 0);
+    _tgw_ev(CYL_EV_KEY, 30, 0, 0, 0, 0, 0);
+    _tgw_ev(CYL_EV_KEY, 46, 1, CYL_CTRL, 0, 0, 0);
+    assert_eq(_tgw_key(), 3011, "a press, with Shift in bit 0, where gpresent.cyr looks for it");
+    assert_eq(_tgw_key(), 3021, "its repeat, which Enter and Esc do not act on");
+    assert_eq(_tgw_key(), 4614, "...no release; Ctrl is bit 2");
+    assert_eq(_tgw_key(), 0 - 1, "and no more");
+    var i = 0;
+    while (i < 300) { _tgw_ev(CYL_EV_KEY, 31, 1, 0, 0, 0, 0); i = i + 1; }
+    i = 0;
+    while (_tgw_key() == 3110) { i = i + 1; }
+    assert_eq(i, 255, "300 keys that nobody took: 255 are kept and none is written past the ring");
+    # the pointer
+    _tgw_button(1, 310, 45);
+    _tgw_ev(CYL_EV_BUTTON, 1, 0, 0, 310, 45, 0);
+    _tgw_button(3, 0 - 5, 0 - 9);
+    _tgw_wheel(15, 0, 310, 45);
+    _tgw_ev(CYL_EV_WHEEL_H, 0, 120, 0, 310, 45, 15 * 256);
+    _tgw_wheel(0 - 15, 0, 310, 45);
+    _tgw_ev(CYL_EV_MOTION, 0, 0, 0, 400, 50, 0);
+    _tgw_ptr(GWL_PTR_BUTTON, 310, 45, GPTR_BTN_LEFT, "the left button, by evdev's number, where it was pressed; its release is nothing");
+    _tgw_ptr(GWL_PTR_BUTTON, 0, 0, 274, "the middle one; a place outside the window is its edge");
+    _tgw_ptr(GWL_PTR_AXIS, 310, 45, 0 - 15, "a notch away from the operator is 15 pixels toward older");
+    _tgw_ptr(GWL_PTR_AXIS, 310, 45, 15, "...one toward them is newer, and sideways is nothing");
+    var r[32];
+    assert_eq(gwl_win_next_pointer(0, &r), 0, "a motion queues nothing: hover is no event here");
+    _tgw_ev(CYL_EV_WHEEL, 1, 1, 0, 10, 20, 0 - 100);
+    _tgw_ev(CYL_EV_WHEEL, 1, 1, 0, 10, 20, 0 - 100);
+    assert_eq(gwl_win_next_pointer(0, &r), 0, "a touchpad's parts of a pixel");
+    _tgw_ev(CYL_EV_WHEEL, 1, 1, 0, 10, 20, 0 - 100);
+    _tgw_ptr(GWL_PTR_AXIS_FINE, 10, 20, 1, "...add up to one, as FINE");
+    assert_eq(gwl_axis_acc, 44, "...with the rest kept (300 - 256)");
+    i = 0;
+    while (i < 40) { _tgw_button(1, i, i); i = i + 1; }
+    i = 0;
+    while (gwl_win_next_pointer(0, &r) == 1) { i = i + 1; }
+    assert_eq(i, 31, "forty presses: 31 are kept");
+    # the rest
+    assert_eq(gwl_win_closed, 0, "nothing closed the window");
+    _tgw_ev(CYL_EV_CLOSE, 0, 0, 0, 0, 0, 0);
+    assert_eq(gwl_win_closed, 1, "a close does");
+    gwl_win_is(0);
+    return 0;
+}
+
+fn test_gkeys_fn() {
+    test_group("the F keys do what the Ctrl chords do, and the hints name the ones that work (ginput.cyr, 0.63.0)");
+    var t = gtree_hidden();
+    var c = gconv_hidden();
+    var s = gstatus_hidden();
+    var r = greason_collapsed();
+    var th = ui_theme();
+    gkey(60, 0, 0); gkey(61, 0, 0); gkey(62, 0, 0); gkey(63, 0, 0); gkey(64, 0, 0);
+    assert((gtree_hidden() != t) && (gconv_hidden() != c) && (gstatus_hidden() != s), "F2 the files, F3 the conversations, F4 the status strip");
+    assert((greason_collapsed() != r) && (ui_theme() != th), "F5 the reasoning, F6 the theme");
+    gkey(60, 0, 0); gkey(61, 0, 0); gkey(62, 0, 0); gkey(63, 0, 0);
+    while (ui_theme() != th) { gkey(64, 0, 0); }
+    assert((gtree_hidden() == t) && (gconv_hidden() == c) && (gstatus_hidden() == s) && (greason_collapsed() == r), "...and back");
+    gcomp_reset();
+    _gfocus = GFOCUS_COMPOSER;
+    gkey(59, 0, 0); gkey(65, 0, 0); gkey(88, 0, 0);
+    assert_eq(gcomp_len(), 0, "the other F keys type nothing");
+    var f = gframe_build(960, 540);
+    assert_eq(_gq_texts(f, "F2: files"), 0, "where the chords work the input row does not name the F keys");
+    gkeys_fn_set(1);
+    f = gframe_build(960, 540);
+    assert_eq(_gq_texts(f, "F2: files  -  F3: conversations"), 1, "where the desktop keeps them it does");
+    gturn_begin("x");
+    f = gframe_build(960, 540);
+    assert_eq(_gq_texts(f, "Ctrl+C"), 0, "...and a turn offers no key that never arrives");
+    assert_eq(_gq_texts(f, "Esc: stop"), 1, "...but Esc");
+    gturn_end();
+    gkeys_fn_set(0);
+    return 0;
+}
+
+#ifdef CYRIUS_TARGET_LINUX
+var _tgw_peer = 0 - 1;               # the desktop's end
+var _tgw_m = 0;
+# _tgw_heard: the kind of the next record from thoth, or 0 when none waits.
+fn _tgw_heard() {
+    if (setu_poll_input(_tgw_peer, _tgw_m) != 1) { return 0; }
+    return setu_msg_kind(_tgw_m);
+}
+# _tgw_until: poll until one of `want` waits, for two seconds at most. The mask.
+fn _tgw_until(win, want) {
+    var end = clock_now_ms() + 2000;
+    while (clock_now_ms() < end) {
+        if (gwl_win_wait(win, 100) > 0) {
+            var m = gwl_win_poll_events(win);
+            if ((m & want) != 0) { return m; }
+        }
+    }
+    return 0;
+}
+#endif
+
+fn test_gwl_window() {
+    #ifdef CYRIUS_TARGET_LINUX
+    test_group("the window over a real setu socket (gwindow.cyr over cylander)");
+    var path = "/tmp/thoth_t_setu.sock";
+    xunlink(path);
+    var srv = setu_listen(path);
+    assert(srv >= 0, "a compositor's socket");
+    var c = setu_client_connect(path);
+    _tgw_peer = setu_accept(srv);
+    _tgw_m = setu_msg_new();
+    setu_send(_tgw_peer, setu_surface_created(7));                # the answer to the create the first present sends
+    var win = gwl_win_is(cyl_open_over(CYL_SETU, c, "thoth", "thoth", 64, 32, 0, 0, CYL_KEEP));
+    assert(win != 0, "a window");
+    assert_eq(gwl_win_focused(win), 1, "a desktop that has said nothing of the focus counts as giving it");
+    assert_eq(gwl_win_keeps_ctrl(win), 1, "this desktop keeps the Ctrl chords");
+    assert_eq(gwl_win_ready(win), 1, "a frame may be drawn");
+    var buf = gwl_win_present_begin(win);
+    var i = 0;
+    while (i < (64 * 32)) { store32(buf + i * 4, 0x112233); i = i + 1; }
+    assert_eq(gwl_win_present_commit(win, 0, 0, 64, 32), 0, "...and goes");
+    assert((_tgw_heard() == SETU_CREATE_SURFACE) && (_tgw_heard() == SETU_ATTACH), "the surface is asked for, and its buffer named");
+    var id = setu_msg_arg(_tgw_m, 5);
+    assert_eq(_tgw_heard(), SETU_COMMIT, "...and committed");
+    assert_eq(load32(gwl_win_present_begin(win) + 64 * 31 * 4) & 0xFFFFFF, 0x112233, "the pixels keep the frame: the eye is one cell of it");
+    assert_eq(gwl_win_wait(win, 0), 0, "nothing waits");
+    # the buffer is taken away, as a machine with no slot left does
+    setu_buf_close(id);
+    gwl_win_present_commit(win, 0, 0, 64, 32);
+    assert_eq(_tgw_heard(), 0, "a frame that could not be written is not sent");
+    var t0 = clock_now_ms();
+    while ((_tgw_heard() == 0) && ((clock_now_ms() - t0) < 3000)) { gwl_win_wait(win, 1000); gwl_win_poll_events(win); }
+    assert((setu_msg_kind(_tgw_m) == SETU_ATTACH) && (_tgw_heard() == SETU_COMMIT), "a frame that was owed is sent, whole");
+    assert((clock_now_ms() - t0) < 1000, "...and is made again by itself, soon: a card that asks is presented once");
+    # keys, the focus and a held key
+    setu_send(_tgw_peer, setu_input_focus(7, 0));
+    _tgw_until(win, GWL_WIN_EV_FRAME);
+    assert_eq(gwl_win_focused(win), 0, "another window has the keyboard");
+    setu_send(_tgw_peer, setu_input_key(7, 40, 1));
+    assert((_tgw_until(win, GWL_WIN_EV_KEY) & GWL_WIN_EV_KEY) != 0, "a key wakes the wait, and is read");
+    assert_eq(gwl_win_focused(win), 1, "...and says that the keyboard is here");
+    assert_eq(_tgw_key(), 2810, "Enter, pressed");
+    setu_send(_tgw_peer, setu_input_key(7, 40, 1));
+    _tgw_until(win, GWL_WIN_EV_KEY);
+    assert_eq(_tgw_key(), 2820, "a desktop that presses it again gives a repeat, which answers no card");
+    t0 = clock_now_ms();
+    _tgw_until(win, GWL_WIN_EV_KEY);
+    assert_eq(_tgw_key(), 2820, "...and so does the clock");
+    assert((clock_now_ms() - t0) >= 300, "...in its time");
+    # keys typed before a card existed never answer it, read or not; a close and a size are not among them
+    setu_send(_tgw_peer, setu_input_key(7, 28, 1));
+    setu_send(_tgw_peer, setu_configure(7, 80, 40, 0));
+    gwl_win_keys_forget(win);
+    assert_eq(_tgw_key(), 0 - 1, "what was typed is forgotten, also what nobody had read");
+    assert(gwl_win_wait(win, 600) == 0, "...with the held key's repeats");
+    assert((gwl_win_poll_events(win) & GWL_WIN_EV_RESIZE) != 0, "...and a new size is not");
+    gwl_win_resize_apply(win);
+    var sz[16];
+    gwl_win_size_px(win, &sz);
+    assert((load64(&sz) == 80) && (load64(&sz + 8) == 40), "it is taken");
+    assert_eq(gwl_win_poll_events(win) & GWL_WIN_EV_RESIZE, 0, "...once");
+    # a drag, and the last frame of a window that stays
+    setu_send(_tgw_peer, setu_configure(7, 90, 45, 0));
+    setu_send(_tgw_peer, setu_configure(7, 96, 48, 0));
+    assert_eq(gwl_win_outlives(win), 1, "a window the desktop has not closed stays on it after this process");
+    assert_eq(gwl_win_size_last(win), 1, "its last frame has the size asked for last");
+    gwl_win_size_px(win, &sz);
+    assert((load64(&sz) == 96) && (load64(&sz + 8) == 48), "...of two, the second");
+    assert_eq(gwl_win_size_last(win), 0, "...and there is none to take twice");
+    sys_close(_tgw_peer);
+    assert(gwl_win_wait(win, 1000) > 0, "a compositor that goes wakes the wait");
+    assert_eq(gwl_win_poll_events(win), GWL_WIN_EV_CLOSE, "...and closes the window");
+    assert(gwl_win_wait(win, 5000) > 0, "...for good: no wait on a socket that is gone");
+    assert_eq(gwl_win_outlives(win), 0, "...with nobody left to show a last frame");
+    t0 = clock_now_ms();
+    gwl_win_close(win);
+    assert((clock_now_ms() - t0) < 500, "...so leaving waits for nothing");
+    sys_close(srv);
+    xunlink(path);
+    gwl_win_is(0);
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    #ifndef CYRIUS_TARGET_AGNOS
+    assert(strlen(gwl_win_none_reason()) > 20, "macOS and Windows have no window: thoth gui says so before any call");
+    #endif
+    #endif
+    return 0;
+}

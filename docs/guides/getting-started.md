@@ -194,14 +194,13 @@ posture, made real (see [ADR-0001](../adr/0001-os-agnostic-agnos-primary.md) and
 - `src/netwait.cyr` — a network call that leaves the surface alive (0.54.0, ADR-0023): while the TUI or the window is up, every sandhi verb runs on a worker, stream events come back to the main thread one at a time, and a stop walks away from a call it cannot cancel. With no surface it is the plain call. Since 0.54.4 a stream's `[hoosh].timeout_ms` counts frames on every path, so a gateway's keep-alive comments do not hold a stalled provider.
 - `src/tui.cyr` — the T2 alt-screen front-end: status bar, composer, palette, painter (M7).
 - `src/gui/` — the sovereign T3 desktop GUI (`thoth gui`): the draw-command IR (`gdraw`) + kashi CPU rasterizer
-  (`graster`) + view-builders (`gstatus`/`gtree`/`gtool`/`gfeed`/`gmem`/`gconv`) + the window seam and its Wayland backend
-  (`gwindow`) + the setu backend, AGNOS's (`gsetu`, 0.63.0, [ADR-0030](../adr/0030-the-window-has-two-backends.md)) + present loop (`gpresent`) + evdev input (`ginput`). Renders the same view-models as the line/TUI
+  (`graster`) + view-builders (`gstatus`/`gtree`/`gtool`/`gfeed`/`gmem`/`gconv`) + the window over cylander
+  (`gwindow`, [ADR-0031](../adr/0031-the-window-is-cylanders.md)) + present loop (`gpresent`) + evdev input (`ginput`). Renders the same view-models as the line/TUI
   tiers, plus tool-call cards + colored diff cards, a per-turn memory/grounding strip (`gmem`), and a Ctrl+K (or F3)
   conversation sidebar (`gconv`) over the `conv_*` store. Since 0.49.0 the window takes the mouse: a click on a
   sidebar row switches the conversation, on a tree row selects it (a second click acts as Enter), on the feed or
   composer focuses the composer; the wheel scrolls the feed three lines a notch and a touchpad one-to-one (0.52.1: the
-  axis source, read at the pointer frame) (`gframe_hit` resolves a point by the rectangles the frame was drawn with;
-  `gwindow.cyr` binds `wl_pointer` and draws its own arrow cursor). A resumed reply's tool
+  axis source, read at the pointer frame) (`gframe_hit` resolves a point by the rectangles the frame was drawn with). A resumed reply's tool
   calls and cited sources draw as a summary card / row from the message's persisted record.
 - `src/inhist.cyr` — the composer input-history recall ring + opt-in persistence (0.11.x).
 - `src/oneshot.cyr` — the one-shot / argv front-door (`thoth 'task'`, `--json`, `-o`, `--completion`, `--tier`).
@@ -238,7 +237,8 @@ posture, made real (see [ADR-0001](../adr/0001-os-agnostic-agnos-primary.md) and
 - `src/vendor/` — committed spine dist bundles (bote-core, libro, t-ron, avatara) plus the vendored vyakarana
   tokenizer (syntax highlighting), darshana TTY substrate (the T2 TUI), kashi font rasterizer (the T3 GUI),
   anuenue (the HSV phase model behind `/theme rainbow`), agnosai-guard (the secret/PII scanner + redactor behind
-  `[redact]`), and sankoch (zlib) + sit-read (git read profile) behind the git producer — eleven bundles, each
+  `[redact]`), and sankoch (zlib) + sit-read (git read profile) behind the git producer, and
+  cylander with setu and takhti (the window) — fourteen bundles, each
   version-pinned by `tests/cases/vendor.cyr`.
 - `tests/` — the curated suites `tests/thoth_{core,agent,tui,gui,render}.tcyr` (thin drivers; `tui` split out at
   0.44.0 and `agent` at 0.44.2 for the preprocessor ceiling) over the topical bodies in `tests/cases/*.cyr` (core,

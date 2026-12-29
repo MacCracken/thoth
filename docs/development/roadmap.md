@@ -175,9 +175,9 @@ What is left. **Gate:** none.
 
 ### 0.63.x — F8: the AGNOS window
 
-`thoth gui` runs on AGNOS's desktop over setu ([ADR-0030](../adr/0030-the-window-has-two-backends.md)). What is left. **Gate:** each waits on its owner.
+`thoth gui` runs on AGNOS's desktop through cylander ([ADR-0031](../adr/0031-the-window-is-cylanders.md)). What is left. **Gate:** each waits on its owner.
 
-- **Damage and modifiers**, once setu carries them. An idle window with the focus copies its whole frame eight times a second for the owl's eye, and thoth works out Shift and Ctrl from their own presses.
+- **Damage and modifiers**, once setu carries them. An idle window with the focus copies its whole frame eight times a second for the owl's eye, and cylander works out Shift and Ctrl from their own presses.
 - **A maximized window without graphics memory** is drawn smaller than its frame: a shared buffer holds 2 MiB there. It needs a larger `shm_create` on agnos, or a scale in setu.
 - **On iron.** Everything so far ran under QEMU, where the desktop draws about six frames a second.
 
@@ -223,6 +223,10 @@ and answers with its exit status. Without this thoth can edit on AGNOS and canno
 The capture (`src/exec.cyr`) needs its AGNOS half: the output, the deadline and a stop. The kernel calls for it are in the floor (`lib/process_agnos.cyr`).
 A child inherits thoth's directory, but one started with a `PWD=` begins there instead, so its environment must carry the session's or none.
 
+**The window title on the Linux console.** Found by darshana 1.8.1's audit, 2026-12-24, in thoth 0.63.2. That console reads the inside of an OSC as raw bytes, and `_term_title_build` (`src/commands.cyr`) keeps a 0x9B byte that belongs to a valid character, such as `ś`.
+There it starts a control sequence: a model name of `ś` and then `2J` would clear the screen. The filter was run and lets the bytes through, and the console was shown to act on them; thoth itself was not run on one. Low: the name comes from the config or the user's own `/model`.
+Send no title when `TERM` is `linux`, which has none to set.
+
 **Voice / mic** — mic → speech-to-text and read-back. The read-back half exists: hoosh 2.12.2 serves `POST /v1/audio/speech` and the stdlib's `vani` plays it. No AGNOS domain recognises speech yet. The **bhava** mood loop
 no longer waits on a port: it is a candidate, gap 23 in [`gap-review.md`](gap-review.md).
 
@@ -249,7 +253,6 @@ re-vendor patch with a line-anchored needle in `tests/cases/vendor.cyr`.
 | **sit** | `_status_blob_differs` inflates every tracked blob, 84% of a probe in zlib; `.git/index` stat data would spare it. `sit_repo_close` returns nothing to the heap | sit **1.13.5** | done: the walk runs in a child, and sankoch 2.10.2 took it from 9.4 s to 1.9 s over 4,454 files |
 | **puka** | no size on its child's terminal (its wrapper shipped in cyrius 6.7.22, and puka plans it for 0.8.6), and a line discipline a child cannot step out of, so Esc, the arrows and the Ctrl keys never reach a program. thoth takes a size to mean keys, so the two must land together: a sized, cooked puka would give a TUI with none of them | puka **0.7.3** | done: an unsized end keeps the line REPL, and `--tui` runs a real puka window |
 | **mneme** | `mneme_create_note` answers "Failed to create note" and no reason, so a note it already holds and a disk it cannot write read alike. Left to itself it names a note by the title's `[a-z0-9]`, and every title without one becomes the file `.md` | mneme **1.3.0** | done: thoth names each note by its text, so only the same text is refused, and says that this may be why |
-| **setu** | `setu_client_present` with a new size unlinks the buffer it replaces while a COMMIT that names it may still be unread, and on Linux aethersafha then disconnects the client. Filed with setu | setu **0.9.1** | done: a new size is taken at most every 200 ms. A desktop frame longer than that can still lose the window |
 | **cyrius** | `scripts/install.sh`, which thoth's CI and Release run. A first install verifies no signature, and its sum sidecar can name another file (B-1); it compiles `programs/dlopen-helper.c` from the caller's working directory, and under root installs the result where setuid consumers trust it (B-2); it deletes real `bin` and `lib` directories under `CYRIUS_HOME` (B-3); its Starship snippet prints a repository's bytes raw (B-4); a broken install reports success (B-5); activation is not atomic (B-6); a fetch failure falls through to a clone, which 6.7.24 refuses where a verifier or the signed floor applies (B-7); a cut `curl \| sh` exits 0 (B-8); a reinstall can exit 1 (B-9); no network timeouts (B-10). Scripts and repros: [`../audit/2026-11-05-not-verified-pass.md`](../audit/2026-11-05-not-verified-pass.md) | cyrius **6.7.24** | done: `scripts/toolchain-install.sh` runs a checked installer on a checked tarball, and thoth selects no libssl, so B-2 does not reach it. Refresh `scripts/toolchain.sums` at a pin bump |
 | **sakshi** | no mode parameter on its output file | sakshi **2.7.2** | `_log_open_safe` creates the file first |
 | **bayan** | a damaged file is read without a word. An array that never closes takes in every line below it, and a string that never closes is empty. A line with no `=` is dropped, two items with no comma between them are one, and a header that begins with `---` is empty | bayan **1.11.8** | done: thoth names the line of what is lost, does not use such a file of the user's own, and of a project's uses what can be read |

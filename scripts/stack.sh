@@ -238,7 +238,7 @@ cmd_up() {
   done
   [ "$m" -eq 0 ] || return 1
   say "starting stack (workspace: $WORKSPACE)…"
-  start_svc hoosh  "$HOOSH_DIR"  "$LOG_DIR/hoosh.log"  "$RUN_DIR/hoosh.pid"  "$HOOSH_PORT"  "$hb" serve "$HOOSH_PORT"
+  start_svc hoosh  "$HOOSH_DIR"  "$LOG_DIR/hoosh.log"  "$RUN_DIR/hoosh.pid"  "$HOOSH_PORT"  "$hb" serve -p "$HOOSH_PORT"
   start_svc daimon "$DAIMON_DIR" "$LOG_DIR/daimon.log" "$RUN_DIR/daimon.pid" "$DAIMON_PORT" "$db" serve "$DAIMON_PORT"
   export BOTE_FS_ROOT="$WORKSPACE"
   start_svc bote   "$BOTE_DIR"   "$LOG_DIR/bote.log"   "$RUN_DIR/bote.pid"   "$BOTE_PORT"   "$bb" http "$BOTE_PORT"
