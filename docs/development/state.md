@@ -4,7 +4,7 @@
 
 ## Version
 
-**0.63.3**, 2026-12-29. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored. A running turn can be typed into, steered and stopped,
+**0.63.4**, 2026-12-30. The release has the program for AGNOS, `thoth-agnos`, beside the one for Linux. Pre-1.0. All seven seams are wired: hoosh, daimon and mneme over HTTP; bote, t-ron, avatara and sit vendored. A running turn can be typed into, steered and stopped,
 a command can run in the background, a change is seen before it is approved (in an editor too), and an editor's sessions are kept, listed and reopened, each with its own model and persona, and with what it holds and has cost shown there. The window runs on Linux and on AGNOS.
 
 ## Platforms

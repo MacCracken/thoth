@@ -4,6 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.63.4] - 2026-12-30
+
+### Added
+
+- **The release has `thoth-agnos`, the program for AGNOS**, and `SHA256SUMS` lists it. It had the one for Linux alone, so a package of thoth could not be made for AGNOS. `scripts/build.sh agnos` is a shipping lane now: when it does not build, CI fails.
+
 ## [0.63.3] - 2026-12-29
 
 **The window comes from a library now, the one that puka, jalwa and crab open theirs with.** thoth's own Wayland and setu code is gone ([ADR-0031](docs/adr/0031-the-window-is-cylanders.md)). What the window shows and which keys it takes is as it was.

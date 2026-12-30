@@ -26,9 +26,8 @@
 #                                                                    build/thoth_aarch64
 #   agnos    AGNOS — BUILDS (0.12.3) and RUNS: ./scripts/agnos-run.sh boots the real
 #            kernel under QEMU and the ELF executes in ring 3 (proven 2026-09-04, 0.44.4).
-#            Still a best-effort lane HERE only because a Linux host cannot exec the ELF
-#            directly; the runtime check is the separate script (last re-run 0.44.3 —
-#            the local kernel lacks BASESTACK_SELFTEST; roadmap batch 4).
+#            SHIPPING: the release publishes it as thoth-agnos. A Linux host cannot
+#            run it; that check is the separate script.
 #                                                                    build/thoth_agnos
 #
 # Usage:
@@ -36,7 +35,7 @@
 #   ./scripts/build.sh linux|macos|win|aarch64|agnos
 #   ./scripts/build.sh all             # every lane; gates fail, best-effort lanes warn
 #
-# Exit codes: a SHIPPING lane (linux; macos on a Mac) that fails, fails the
+# Exit codes: a SHIPPING lane (linux; agnos; macos on a Mac) that fails, fails the
 # script. A BEST-EFFORT lane that fails ONLY on its known stdlib gap warns and
 # returns 0; ANY OTHER failure on it still fails — regressions stay visible.
 
@@ -210,7 +209,8 @@ build_win() {
     echo "==> windows: SKIPPED on $(uname -s)/$(uname -m) — cross-built from x86_64 Linux."
 }
 build_agnos() {
-    if is_x86_linux_host; then _run_best_effort "agnos (x86_64)" "$OUT/thoth_agnos" -- --agnos ; return $?; fi
+    # A shipping lane: the release publishes this file as thoth-agnos.
+    if is_x86_linux_host; then _run "agnos (x86_64)" "$OUT/thoth_agnos" --agnos ; return $?; fi
     echo "==> agnos: SKIPPED on $(uname -s)/$(uname -m) — cross-built from x86_64 Linux."
 }
 

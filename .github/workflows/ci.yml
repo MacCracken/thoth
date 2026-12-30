@@ -53,6 +53,12 @@ jobs:
         # `linux` builds the shipped x86_64 host target -> build/thoth.
         run: ./scripts/build.sh linux
 
+      - name: Build (AGNOS target)
+        # Published as thoth-agnos, so it has to build. It cannot run here: ./scripts/agnos-run.sh boots AGNOS with it.
+        run: |
+          ./scripts/build.sh agnos
+          cp build/thoth_agnos build/thoth-agnos
+
       - name: Test
         # v5.6.28: bare `cyrius test` picks up the [build].test entry
         # AND auto-discovers tests/*.tcyr — avoids the previous
@@ -61,33 +67,33 @@ jobs:
         # tests/${proj}.tcyr.
         run: cyrius test
 
-      - name: Keep the tested binary
-        # Release publishes this file, not a rebuild of it: what ships is what the suite ran beside.
+      - name: Keep the tested binaries
+        # Release publishes these files, not a rebuild of them: what ships is what the suite ran beside.
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: thoth-linux-x86_64
-          path: build/thoth
+          name: thoth-x86_64
+          path: |
+            build/thoth
+            build/thoth-agnos
           if-no-files-found: error
           retention-days: 7
 
-      - name: Cross lanes (aarch64 / agnos / win) — non-gating
+      - name: Cross lanes (aarch64 / win) — non-gating
         # 0.43.2: until now CI built ONLY the linux lane, so a regression that
-        # broke --agnos, --aarch64 or --win was invisible until someone ran
-        # `build.sh all` by hand — while roadmap gate 1 carries "--agnos build
-        # ✓" as a standing claim that decays silently between manual checks.
+        # broke another lane was invisible until someone ran `build.sh all`
+        # by hand. (--agnos was in this step too, until thoth published it.)
         # The precedent for why this matters is in tests/cases/vendor.cyr: a
         # vendored `SYS_IOCTL = 16` silently miscompiled every aarch64 build
         # and went unnoticed for ~30 releases.
         #
         # `continue-on-error` because these lanes are EXPECTED to gap on
-        # substrate primitives (win needs IOCP; agnos targets a syscall ABI
-        # this runner cannot execute). build.sh's own `_run_best_effort`
+        # substrate primitives (win needs IOCP). build.sh's own `_run_best_effort`
         # already distinguishes a KNOWN_GAP from a real failure and returns
         # non-zero only for the latter — so a red mark here is a real
         # regression worth reading, and it never blocks a merge.
         continue-on-error: true
         run: |
-          for t in aarch64 agnos win; do
+          for t in aarch64 win; do
             echo "::group::lane $t"
             ./scripts/build.sh "$t" || echo "::warning::lane $t did not produce a binary"
             echo "::endgroup::"
