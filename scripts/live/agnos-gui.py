@@ -68,6 +68,11 @@ def arrow(x, y):
     return all(f.px[(y + 3 + r) * f.w + x + 1 + c] == 0xFFFFFF for r in range(2, 7) for c in range(1, r - 1))
 
 
+def ended(since):
+    """Whether the desktop says that thoth ended with 0. With anything else it leaves the window where it is and puts a notice up (aethersafha 0.19.9 on)."""
+    return wait_for("a program has ended: thoth -- Exit 0", 20 * SLOW, since)
+
+
 def strip(at):
     """The pixels of the tree's row around `at`, the marker's side: they change when the row is chosen."""
     f = look()
@@ -108,6 +113,7 @@ def desktop():
 def leave():
     """The desktop quits, the shell is back, and nothing on the machine fell over."""
     m = len(serial())
+    g.key("ctrl-q", 2)                                               # the Leave panel asks; once more quits
     g.key("ctrl-q", 3)
     step("the desktop quits under a live window, and the shell is back", wait_for("[ASSIST] >", 40 * SLOW, m), serial()[m:][-300:])
     m = len(serial())
@@ -212,28 +218,29 @@ def move():
     step("...and back", placed(lambda p: p == at), (at, look().find(HINT)))
 
     say("## leaving")
+    m = len(serial())
     g.typ("/quit\n")
-    step("/quit leaves a frame that says thoth has ended", until("thoth has ended", 20))
-    time.sleep(1)
+    step("/quit ends it, with 0", ended(m), serial()[m:][-300:])
+    step("...and its window goes with it", until("{(", 6, absent=True))
     g.shot("08-ended")
-    g.key("ctrl-f4", 1)
-    step("Ctrl+F4 closes what is left", until("thoth has ended", 6, absent=True))
     for n in range(3):
         m = len(serial())
         g.key("ctrl-f2", 1)
-        g.key("down"); g.key("down"); g.key("ret")
+        g.typ("thoth\n")
         if not step(f"started from the launcher ({n + 1})", wait_for("launching from the launcher:\nthoth", 5 * SLOW, m) and until(HINT, 60), serial()[m:][-200:]): break
         if n == 2: break
         if n == 1:
             g.typ("slow: y\n")
             until("Esc: stop", 15)
+        m = len(serial())
         g.key("ctrl-f4", 1)
         step("...and closed by the desktop" + (", in a turn" if n == 1 else ""), until("{(", 8, absent=True))
+        step("...which ends thoth with 0 as well", ended(m), serial()[m:][-300:])
 
     say("## a second window")
     m = len(serial())
     g.key("ctrl-f2", 1)
-    g.key("ret")
+    g.typ("puka\n")
     step("puka opens over it", wait_for("terminal up", 60 * SLOW, m) and until("[ASSIST] >", 60), serial()[m:][-200:])
     time.sleep(1)
     g.typ("zqzq")                                                    # a key before its window is in front goes to thoth, and takes the hint away

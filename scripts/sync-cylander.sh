@@ -7,10 +7,10 @@
 # On a new tag, read its CHANGELOG and run the window live: scripts/gui-live.sh on Wayland, scripts/live/setu-drive.py against a setu
 # compositor that misbehaves, scripts/agnos-run.sh --gui on AGNOS. tests/cases/vendor.cyr pins the version.
 #
-# Usage: ./scripts/sync-cylander.sh [tag]   (default: 0.2.1)
+# Usage: ./scripts/sync-cylander.sh [tag]   (default: 0.4.0)
 set -euo pipefail
 
-TAG="${1:-0.2.1}"
+TAG="${1:-0.4.0}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="$REPO_ROOT/src/vendor/cylander.cyr"
 

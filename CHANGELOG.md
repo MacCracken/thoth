@@ -4,6 +4,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.63.5] - 2026-12-31
+
+**thoth's window goes when thoth does, on aethersafha too.** Since 0.19.9 that desktop closes the window of a program that ends well, as Wayland desktops always did.
+
+### Changed
+
+- **No last frame any more.** On aethersafha thoth drew "thoth has ended - Ctrl+F4 closes this window" and waited up to a second for the desktop to read it. The window goes by itself now, so that Ctrl+F4 closed the next window instead. thoth leaves at once.
+- On aethersafha up to 0.19.8 the window still stays, with "(gone)" behind its title, until you close it with Ctrl+F4.
+- setu 0.10.0 → 0.13.0 and cylander 0.2.1 → 0.4.0. thoth tells aethersafha that it is done before its window goes, and on AGNOS the window keeps its content while it is resized.
+- **`scripts/live/setu-drive.py` and `agnos-run.sh --gui`** hold thoth to it: nothing is drawn after `/quit`, and the desktop reads exit status 0 on a `/quit` and on a close. `--gui` needs aethersafha 0.19.9.
+
 ## [0.63.4] - 2026-12-30
 
 ### Added

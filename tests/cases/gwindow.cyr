@@ -194,22 +194,29 @@ fn test_gwl_window() {
     gwl_win_size_px(win, &sz);
     assert((load64(&sz) == 80) && (load64(&sz + 8) == 40), "it is taken");
     assert_eq(gwl_win_poll_events(win) & GWL_WIN_EV_RESIZE, 0, "...once");
-    # a drag, and the last frame of a window that stays
+    # a drag: two sizes read in one look
     setu_send(_tgw_peer, setu_configure(7, 90, 45, 0));
     setu_send(_tgw_peer, setu_configure(7, 96, 48, 0));
-    assert_eq(gwl_win_outlives(win), 1, "a window the desktop has not closed stays on it after this process");
-    assert_eq(gwl_win_size_last(win), 1, "its last frame has the size asked for last");
+    assert((_tgw_until(win, GWL_WIN_EV_RESIZE) & GWL_WIN_EV_RESIZE) != 0, "an edge is dragged");
+    gwl_win_resize_apply(win);
     gwl_win_size_px(win, &sz);
-    assert((load64(&sz) == 96) && (load64(&sz + 8) == 48), "...of two, the second");
-    assert_eq(gwl_win_size_last(win), 0, "...and there is none to take twice");
+    assert((load64(&sz) == 96) && (load64(&sz + 8) == 48), "...of two sizes, the second is taken");
+    assert_eq(gwl_win_poll_events(win) & GWL_WIN_EV_RESIZE, 0, "...and there is none to take twice");
     sys_close(_tgw_peer);
     assert(gwl_win_wait(win, 1000) > 0, "a compositor that goes wakes the wait");
     assert_eq(gwl_win_poll_events(win), GWL_WIN_EV_CLOSE, "...and closes the window");
     assert(gwl_win_wait(win, 5000) > 0, "...for good: no wait on a socket that is gone");
-    assert_eq(gwl_win_outlives(win), 0, "...with nobody left to show a last frame");
+    gwl_win_close(win);
+    # leaving, with the desktop still there
+    c = setu_client_connect(path);
+    _tgw_peer = setu_accept(srv);
+    setu_send(_tgw_peer, setu_surface_created(8));
+    win = gwl_win_is(cyl_open_over(CYL_SETU, c, "thoth", "thoth", 64, 32, 0, 0, CYL_KEEP));
+    assert_eq(gwl_win_present_commit(win, 0, 0, 64, 32), 0, "a second window shows a frame");
     t0 = clock_now_ms();
     gwl_win_close(win);
-    assert((clock_now_ms() - t0) < 500, "...so leaving waits for nothing");
+    assert((clock_now_ms() - t0) < 500, "leaving waits for nothing");      # that gui_run draws nothing on its way here: scripts/live/setu-drive.py leave
+    sys_close(_tgw_peer);
     sys_close(srv);
     xunlink(path);
     gwl_win_is(0);

@@ -5,10 +5,10 @@
 # The bundle is self-contained over the stdlib and adds no [deps].stdlib entry. Take the tag that cylander's cyrius.cyml names, and
 # takhti's with it. tests/cases/vendor.cyr pins the version, and tests/cases/gwindow.cyr plays a compositor with it.
 #
-# Usage: ./scripts/sync-setu.sh [tag]   (default: 0.10.0)
+# Usage: ./scripts/sync-setu.sh [tag]   (default: 0.13.0)
 set -euo pipefail
 
-TAG="${1:-0.10.0}"
+TAG="${1:-0.13.0}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="$REPO_ROOT/src/vendor/setu.cyr"
 

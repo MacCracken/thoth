@@ -339,6 +339,7 @@ On AGNOS it is the real one. `--gui` boots two machines side by side, each with 
 ```
 
 - **Text is found by its glyphs, one colour at a time** (`scripts/live/glyphs.py`). A string drawn in two colours is never found, such as the prompt with what follows it, or a name and its value in the status strip. Neither is a string with the pointer on it.
+- **It needs aethersafha 0.19.9 or newer.** An older one leaves thoth's window on the screen and does not say how thoth ended, and before 0.19.3 one Ctrl+Q was enough to quit. `AETHERSAFHA_BIN` names one to use as it stands.
 - **aethersafha prints some lines once per run.** `sent SETU_CLOSE to its client` is one: later closes are seen on the screen only.
 - **The desktop draws about six frames a second there,** so wait for what a key does instead of reading the next screen.
 

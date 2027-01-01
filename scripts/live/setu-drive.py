@@ -14,11 +14,10 @@ sends: keys as HID usages, the pointer, sizes, focus, a close. The real composit
   bad       records no compositor should send
   close     the compositor's close, in a turn too, and no buffer left behind
   death     a compositor that goes away, at rest and in a turn
-  leave     /quit's last frame
+  leave     /quit: thoth goes at once, and draws nothing more
   int term hup   Ctrl+C in the terminal at rest, a kill in a turn, sent twice as `timeout` does, a terminal that closes under the card; a command starts
             with no signal blocked
-  twice     the second Ctrl+C
-  stuck     a kill while the session_end hook hangs
+  twice stuck   a second Ctrl+C, and a kill, while the session_end hook hangs
   hung      a desktop that stops reading, and a signal then
   walk      the child that walks a large repository, and a SIGKILL then
   idle      what an idle window costs
@@ -167,7 +166,7 @@ class Lab:
             self.shape = w[3:]
             self.early += self.due not in (None, self.shown) and not self._there()        # thoth has removed a buffer nobody has read yet
         elif w[0] == COMMIT: self.due = self.shape
-        else: self.odd.append(w)
+        elif w != (CLOSE, 1, SID): self.odd.append(w)        # thoth is done with its window: a setu after 0.12.0 says so
 
     def _show(self):
         """The buffer the last COMMIT named, read. One that is gone ends a client of aethersafha's on Linux, unless it is the one that is shown."""
@@ -327,7 +326,7 @@ def ready(lab):
 
 
 def keys(lab):
-    lab.step("the window comes up, 960 x 600, and asks for key releases too", ready(lab) and lab.raw[:2] == (960, 600) and lab.flags == 1, (lab.raw[:2], lab.flags))
+    lab.step("the window comes up, 960 x 600, and asks for key releases too", ready(lab) and lab.raw[:2] == (960, 600) and lab.flags & ~32 == 1, (lab.raw[:2], lab.flags))     # 32: a cylander after 0.3.0 asks what the desktop can do
     lab.step("the window opens on its own ground, not on black", lab.first != b"\0\0\0", lab.first)
     lab.shot("01-first")
     for text in ("the quick brown fox jumps over lazy dogs", "THE QUICK BROWN FOX JUMPS OVER LAZY DOGS", "1234567890-=[]\\;'`,./", "!@#$%^&*()_+{}|:\"~<>?"):
@@ -620,7 +619,6 @@ def told(sig, before, after=lambda lab: None):
         lab.p.send_signal(sig)
         after(lab)
         lab.step("%s closes the window, in order" % sig.name, lab.exit() == 128 + sig, (lab.p.poll(), time.time() - t))
-        lab.step("...with the frame that says so", lab.look().find("thoth has ended") is not None and lab.look().find("hello from stub") is not None)
         lab.step("...the session_end hook run and the session saved", os.path.exists(lab.dir + "/proj/ended") and b"hello from stub" in open(lab.dir + "/proj/saved", "rb").read())
         lab.step("...and no shared buffer left", not os.path.exists("/dev/shm/setu-buf-%d" % lab.buf))
         lab.step("...and nothing run that was only asked for", not os.path.exists(lab.dir + "/proj/made"))
@@ -660,15 +658,12 @@ def as_timeout_does(lab):
 
 def twice(lab):
     ready(lab)
-    lab.deaf = True                                         # so that thoth waits, as long as it does, for its last frame to be read
-    time.sleep(0.1)
     lab.p.send_signal(signal.SIGINT)
-    time.sleep(0.5)
-    lab.step("Ctrl+C waits a moment for the desktop to read the last frame", lab.p.poll() is None, lab.p.poll())
+    begun = soon(lambda: os.path.exists(lab.dir + "/proj/ending"))
+    lab.step("Ctrl+C closes the window, and a session_end hook that hangs holds thoth", lab.p.poll() is None and begun and soon(lambda: lab.eof, 1))
     lab.p.send_signal(signal.SIGINT)
-    lab.step("...and a second one does not", lab.exit() == -signal.SIGINT, lab.p.poll())                    # one that did would leave with 130
-    for f in lab.buffers(): os.unlink("/dev/shm/" + f)      # ended at once, it leaves its buffer
-    lab.deaf = False
+    lab.step("...and a second one ends it at once", lab.exit() == -signal.SIGINT, lab.p.poll())             # one that waited for the hook would leave with 130
+    lab.step("...with no shared buffer left", not lab.buffers(), lab.buffers())
 
 
 def stuck(lab):
@@ -713,7 +708,7 @@ def walk(lab):
     if not lab.step("the repository is walked by a child", kids): return
     time.sleep(0.05)
     lab.step("...which blocks no signal", sigs("/proc/%s/status" % kids[0]) & 0x4003 == 0)
-    lab.p.kill()                                            # a SIGTERM leaves thoth a second for its last frame, and by then the walk is over
+    lab.p.kill()                                            # a SIGKILL: thoth can do nothing about the child any more
     lab.exit()
 
     def gone():
@@ -728,25 +723,16 @@ def leave(lab):
     ready(lab)
     lab.typ("hello\n")
     lab.sees("hello from stub")
-    lab.send(CONFIGURE, SID, 860, 520, 0)                   # and the size below is asked for before the desktop has surely read this one
-    lab.size(860, 520)
-    lab.beat = 0.4                                          # aethersafha took 0.17 s a frame in QEMU, and thoth was gone before it looked
     lab.typ("/quit")
-    lab.send(CONFIGURE, SID, 800, 500, 0)                   # a new size and the Enter, read in one look: no frame is drawn between them
-    lab.press(HID["\n"])
-    time.sleep(0.6)
-    lab.send(CONFIGURE, SID, 700, 400, 0)                   # one it is too late for, while thoth waits for its last frame to be read
-    ran = lambda: int(open("/proc/%d/schedstat" % lab.p.pid).read().split()[0]) / 1e6       # noqa: E731
-    a = ran()
-    time.sleep(0.3)
-    lab.step("a size asked for after the last frame costs nothing", ran() - a < 100, "%.0f ms on a core" % (ran() - a))
-    lab.step("/quit ends it", lab.exit() == 0, lab.p.poll())
-    lab.sees("thoth has ended")
-    f = lab.look()
-    lab.step("the frame left on the desktop says so, under the conversation", f.find("thoth has ended") is not None and f.find("Ctrl+F4 closes") is not None and f.find("hello from stub") is not None)
-    lab.step("...at the size asked for a moment before", (f.w, f.h) == (800, 500), (f.w, f.h))
-    lab.step("...and does not look like it can be typed into", f.find("Enter: send") is None)
-    lab.shot("06-ended")
+    lab.sees("/quit")
+    lab.still()
+    was, t = but_eye(lab.raw), time.time()
+    lab.tap(HID["\n"])
+    lab.step("/quit ends it, with 0, or aethersafha leaves the window standing", lab.exit() == 0, lab.p.poll())
+    lab.step("...at once", time.time() - t < 0.8, "%.2f s" % (time.time() - t))                             # through 0.63.4 it waited a second, for a last frame to be read
+    soon(lambda: lab.eof)
+    lab.step("...and draws nothing more into a window that goes with it", but_eye(lab.raw) == was)
+    lab.step("...with no shared buffer left", not lab.buffers(), lab.buffers())
 
 
 def start(lab):
@@ -933,7 +919,7 @@ def focus(lab):
     lab.step("...and then nothing", watch(2)[0] == 0)
     t = time.time()
     lab.p.send_signal(signal.SIGTERM)
-    lab.step("a kill closes a window at rest, in order", lab.exit() == 128 + signal.SIGTERM and lab.look().find("thoth has ended") is not None, (lab.p.poll(), time.time() - t))
+    lab.step("a kill closes a window at rest, in order", lab.exit() == 128 + signal.SIGTERM, (lab.p.poll(), time.time() - t))
 
 
 SHELL = '\n[shell]\nenabled = true\n'
@@ -946,7 +932,7 @@ STARTS = HOLDS + ('"python3 -I -u %s/stubhoosh.py $(tr -dc 0-9: < ~/.thoth/confi
                   'sh %s/hold ../gateway.log stubhoosh"\n' % (HERE, ROOT))
 CHECKS = {"keys": (keys, ""), "turn": (turn, PRICED), "ask": (ask, SHELL), "size": (size, SHELL), "drag": (drag, SHELL), "bad": (bad, ""), "close": (close, HOOK), "death": (death, HOOK),
           "leave": (leave, ""), "int": (told(signal.SIGINT, lambda lab: None), HOOK + SAVED), "term": (told(signal.SIGTERM, in_a_turn, as_timeout_does), HOOK.replace("touch", "sleep 0.6; touch") + SAVED),
-          "hup": (told(signal.SIGHUP, under_a_card, shell_ends_later), HOOK.replace("touch", "sleep 0.6; touch") + SAVED + SHELL), "twice": (twice, ""),
+          "hup": (told(signal.SIGHUP, under_a_card, shell_ends_later), HOOK.replace("touch", "sleep 0.6; touch") + SAVED + SHELL), "twice": (twice, HOOK.replace("touch ended", "touch ending; sleep 30")),
           "start": (start, FAILS), "warned": (warned, FAILS + '\n[tron]\npolicy = "none.cyml"\n[log]\nfile = "/none/log"\n[history]\nfile = "/none/hist"\n'), "queued": (queued, FAILS),
           "quit": (quits, FAILS + 'session_end = "touch ended"\n'), "stop": (stop, FAILS), "gateway": (gateway, STARTS, None, "hook"), "slow": (slow, "", None, "slow"),
           "stuck": (stuck, HOOK.replace("touch ended", "touch ending; sleep 30")), "hung": (hung, HOOK), "walk": (walk, "", big), "idle": (idle, ""), "focus": (focus, "")}

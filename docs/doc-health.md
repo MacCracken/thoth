@@ -6,6 +6,9 @@ type: state
 
 # Documentation Health — thoth
 
+> **The window goes with thoth** (2026-12-31): updates on ADR-0030 and ADR-0031 (no last frame), `verification-pass.md` (V-15: which aethersafha), `state.md` (the window on AGNOS), CHANGELOG.
+> **A puka window on AGNOS has a size** (2026-12-31): `roadmap.md` (the puka row) and architecture note 006 still said it has none.
+
 > **The window from cylander (0.63.3)** (2026-12-29): ADR-0031 and its index line, ADR-0030's status, README (the window's line), `getting-started.md` (the `src/gui/` row, the bundles), the roadmap (F8's lines, setu's row out of the waiting table), `state.md` (the vendored line, the count, macOS's window), CHANGELOG. New: `scripts/sync-cylander.sh`, `scripts/sync-takhti.sh`.
 
 > **A config that lost a mark, and a session that is told to end (0.63.2)** (2026-12-22): updates on ADR-0010 (a part of a sum), ADR-0019 (what counts as damage, a project's unreadable file), ADR-0025 (a refused turn without tools), ADR-0027 (the signals, an output nobody reads, the background), ADR-0030 (the focus), architecture note 008 (the first look of a wait, a hook runs as a line does, what a write to a terminal or stderr waits for, a terminal that a `/run` left), `guides/acp.md` (what counts as damaged, how a session starts and ends, a stderr nobody reads), `getting-started.md` (leaving, the background, the term row, a module row), `writing-tests.md` (a test that signals itself), `verification-pass.md` (V-10, V-13, V-15: 25 checks, and the drivers' labs), `docs/examples/README.md` (the `--json` envelope), the config example (`[hooks]`, `reasoning` with hoosh 2.14.2, `compact_at`, damage), the roadmap (batch 24 out, batches 25 and 26 in, five hoosh rows out, the move to cyrius 6.8.1), `state.md`, CHANGELOG and the stamps.

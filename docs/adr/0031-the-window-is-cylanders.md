@@ -15,7 +15,7 @@ thoth had its window twice: a Wayland client of its own in `gwindow.cyr` and a s
 
 - **cylander is vendored** as `src/vendor/cylander.cyr`, with the two it calls: setu (0.9.1 before, 0.10.0 now) and takhti. There are fourteen bundles.
 - **`gwindow.cyr` is what is left of the seam**: 242 lines that turn cylander's events into the mask and the two rings that the present loop takes from. `gsetu.cyr` is gone.
-- **What ADR-0030 decided about the behaviour stands**, wherever it is done now. A held Enter cannot answer an authorization card, a frame that could not be sent is sent again, the last frame says that thoth has ended, the hints name the F keys where the desktop keeps the Ctrl chords.
+- **What ADR-0030 decided about the behaviour stands**, wherever it is done now. A held Enter cannot answer an authorization card, a frame that could not be sent is sent again, the last frame says that thoth has ended (until 2026-12-31, see there), the hints name the F keys where the desktop keeps the Ctrl chords.
 - **A gap goes into cylander, not around it.** Five that thoth had closed for itself were open there. They are closed in 0.2.1: a held key that comes back as a fresh press after typed input is dropped, records for another surface, a release lost in a full channel, a close and a size dropped with the typed input, and a window with no buffer large enough.
 
 ## Consequences

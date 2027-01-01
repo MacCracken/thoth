@@ -336,7 +336,8 @@ fn gui_ask() {
     return 0;
 }
 
-# gui_run: open a window and run the event loop until close. 0 on clean exit, -1 if no compositor.
+# gui_run: open a window and run the event loop until close. 0 on clean exit, 128 more than the signal that closed it, -1 if no
+# compositor. ⚠ A close and /quit must stay 0: aethersafha leaves the window of a program that ended with anything else on the screen.
 # _gpresent_submit (0.46.0, F1): the composer's line, routed the way the REPL and the TUI route theirs — through
 # the command hub — instead of straight to cmd_task, which sent `/theme rainbow` to the MODEL as a task and left
 # `/grants` unreachable from the window. Three brackets by the line's FINAL class (classify_final resolves an
@@ -428,27 +429,6 @@ fn _gpresent_greet() { return greet_build(greet_up()); }
 fn _gpresent_probes() {
     if (git_probe_begin() == 0) { git_probe(); }
     hoosh_health_begin();
-    return 0;
-}
-
-# _gpresent_farewell (0.63.0): where the window outlives its program (aethersafha keeps a client's window), its last frame must
-# not look alive: the input row says thoth has ended and how to close what is left. The conversation above it stays readable.
-# A desktop that draws with a GPU does not show that frame; there the title's "(gone)" says it.
-fn _gpresent_farewell(win) {
-    if (gwl_win_outlives(win) == 0) { return 0; }
-    if (gwl_win_size_last(win) == 1) { _gui_dirty = 1; }  # 0.63.1
-    _gpresent_frame(win);                                 # a size taken in the last batch has no frame of its own yet
-    var buf = gwl_win_present_begin(win);
-    var sz[16];
-    gwl_win_size_px(win, &sz);
-    var w = load64(&sz);
-    var h = load64(&sz + 8);
-    var y = h / 2;
-    if (geye_cell() != 0) { y = gd_y(geye_cell()); }
-    gr_clip_reset();
-    gr_fb_fill_rect(buf, w, h, 0, y - 6, w, GR_GLYPH_H + 12, _gframe_bg());
-    gr_fb_text(buf, w, h, 14, y, "thoth has ended  -  Ctrl+F4 closes this window", _ui_rgb(ROLE_FAINT), 0);
-    gwl_win_present_commit(win, 0, 0, w, h);
     return 0;
 }
 
@@ -568,7 +548,6 @@ fn gui_run() {
     intr_check_hook_set(0); gstop_set_win(0);            # 0.34.3: unregister the GUI stop-poll before teardown
     exec_wait_poll_set(0);                               # 0.52.0: and its wait poll — session_end runs with no window to pump
     net_poll_set(0);
-    _gpresent_farewell(win);
     gwl_win_close(win);
     gsig_release();                                      # 0.63.1: one that came while it was closing asked for no more than that. The next ends the process, hook or not
     exec_wait_poll_set(term_end_last());                 # 0.63.2

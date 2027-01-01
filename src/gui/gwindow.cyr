@@ -18,7 +18,6 @@ enum GwlWinEv {
 
 var GWL_OPEN_W = 960;
 var GWL_OPEN_H = 600;
-var GWL_LEAVE_MS = 1000;       # how long a last frame that stays on the screen has to be read (gwl_win_close)
 
 var gwl_win = 0;               # cylander's window; 0 while there is none
 var gwl_win_closed = 0;        # 1 once the desktop closed the window or went away
@@ -161,12 +160,6 @@ fn gwl_win_open_say(): i64 {
 
 # gwl_win_keeps_ctrl: 1 when the desktop keeps every Ctrl chord for itself, so none reaches this window.
 fn gwl_win_keeps_ctrl(win): i64 { return cyl_has(win, CYL_HAS_CTRL) == 0; }
-# gwl_win_outlives: 1 when the window stays on the screen after this process leaves it: aethersafha keeps a client's window until the
-# operator closes it. A Wayland compositor takes the window down with its client.
-fn gwl_win_outlives(win): i64 {
-    if ((gwl_win_closed == 1) || (cyl_gone(win) == 1)) { return 0; }
-    return cyl_has(win, CYL_STAYS);
-}
 # gwl_win_focused (0.63.2): 0 while another window has the keyboard. A desktop that says nothing of the focus counts as giving it; a
 # Wayland one says it as soon as there is a keyboard.
 fn gwl_win_focused(win): i64 {
@@ -206,12 +199,6 @@ fn gwl_win_keys_forget(win): i64 {
 fn gwl_win_size_px(win, out16): i64 { store64(out16, cyl_width(win)); store64(out16 + 8, cyl_height(win)); return 0; }
 # gwl_win_resize_apply: take the size asked for last. 0, or -1 when the old one stands.
 fn gwl_win_resize_apply(win): i64 { gwl_win_sized = 0; return cyl_resize(win); }
-# gwl_win_size_last (0.63.1): before the frame such a window keeps, take the size it still waits for. 1 when the size changed.
-fn gwl_win_size_last(win): i64 {
-    gwl_win_poll_events(win);
-    if (gwl_win_sized == 0) { return 0; }
-    return gwl_win_resize_apply(win) == 0;
-}
 
 # gwl_win_present_begin: the pixels to draw into, with the last frame in them, or 0 when there is no place now (gwl_win_ready).
 fn gwl_win_present_begin(win): i64 { return cyl_pixels(win); }
@@ -225,17 +212,9 @@ fn gwl_win_ready(win): i64 {
     return cyl_pixels(win) != 0;
 }
 
-# gwl_win_close: leave. aethersafha reads a frame at its own next one, and nothing says when it has: it took 170 ms a frame at 2048 x
-# 2048 with no GPU. So the last frame's buffer stays for GWL_LEAVE_MS, or until the window is closed. The operator sees the frame at
-# once and waits for nothing.
+# gwl_win_close: leave. The window goes with thoth and no frame says so: aethersafha closes the window of a program that ended with
+# status 0 (gsig_status), and leaves one that ended with another standing, with a notice. A Wayland compositor takes it down at once.
 fn gwl_win_close(win): i64 {
-    var end = clock_now_ms() + GWL_LEAVE_MS;
-    while (gwl_win_outlives(win) == 1) {
-        var left = end - clock_now_ms();
-        if (left <= 0) { break; }
-        gwl_win_wait(win, left);
-        gwl_win_poll_events(win);
-    }
     cyl_close(win);
     gwl_win = 0;
     return 0;

@@ -30,13 +30,13 @@ wait. `sys_write` and `sys_read` pass the 0. `ofmt_int` still uses the stdlib: d
 | Either of the first two, before agnos 1.57.18 | None: the same, and thoth says which kernel the full screen needs | As written |
 
 The size is what makes a channel a terminal: it is the ring-3 answer to "is this fd a terminal", as a failing `TIOCGWINSZ` is on
-Linux. It also keeps thoth out of a window it cannot drive. puka 0.7.3 sets no size and runs its own line discipline, so a program in
-a puka window gets whole cooked lines, and Esc, the arrows and every Ctrl key never arrive. The line REPL is the right surface there.
+Linux.
 
-**An emulator that sets a size is taken to deliver keys.** A cooked emulator that started sizing its child would get a TUI with no
-Esc and no Ctrl keys, and thoth has no way to tell. When puka adopts `CH_WINSZ_SET`, it needs a raw path for its child at the same
-time. The other way round holds too: `--tier=simple` and `NO_COLOR` read cooked lines, so under a raw emulator nothing would echo or
-end a line. No such emulator exists yet outside the test host, so that case is unproven.
+**An emulator that sets a size is taken to deliver keys**, and puka does not. It sets the size since 0.7.4 and still runs its own line
+discipline, so a program in a puka window gets whole cooked lines, and Esc, the arrows and every Ctrl key never arrive. thoth opens the
+TUI there and has no way to tell: a line with Enter works, no key does, and `--tier=simple`, the line REPL, is the right surface until puka
+has a raw path for its child. The other way round holds too: `--tier=simple` and `NO_COLOR` read cooked lines, so under a raw emulator
+nothing would echo or end a line. No such emulator exists yet outside the test host, so that case is unproven.
 
 No TERM is needed on either route. kybernet seeds none, so on AGNOS `term_kernel_terminal` stands in for it, and a TERM that is set
 is still honoured, `dumb` included.

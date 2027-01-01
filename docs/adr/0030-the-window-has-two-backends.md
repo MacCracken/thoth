@@ -11,6 +11,9 @@
 > **Update (2026-12-22, 0.63.2):** the owl's eye beats only while the window has the focus. Both backends now say whether it has: setu's `INPUT_FOCUS`, and `enter` and `leave` of the Wayland keyboard. Without the focus the eye stands open, and nothing is drawn until something changes, so an idle
 > window copies its frame eight times a second only while it is the one in use. A desktop that says nothing of the focus counts as giving it. On Wayland a window that opens without the focus is still from the start.
 
+> **Update (2026-12-31):** the last frame that says that thoth has ended is gone, and so is the wait for it. aethersafha 0.19.9 closes the window of a program that ends with status 0, so the line named a key that closes the next window instead. A close and `/quit` must therefore
+> end with 0: with anything else the desktop leaves the window on the screen and says so.
+
 ## Context
 
 Through 0.62.5 `thoth gui` ran on Linux alone, over Wayland. AGNOS, thoth's primary home, had no window: its compositor, aethersafha, does not speak Wayland. Its clients speak **setu**. A client gets a channel from the compositor that
