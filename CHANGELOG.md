@@ -4,6 +4,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **`scripts/live/agnos-gui.py` knows the smooth pointer of aethersafha 0.21.0**, which is in the colours of the theme, and still the white one of the versions before.
+
 ## [0.63.5] - 2026-12-31
 
 **thoth's window goes when thoth does, on aethersafha too.** Since 0.19.9 that desktop closes the window of a program that ends well, as Wayland desktops always did.

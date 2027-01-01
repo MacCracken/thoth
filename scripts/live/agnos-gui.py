@@ -63,9 +63,12 @@ def goto(x, y):
 
 
 def arrow(x, y):
-    """Whether the pointer's white body is drawn with its tip at (x, y)."""
+    """Whether the pointer is an arrow that points at (x, y). Since aethersafha 0.21.0 it is smooth and in the colours of the theme: looked at is what its body
+    covers whole, in the ink, and its rim beside that, in the ground. Up to 0.20.0 it was white with a black edge."""
     f = look()
-    return all(f.px[(y + 3 + r) * f.w + x + 1 + c] == 0xFFFFFF for r in range(2, 7) for c in range(1, r - 1))
+    def at(dx, dy): return f.px[(y + dy) * f.w + x + dx]
+    if all(at(dx, dy) == 0xE7E9EF for dy in range(3, 12) for dx in range(dy + 1)) and all(at(dy + 2, dy) == 0x0B0C0E for dy in range(4, 8)): return True
+    return all(at(1 + c, 3 + r) == 0xFFFFFF for r in range(2, 7) for c in range(1, r - 1)) and all(at(0, dy) == 0 for dy in range(5, 10))
 
 
 def ended(since):
